@@ -1,5 +1,7 @@
 # BlackAxiom OMEN
 
+**What it is for.** OMEN evaluates, coordinates and resolves conditional developments in a changing state: what may happen, when it becomes eligible, what it obliges, and how it ends. A quest or a story beat is one use. OMEN does not change world state itself (it asks through its outbox) and does not choose for actors. How the packages divide the work: [BlackAxiom architecture](https://github.com/barnstorm/blackaxiom-nexus/blob/main/ARCHITECTURE.md).
+
 Conditional Narrative Graph Engine (CNG). Depends only on `blackaxiom-nexus` (`../blackaxiom-nexus`). Operates standalone with `ReferenceNarrativeWorld` or integrated with EDICT / any world provider through `WorldView`.
 
 ```
