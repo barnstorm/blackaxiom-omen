@@ -1,0 +1,15 @@
+[package]
+name = "blackaxiom-omen"
+version = "0.1.0"
+edition = "2021"
+description = "OMEN: Conditional Narrative Graph Engine (predicates, role binding, scheduling, obligations, disclosures, reachability, counterfactuals)"
+
+[lib]
+name = "omen"
+
+[dependencies]
+blackaxiom-nexus = { path = "../blackaxiom-nexus" }
+sha2 = "0.10"
+
+[dev-dependencies]
+blackaxiom-edict = { path = "../blackaxiom-edict" }

@@ -1,0 +1,316 @@
+//! Immutable graph, node, edge, role, constraint, obligation, and content-pack definitions (spec 7-17, 25).
+
+use crate::logic::CondExpr;
+use crate::state::ObligationStatus;
+use nexus::{json, QualifiedId, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Observe,
+    WorldAction,
+    HostTask,
+    Disclose,
+    Narrative,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeKind::Observe => "observe",
+            NodeKind::WorldAction => "world_action",
+            NodeKind::HostTask => "host_task",
+            NodeKind::Disclose => "disclose",
+            NodeKind::Narrative => "narrative",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ControlPolicy {
+    Observational,
+    Emergent,
+    #[default]
+    Hybrid,
+    Directed,
+    Scripted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeKind {
+    Requires,
+    Enables,
+    Excludes,
+    Invalidates,
+    Suspends,
+    Resumes,
+    Escalates,
+    Resolves,
+    Recontextualizes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoleMode {
+    Fixed(String),
+    Context(String),
+    Dynamic,
+    Inherited { from_node: String, role_id: String },
+    Collective,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleDef {
+    pub id: String,
+    pub entity_type: String,
+    pub mode: RoleMode,
+    pub min_cardinality: usize,
+    pub max_cardinality: usize,
+    pub distinct_from: Vec<String>,
+    pub require_available: bool,
+    pub required_fact: Option<String>,
+    pub replacement_allowed: bool,
+}
+
+impl RoleDef {
+    pub fn dynamic(id: &str, entity_type: &str) -> Self {
+        RoleDef {
+            id: id.into(),
+            entity_type: entity_type.into(),
+            mode: RoleMode::Dynamic,
+            min_cardinality: 1,
+            max_cardinality: 1,
+            distinct_from: Vec::new(),
+            require_available: true,
+            required_fact: None,
+            replacement_allowed: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepeatPolicy {
+    pub max_count: u32,
+    pub cooldown_ticks: Tick,
+    pub count_on_select: bool,
+}
+
+impl Default for RepeatPolicy {
+    fn default() -> Self {
+        RepeatPolicy { max_count: 1, cooldown_ticks: 0, count_on_select: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NarrativeEffect {
+    EstablishAssertion { proposition: String, perspective: String },
+    SupersedeAssertion { old_proposition: String, new_proposition: String, perspective: String },
+    OpenObligation { obligation_def_id: String },
+    DisposeObligation { obligation_def_id: String, disposition: String, terminal_status: ObligationStatus },
+    RequestWorldAction { action_type: String, actor_role: Option<String>, parameters: Value },
+    RequestHostTask { task_type: String, parameters: Value },
+    RequestDisclosure { audience_id: String, content_ref: String, parameters: Value },
+    AdjustUrgency { node_id: String, delta: i64 },
+    SetGate { gate_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutcomeDef {
+    pub id: String,
+    pub when: CondExpr,
+    /// Explicit evaluation order; if `None` and multiple match simultaneously -> `AMBIGUOUS_OUTCOME` (AT-19).
+    pub order: Option<i64>,
+    pub effects: Vec<NarrativeEffect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeDef {
+    pub id: String,
+    pub arc_id: String,
+    pub kind: NodeKind,
+    pub roles: Vec<String>,
+    pub eligibility: CondExpr,
+    pub invalidation: Option<CondExpr>,
+    pub policy: ControlPolicy,
+    pub priority: i64,
+    pub cost: i64,
+    pub exclusion_keys: Vec<String>,
+    pub repeat: RepeatPolicy,
+    pub timeout_ticks: Option<Tick>,
+    pub start_effects: Vec<NarrativeEffect>,
+    pub outcomes: Vec<OutcomeDef>,
+    pub visibility_policy: String,
+}
+
+impl NodeDef {
+    pub fn new(id: &str, arc_id: &str, kind: NodeKind) -> Self {
+        NodeDef {
+            id: id.into(),
+            arc_id: arc_id.into(),
+            kind,
+            roles: Vec::new(),
+            eligibility: CondExpr::Lit(crate::logic::TriBool::True),
+            invalidation: None,
+            policy: ControlPolicy::Hybrid,
+            priority: 10,
+            cost: 1,
+            exclusion_keys: Vec::new(),
+            repeat: RepeatPolicy::default(),
+            timeout_ticks: None,
+            start_effects: Vec::new(),
+            outcomes: Vec::new(),
+            visibility_policy: "public".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeDef {
+    pub id: String,
+    pub source_node: String,
+    pub target_node: String,
+    pub source_outcome: Option<String>,
+    pub kind: EdgeKind,
+    pub token: Option<String>,
+    pub urgency_delta: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstraintDef {
+    pub id: String,
+    pub target_node: Option<String>,
+    pub condition: CondExpr,
+    /// True = hard prohibition (cannot be overridden by score, AT-14); False = soft penalty.
+    pub hard: bool,
+    pub soft_penalty: i64,
+    pub reason_code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscalationStep {
+    pub id: String,
+    pub after_ticks: Tick,
+    pub urgency_delta: i64,
+    pub target_node: Option<String>,
+    pub activate_gate: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObligationDef {
+    pub id: String,
+    pub open_on: String,
+    pub permitted_dispositions: Vec<String>,
+    pub deadline_ticks: Tick,
+    pub escalation: Vec<EscalationStep>,
+    pub closure_required: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutcomeGroupDef {
+    pub id: String,
+    pub min_count: usize,
+    pub max_count: usize,
+    pub member_outcomes: Vec<(String, String)>, // (node_id, outcome_id)
+}
+
+#[derive(Clone, Debug)]
+pub struct GraphDef {
+    pub id: String,
+    pub version: u32,
+    pub arcs: Vec<String>,
+    pub roles: BTreeMap<String, RoleDef>,
+    pub nodes: BTreeMap<String, NodeDef>,
+    pub edges: Vec<EdgeDef>,
+    pub constraints: Vec<ConstraintDef>,
+    pub obligations: BTreeMap<String, ObligationDef>,
+    pub outcome_groups: Vec<OutcomeGroupDef>,
+    pub default_policy: ControlPolicy,
+    pub completion_condition: CondExpr,
+}
+
+impl GraphDef {
+    pub fn new(id: &str, version: u32) -> Self {
+        GraphDef {
+            id: id.into(),
+            version,
+            arcs: Vec::new(),
+            roles: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            edges: Vec::new(),
+            constraints: Vec::new(),
+            obligations: BTreeMap::new(),
+            outcome_groups: Vec::new(),
+            default_policy: ControlPolicy::Hybrid,
+            completion_condition: CondExpr::AllObligationsDisposed,
+        }
+    }
+
+    pub fn add_role(&mut self, r: RoleDef) {
+        self.roles.insert(r.id.clone(), r);
+    }
+
+    pub fn add_node(&mut self, n: NodeDef) {
+        self.nodes.insert(n.id.clone(), n);
+    }
+
+    pub fn add_edge(&mut self, e: EdgeDef) {
+        self.edges.push(e);
+    }
+
+    pub fn add_obligation(&mut self, o: ObligationDef) {
+        self.obligations.insert(o.id.clone(), o);
+    }
+
+    pub fn add_constraint(&mut self, c: ConstraintDef) {
+        self.constraints.push(c);
+    }
+}
+
+/// Versioned content pack containing graphs and required provider capabilities (spec 7).
+#[derive(Clone, Debug)]
+pub struct ContentPack {
+    pub pack_id: String,
+    pub version: String,
+    pub required_capabilities: BTreeSet<String>,
+    pub graphs: BTreeMap<String, GraphDef>,
+}
+
+impl ContentPack {
+    pub fn new(pack_id: &str, version: &str) -> Self {
+        ContentPack {
+            pack_id: pack_id.into(),
+            version: version.into(),
+            required_capabilities: BTreeSet::new(),
+            graphs: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_graph(&mut self, g: GraphDef) {
+        self.graphs.insert(g.id.clone(), g);
+    }
+
+    /// Stable canonical manifest hash over pack metadata, required capabilities, and graph definitions (AT-01).
+    pub fn manifest_hash(&self) -> String {
+        let mut g_list = Vec::new();
+        for (gid, g) in &self.graphs {
+            let nodes: Vec<Value> = g.nodes.keys().map(|k| k.as_str().into()).collect();
+            let edges: Vec<Value> = g.edges.iter().map(|e| e.id.as_str().into()).collect();
+            g_list.push(Value::map([
+                ("id", gid.as_str().into()),
+                ("version", (g.version as i64).into()),
+                ("nodes", Value::List(nodes)),
+                ("edges", Value::List(edges)),
+            ]));
+        }
+        let v = Value::map([
+            ("pack_id", self.pack_id.as_str().into()),
+            ("version", self.version.as_str().into()),
+            ("required_capabilities", Value::List(self.required_capabilities.iter().map(|c| c.as_str().into()).collect())),
+            ("graphs", Value::List(g_list)),
+        ]);
+        json::hash(&v)
+    }
+
+    pub fn is_valid_id(id: &str) -> bool {
+        QualifiedId::parse(id).is_ok()
+    }
+}

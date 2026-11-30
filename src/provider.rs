@@ -1,0 +1,169 @@
+//! Read-only world view contract and standalone `ReferenceNarrativeWorld` (spec 3, 20, AT-44).
+
+use nexus::{Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderWorldEvent {
+    pub sequence: u64,
+    pub tick: Tick,
+    pub event_type: String,
+    pub payload: Value,
+}
+
+/// Read-only world provider view consumed by OMEN predicates and role resolution (spec 20, AT-41).
+pub trait WorldView {
+    fn world_id(&self) -> &str;
+    fn tick(&self) -> Tick;
+    fn revision(&self) -> u64;
+    fn cursor(&self) -> u64;
+    fn capabilities(&self) -> BTreeSet<String>;
+    fn entity_available(&self, entity_id: &str) -> Option<bool>;
+    fn entity_attr(&self, entity_id: &str, key: &str) -> Option<Value>;
+    fn entities_of_type(&self, entity_type: &str) -> Vec<String>;
+    fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64>;
+    fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool>;
+    fn fact(&self, key: &str) -> Option<Value>;
+    fn events_since(&self, after_cursor: u64) -> Vec<ProviderWorldEvent>;
+}
+
+#[derive(Clone, Debug)]
+pub struct RefEntity {
+    pub id: String,
+    pub etype: String,
+    pub available: bool,
+    pub attrs: BTreeMap<String, Value>,
+}
+
+/// Standalone deterministic variable/entity world provider (spec 3, 29, AT-44).
+/// Runs OMEN without EDICT, ANIMUS, or any graphical host.
+#[derive(Clone, Debug)]
+pub struct ReferenceNarrativeWorld {
+    pub world_id: String,
+    pub tick: Tick,
+    pub revision: u64,
+    pub capabilities: BTreeSet<String>,
+    pub entities: BTreeMap<String, RefEntity>,
+    pub relationships: BTreeMap<(String, String, String), i64>,
+    pub beliefs: BTreeMap<(String, String), bool>,
+    pub facts: BTreeMap<String, Value>,
+    pub events: Vec<ProviderWorldEvent>,
+    next_seq: u64,
+    /// Optional fault injection: skip this sequence to test AT-33 history gap detection.
+    pub inject_gap_at: Option<u64>,
+}
+
+impl ReferenceNarrativeWorld {
+    pub fn new(world_id: &str) -> Self {
+        ReferenceNarrativeWorld {
+            world_id: world_id.into(),
+            tick: 0,
+            revision: 0,
+            capabilities: BTreeSet::from([
+                "state.query".into(),
+                "history.read".into(),
+                "action.submit".into(),
+                "presentation.disclose".into(),
+            ]),
+            entities: BTreeMap::new(),
+            relationships: BTreeMap::new(),
+            beliefs: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            events: Vec::new(),
+            next_seq: 1,
+            inject_gap_at: None,
+        }
+    }
+
+    pub fn add_entity(&mut self, id: &str, etype: &str, available: bool) {
+        self.entities.insert(
+            id.into(),
+            RefEntity { id: id.into(), etype: etype.into(), available, attrs: BTreeMap::new() },
+        );
+        self.revision += 1;
+    }
+
+    pub fn set_available(&mut self, id: &str, available: bool) {
+        if let Some(e) = self.entities.get_mut(id) {
+            e.available = available;
+            self.revision += 1;
+        }
+    }
+
+    pub fn set_attr(&mut self, id: &str, key: &str, val: Value) {
+        if let Some(e) = self.entities.get_mut(id) {
+            e.attrs.insert(key.into(), val);
+            self.revision += 1;
+        }
+    }
+
+    pub fn set_relationship(&mut self, src: &str, dst: &str, dim: &str, val: i64) {
+        self.relationships.insert((src.into(), dst.into(), dim.into()), val);
+        self.revision += 1;
+    }
+
+    pub fn set_belief(&mut self, observer: &str, fact_id: &str, knows: bool) {
+        self.beliefs.insert((observer.into(), fact_id.into()), knows);
+        self.revision += 1;
+    }
+
+    pub fn set_fact(&mut self, key: &str, val: Value) {
+        self.facts.insert(key.into(), val);
+        self.revision += 1;
+    }
+
+    pub fn emit_event(&mut self, event_type: &str, payload: Value) -> u64 {
+        let mut seq = self.next_seq;
+        if self.inject_gap_at == Some(seq) {
+            seq += 1;
+            self.inject_gap_at = None;
+        }
+        self.next_seq = seq + 1;
+        self.revision += 1;
+        self.events.push(ProviderWorldEvent { sequence: seq, tick: self.tick, event_type: event_type.into(), payload });
+        seq
+    }
+
+    pub fn advance_tick(&mut self, delta: Tick) {
+        self.tick += delta;
+    }
+}
+
+impl WorldView for ReferenceNarrativeWorld {
+    fn world_id(&self) -> &str {
+        &self.world_id
+    }
+    fn tick(&self) -> Tick {
+        self.tick
+    }
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn cursor(&self) -> u64 {
+        self.events.last().map_or(0, |e| e.sequence)
+    }
+    fn capabilities(&self) -> BTreeSet<String> {
+        self.capabilities.clone()
+    }
+    fn entity_available(&self, entity_id: &str) -> Option<bool> {
+        self.entities.get(entity_id).map(|e| e.available)
+    }
+    fn entity_attr(&self, entity_id: &str, key: &str) -> Option<Value> {
+        self.entities.get(entity_id)?.attrs.get(key).cloned()
+    }
+    fn entities_of_type(&self, entity_type: &str) -> Vec<String> {
+        self.entities.values().filter(|e| e.etype == entity_type).map(|e| e.id.clone()).collect()
+    }
+    fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64> {
+        self.relationships.get(&(src.into(), dst.into(), dimension.into())).copied()
+    }
+    fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool> {
+        self.beliefs.get(&(observer_id.into(), fact_id.into())).copied()
+    }
+    fn fact(&self, key: &str) -> Option<Value> {
+        self.facts.get(key).cloned()
+    }
+    fn events_since(&self, after_cursor: u64) -> Vec<ProviderWorldEvent> {
+        self.events.iter().filter(|e| e.sequence > after_cursor).cloned().collect()
+    }
+}

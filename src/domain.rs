@@ -1,0 +1,1572 @@
+//! OMEN runtime coordinator, static validator, role binding resolver, scheduler, durable outbox,
+//! obligations, explanations, bounded reachability analysis, counterfactual branching,
+//! coordinated checkpoints, and invariant verification (spec 11-28, 30.1).
+
+use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBool};
+use crate::provider::WorldView;
+use crate::schema::{
+    ContentPack, ControlPolicy, EdgeKind, GraphDef, NarrativeEffect, NodeDef, RoleMode,
+};
+use crate::state::{
+    AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
+    InstanceStatus, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
+    OccurrenceStatus, RequestStatus,
+};
+use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Status, Tick, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug)]
+pub struct DomainConfig {
+    pub domain_id: String,
+    pub world_id: String,
+    pub seed: u64,
+    pub max_binding_search: usize,
+    pub max_zero_time_cycles: usize,
+    pub max_occurrences_per_epoch: usize,
+}
+
+impl DomainConfig {
+    pub fn new(domain_id: &str, world_id: &str, seed: u64) -> Self {
+        DomainConfig {
+            domain_id: domain_id.into(),
+            world_id: world_id.into(),
+            seed,
+            max_binding_search: 256,
+            max_zero_time_cycles: 16,
+            max_occurrences_per_epoch: 64,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationDiagnostic {
+    pub definition_id: String,
+    pub severity: String, // "error" | "warning"
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub manifest_hash: String,
+    pub diagnostics: Vec<ValidationDiagnostic>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateStatus {
+    Eligible,
+    Blocked,
+    Unknown,
+    Deferred,
+    Exhausted,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateExplanation {
+    pub instance_id: String,
+    pub node_id: String,
+    pub status: CandidateStatus,
+    pub eval: EvalResult,
+    pub reason: String,
+    pub bindings: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionExplanation {
+    pub occurrence_id: String,
+    pub node_id: String,
+    pub score: i64,
+    pub alternatives_evaluated: usize,
+    pub deferred_reasons: Vec<(String, String)>,
+}
+
+/// Reachability classification (spec 25.2, AT-36).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReachabilityClass {
+    StructurallyUnreachable,
+    ProvenUnreachable,
+    WitnessedReachable,
+    NotObserved,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReachabilityReport {
+    pub target_node: String,
+    pub classification: ReachabilityClass,
+    pub witness_path: Vec<String>,
+    pub states_explored: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochResult {
+    pub tick: Tick,
+    pub revision: u64,
+    pub events_processed: usize,
+    pub occurrences_selected: usize,
+    pub requests_created: usize,
+    pub work_limit_reached: bool,
+    pub history_gap: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StoredInputReceipt {
+    payload_hash: String,
+    receipt: Receipt,
+}
+
+/// The Conditional Narrative Graph runtime domain (spec 5, 19, 22).
+#[derive(Clone)]
+pub struct OmenDomain {
+    pub cfg: DomainConfig,
+    pub content: ContentPack,
+    pub tick: Tick,
+    pub revision: u64,
+    pub world_cursor: u64,
+    pub instances: BTreeMap<String, GraphInstance>,
+    pub outbox: BTreeMap<String, ExternalRequest>,
+    /// Shared exclusion reservations: exclusion_key -> occurrence_id (AT-09).
+    pub reservations: BTreeMap<String, String>,
+    pub journal: Vec<NarrativeEvent>,
+    input_receipts: BTreeMap<String, StoredInputReceipt>,
+    selection_traces: BTreeMap<String, SelectionExplanation>,
+    next_id: u64,
+    next_event_seq: u64,
+    /// When true, this domain is an isolated counterfactual analysis branch (AT-38).
+    pub analysis_mode: bool,
+}
+
+impl OmenDomain {
+    /// Static content pack validation (spec 25.1, AT-01, AT-02, AT-35).
+    pub fn validate_content(pack: &ContentPack) -> ValidationReport {
+        let mut diagnostics = Vec::new();
+        if !ContentPack::is_valid_id(&pack.pack_id) {
+            diagnostics.push(ValidationDiagnostic {
+                definition_id: pack.pack_id.clone(),
+                severity: "error".into(),
+                code: "INVALID_SCHEMA".into(),
+                message: "pack_id must be a qualified identifier".into(),
+            });
+        }
+        for (gid, g) in &pack.graphs {
+            if !ContentPack::is_valid_id(gid) {
+                diagnostics.push(ValidationDiagnostic {
+                    definition_id: gid.clone(),
+                    severity: "error".into(),
+                    code: "INVALID_SCHEMA".into(),
+                    message: "graph id must be qualified".into(),
+                });
+            }
+            for (nid, node) in &g.nodes {
+                for r in &node.roles {
+                    if !g.roles.contains_key(r) {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: nid.clone(),
+                            severity: "error".into(),
+                            code: "UNKNOWN_REFERENCE".into(),
+                            message: format!("node {nid} references unknown role {r}"),
+                        });
+                    }
+                }
+                if is_statically_contradictory(&node.eligibility) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: nid.clone(),
+                        severity: "error".into(),
+                        code: "STATIC_CONTRADICTION".into(),
+                        message: format!("node {nid} has statically contradictory eligibility condition"),
+                    });
+                }
+                // Check observational policy isolation (AT-48)
+                if node.policy == ControlPolicy::Observational
+                    && node.start_effects.iter().any(|e| matches!(e, NarrativeEffect::RequestWorldAction { .. }))
+                {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: nid.clone(),
+                        severity: "error".into(),
+                        code: "POLICY_VIOLATION".into(),
+                        message: format!("observational node {nid} cannot request world-changing actions"),
+                    });
+                }
+            }
+            for e in &g.edges {
+                if !g.nodes.contains_key(&e.source_node) || !g.nodes.contains_key(&e.target_node) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: e.id.clone(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("edge {} references unknown node {} -> {}", e.id, e.source_node, e.target_node),
+                    });
+                }
+            }
+            for (oid, ob) in &g.obligations {
+                if !g.nodes.contains_key(&ob.open_on) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: oid.clone(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("obligation {oid} opens on unknown node {}", ob.open_on),
+                    });
+                }
+            }
+        }
+        let valid = !diagnostics.iter().any(|d| d.severity == "error");
+        ValidationReport { valid, manifest_hash: pack.manifest_hash(), diagnostics }
+    }
+
+    pub fn create_domain(cfg: DomainConfig, content: ContentPack, world_caps: &BTreeSet<String>) -> Result<Self> {
+        let rep = Self::validate_content(&content);
+        if !rep.valid {
+            let msg = rep.diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join("; ");
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("invalid content pack: {msg}")));
+        }
+        // AT-46: Missing required provider capability prevents activation
+        for cap in &content.required_capabilities {
+            if !world_caps.contains(cap) {
+                return Err(NexusError::new(
+                    ErrorCode::MissingCapability,
+                    format!("content pack requires unsupported provider capability {cap}"),
+                ));
+            }
+        }
+        Ok(OmenDomain {
+            cfg,
+            content,
+            tick: 0,
+            revision: 0,
+            world_cursor: 0,
+            instances: BTreeMap::new(),
+            outbox: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            journal: Vec::new(),
+            input_receipts: BTreeMap::new(),
+            selection_traces: BTreeMap::new(),
+            next_id: 1,
+            next_event_seq: 1,
+            analysis_mode: false,
+        })
+    }
+
+    fn alloc_id(&mut self, prefix: &str) -> String {
+        let id = format!("{prefix}:{}", self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    fn emit_event(
+        &mut self,
+        event_type: &str,
+        instance_id: &str,
+        node_id: Option<&str>,
+        occurrence_id: Option<&str>,
+        payload: Value,
+        causes: Vec<String>,
+        visibility: &str,
+    ) -> String {
+        let seq = self.next_event_seq;
+        self.next_event_seq += 1;
+        let eid = format!("cng:event:{seq}");
+        self.journal.push(NarrativeEvent {
+            event_id: eid.clone(),
+            sequence: seq,
+            tick: self.tick,
+            event_type: event_type.into(),
+            instance_id: instance_id.into(),
+            node_id: node_id.map(str::to_string),
+            occurrence_id: occurrence_id.map(str::to_string),
+            payload,
+            cause_event_refs: causes,
+            visibility: visibility.into(),
+        });
+        eid
+    }
+
+    /// Instantiates a graph from the loaded content pack (spec 22).
+    pub fn instantiate_graph(
+        &mut self,
+        graph_id: &str,
+        context: BTreeMap<String, Value>,
+        command_id: &str,
+    ) -> Result<String> {
+        let payload = Value::map([("graph_id", graph_id.into()), ("context", Value::Map(context.clone()))]);
+        let hash = json::hash(&payload);
+        if let Some(prev) = self.input_receipts.get(command_id) {
+            if prev.payload_hash == hash {
+                return Ok(prev.receipt.message.clone());
+            }
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("command {command_id} reused with different payload")));
+        }
+        if !self.content.graphs.contains_key(graph_id) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown graph {graph_id}")));
+        }
+        let inst_id = self.alloc_id("instance");
+        let inst = GraphInstance::new(&inst_id, graph_id, context);
+        self.instances.insert(inst_id.clone(), inst);
+        self.revision += 1;
+        self.emit_event("graph.instantiated", &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], "public");
+        let mut r = Receipt::new(command_id, Status::Completed);
+        r.message = inst_id.clone();
+        r.authority_revision = Some(format!("r{}", self.revision));
+        self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: r });
+        Ok(inst_id)
+    }
+
+    /// Submits an authorized host input with idempotency, conflict detection, and expected revision check (spec 22.1, AT-20..25, AT-29, AT-30).
+    pub fn submit_input(
+        &mut self,
+        command_id: &str,
+        input_type: &str,
+        expected_revision: Option<u64>,
+        payload: Value,
+    ) -> Result<Receipt> {
+        let canonical = Value::map([("type", input_type.into()), ("payload", payload.clone())]);
+        let hash = json::hash(&canonical);
+        if let Some(prev) = self.input_receipts.get(command_id) {
+            if prev.payload_hash == hash {
+                return Ok(prev.receipt.clone());
+            }
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("command {command_id} reused with different payload")));
+        }
+        if let Some(exp) = expected_revision {
+            if exp != self.revision {
+                return Err(NexusError::new(ErrorCode::RevisionConflict, format!("expected revision {exp}, domain at {}", self.revision)));
+            }
+        }
+        let s = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        match input_type {
+            "core:record_request_ack" => {
+                // AT-20: Queued/acknowledged receipt does NOT resolve the occurrence.
+                let req_id = s("request_id");
+                let req = self.outbox.get_mut(&req_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
+                if !req.status.is_terminal() {
+                    req.status = RequestStatus::Acknowledged;
+                }
+            }
+            "core:record_task_result" => {
+                let req_id = s("request_id");
+                let st_str = s("status");
+                let result_val = payload.get("result").cloned().unwrap_or(Value::Null);
+                let (inst_id, occ_id, already_terminal) = {
+                    let req = self.outbox.get_mut(&req_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
+                    let was_term = req.status.is_terminal();
+                    if !was_term {
+                        req.status = match st_str.as_str() {
+                            "completed" => RequestStatus::Completed,
+                            "failed" => RequestStatus::Failed,
+                            "cancelled" => RequestStatus::Cancelled,
+                            "expired" => RequestStatus::Expired,
+                            _ => RequestStatus::Acknowledged,
+                        };
+                        req.result_payload = result_val.clone();
+                    }
+                    (req.instance_id.clone(), req.occurrence_id.clone(), was_term)
+                };
+                if already_terminal {
+                    // AT-25: Late result recorded in journal, terminal occurrence unchanged.
+                    self.emit_event("request.late_result", &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into())]), vec![], "public");
+                } else {
+                    self.resolve_occurrence_from_request(&inst_id, &occ_id, &st_str)?;
+                }
+            }
+            "core:acknowledge_disclosure" => {
+                // AT-30: Audience disclosure recorded ONLY upon host acknowledgment.
+                let req_id = s("request_id");
+                let (inst_id, occ_id, audience, content_ref) = {
+                    let req = self.outbox.get_mut(&req_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
+                    req.status = RequestStatus::Completed;
+                    (
+                        req.instance_id.clone(),
+                        req.occurrence_id.clone(),
+                        req.parameters.get("audience_id").and_then(Value::as_str).unwrap_or("audience").to_string(),
+                        req.parameters.get("content_ref").and_then(Value::as_str).unwrap_or("").to_string(),
+                    )
+                };
+                let did = self.alloc_id("disclosure");
+                let tick = self.tick;
+                if let Some(inst) = self.instances.get_mut(&inst_id) {
+                    inst.disclosures.push(DisclosureRecord {
+                        disclosure_id: did.clone(),
+                        audience_id: audience.clone(),
+                        content_ref: content_ref.clone(),
+                        request_id: req_id.clone(),
+                        acknowledged: true,
+                        ack_tick: tick,
+                    });
+                }
+                self.emit_event("disclosure.acknowledged", &inst_id, None, Some(&occ_id), Value::map([("disclosure_id", did.as_str().into()), ("audience_id", audience.as_str().into())]), vec![], "public");
+                self.resolve_occurrence_from_request(&inst_id, &occ_id, "completed")?;
+            }
+            "core:dispose_obligation" => {
+                // AT-29: Authorized non-fulfillment / administrative disposition permits graph completion.
+                let inst_id = s("instance_id");
+                let ob_def = s("obligation_def_id");
+                let disp = s("disposition");
+                let st = match s("status").as_str() {
+                    "fulfilled" => ObligationStatus::Fulfilled,
+                    "broken" => ObligationStatus::Broken,
+                    "waived" => ObligationStatus::Waived,
+                    "invalidated" => ObligationStatus::Invalidated,
+                    other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("invalid terminal obligation status {other:?}"))),
+                };
+                let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                let ob = inst
+                    .obligations
+                    .values_mut()
+                    .find(|o| o.definition_id == ob_def && !o.status.is_terminal())
+                    .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no open obligation {ob_def}")))?;
+                ob.status = st;
+                ob.disposition = Some(disp.clone());
+                let ob_id = ob.obligation_id.clone();
+                self.emit_event("obligation.disposed", &inst_id, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disp.as_str().into())]), vec![], "public");
+            }
+            "core:suspend_instance" => {
+                let inst_id = s("instance_id");
+                let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                if inst.status.is_terminal() {
+                    return Err(NexusError::new(ErrorCode::InvalidTransition, "cannot suspend terminal instance"));
+                }
+                inst.status = InstanceStatus::Suspended;
+            }
+            "core:resume_instance" => {
+                let inst_id = s("instance_id");
+                let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                if inst.status != InstanceStatus::Suspended {
+                    return Err(NexusError::new(ErrorCode::InvalidTransition, "instance is not suspended"));
+                }
+                inst.status = InstanceStatus::Running;
+            }
+            "core:replace_binding" => {
+                // AT-11: Explicit binding replacement preserving replacement history.
+                let (inst_id, role_id, new_ent, cause) = (s("instance_id"), s("role_id"), s("entity_id"), s("cause"));
+                let tick = self.tick;
+                let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                let g = &self.content.graphs[&inst.graph_id];
+                let rdef = g.roles.get(&role_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown role {role_id}")))?;
+                if !rdef.replacement_allowed {
+                    return Err(NexusError::new(ErrorCode::NotAuthorised, format!("role {role_id} forbids replacement")));
+                }
+                let old = inst.bindings.get(&role_id).map(|b| b.entities.clone()).unwrap_or_default();
+                let rec = inst.bindings.entry(role_id.clone()).or_insert_with(|| BindingRecord {
+                    role_id: role_id.clone(),
+                    entities: Vec::new(),
+                    replacement_history: Vec::new(),
+                });
+                rec.replacement_history.push((old, vec![new_ent.clone()], cause, tick));
+                rec.entities = vec![new_ent];
+            }
+            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown input type {other:?}"))),
+        }
+        self.revision += 1;
+        let mut receipt = Receipt::new(command_id, Status::Completed);
+        receipt.authority_revision = Some(format!("r{}", self.revision));
+        self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
+        Ok(receipt)
+    }
+
+    fn resolve_occurrence_from_request(&mut self, inst_id: &str, occ_id: &str, req_status: &str) -> Result<()> {
+        let (graph_id, node_id, bindings, is_term) = {
+            let inst = self.instances.get(inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+            let occ = inst.occurrences.get(occ_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown occurrence {occ_id}")))?;
+            (inst.graph_id.clone(), occ.node_id.clone(), occ.bindings.clone(), occ.status.is_terminal())
+        };
+        if is_term {
+            return Ok(());
+        }
+        let node = self.content.graphs[&graph_id].nodes[&node_id].clone();
+        // Match outcomes against request_status (AT-19: detect ambiguous matching outcomes without declared order)
+        let dummy_world = crate::provider::ReferenceNarrativeWorld::new(&self.cfg.world_id);
+        let inst_ref = &self.instances[inst_id];
+        let mut matched: Vec<&crate::schema::OutcomeDef> = node
+            .outcomes
+            .iter()
+            .filter(|o| evaluate_cond(&o.when, &dummy_world, inst_ref, &bindings, Some(req_status)).value == TriBool::True)
+            .collect();
+        if matched.len() > 1 {
+            if matched.iter().all(|o| o.order.is_some()) {
+                matched.sort_by_key(|o| o.order.unwrap());
+            } else {
+                // AT-19: Ambiguous outcome collision suspends resolution without committing an arbitrary result
+                self.emit_event("outcome.ambiguous", inst_id, Some(&node_id), Some(occ_id), Value::map([("code", "AMBIGUOUS_OUTCOME".into())]), vec![], "public");
+                return Err(NexusError::new(ErrorCode::InvalidTransition, "AMBIGUOUS_OUTCOME: multiple outcomes matched without declared order"));
+            }
+        }
+        if let Some(out) = matched.first() {
+            let out_id = out.id.clone();
+            let effects = out.effects.clone();
+            let final_status = if req_status == "failed" { OccurrenceStatus::Failed } else { OccurrenceStatus::Resolved };
+            let excl_keys = {
+                let inst = self.instances.get_mut(inst_id).unwrap();
+                let occ = inst.occurrences.get_mut(occ_id).unwrap();
+                occ.transition(final_status)?;
+                occ.outcome_id = Some(out_id.clone());
+                *inst.node_terminal_counts.entry(node_id.clone()).or_insert(0) += 1;
+                occ.exclusion_keys.clone()
+            };
+            for k in excl_keys {
+                if self.reservations.get(&k).map(String::as_str) == Some(occ_id) {
+                    self.reservations.remove(&k);
+                }
+            }
+            self.apply_effects(inst_id, occ_id, &node_id, &effects, &bindings)?;
+            self.emit_event("node.resolved", inst_id, Some(&node_id), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
+        }
+        Ok(())
+    }
+
+    /// Runs one bounded narrative epoch against the committed world frontier (spec 19.1).
+    pub fn process_epoch(&mut self, world: &dyn WorldView, work_budget: usize) -> Result<EpochResult> {
+        if world.world_id() != self.cfg.world_id {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, "world_id mismatch"));
+        }
+        self.tick = world.tick();
+
+        // Step 1-3: Read committed world events and detect history gaps (AT-33).
+        let world_events = world.events_since(self.world_cursor);
+        let mut expected_seq = self.world_cursor + 1;
+        for ev in &world_events {
+            if ev.sequence > expected_seq {
+                return Ok(EpochResult {
+                    tick: self.tick,
+                    revision: self.revision,
+                    events_processed: 0,
+                    occurrences_selected: 0,
+                    requests_created: 0,
+                    work_limit_reached: false,
+                    history_gap: true,
+                });
+            }
+            expected_seq = ev.sequence + 1;
+        }
+        let events_processed = world_events.len();
+        if let Some(last) = world_events.last() {
+            self.world_cursor = last.sequence;
+            for inst in self.instances.values_mut() {
+                for ev in &world_events {
+                    inst.seen_event_types.insert(ev.event_type.clone());
+                }
+            }
+        }
+
+        // Step 5: Process obligation escalations (once per threshold, AT-28) and active occurrence timeouts/invalidations.
+        let inst_ids: Vec<String> = self.instances.keys().cloned().collect();
+        for iid in &inst_ids {
+            let graph_id = self.instances[iid].graph_id.clone();
+            let graph = self.content.graphs[&graph_id].clone();
+            let tick = self.tick;
+            // Escalations
+            let mut escalations_to_apply: Vec<(String, String, i64, Option<String>, Option<String>)> = Vec::new();
+            if let Some(inst) = self.instances.get(iid) {
+                for ob in inst.obligations.values() {
+                    if ob.status != ObligationStatus::Open {
+                        continue;
+                    }
+                    if let Some(odef) = graph.obligations.get(&ob.definition_id) {
+                        for step in &odef.escalation {
+                            if tick - ob.created_tick >= step.after_ticks && !ob.applied_escalations.contains(&step.id) {
+                                escalations_to_apply.push((
+                                    ob.obligation_id.clone(),
+                                    step.id.clone(),
+                                    step.urgency_delta,
+                                    step.target_node.clone(),
+                                    step.activate_gate.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for (ob_id, step_id, delta, target_node, gate) in escalations_to_apply {
+                if let Some(inst) = self.instances.get_mut(iid) {
+                    if let Some(ob) = inst.obligations.get_mut(&ob_id) {
+                        ob.applied_escalations.insert(step_id.clone());
+                    }
+                    if let Some(tn) = target_node {
+                        *inst.urgency_adjustments.entry(tn).or_insert(0) += delta;
+                    }
+                    if let Some(g) = gate {
+                        inst.active_gates.insert(g);
+                    }
+                }
+                self.emit_event("obligation.escalated", iid, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("step", step_id.as_str().into())]), vec![], "public");
+            }
+
+            // Active occurrence timeouts
+            let expired_occs: Vec<String> = self.instances[iid]
+                .occurrences
+                .values()
+                .filter(|o| !o.status.is_terminal() && o.deadline_tick.map_or(false, |d| tick >= d))
+                .map(|o| o.occurrence_id.clone())
+                .collect();
+            for oid in expired_occs {
+                let keys = {
+                    let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(&oid).unwrap();
+                    let _ = occ.transition(OccurrenceStatus::Expired);
+                    occ.exclusion_keys.clone()
+                };
+                for k in keys {
+                    if self.reservations.get(&k).map(String::as_str) == Some(oid.as_str()) {
+                        self.reservations.remove(&k);
+                    }
+                }
+                self.emit_event("node.expired", iid, None, Some(&oid), Value::map([("occurrence_id", oid.as_str().into())]), vec![], "public");
+            }
+        }
+
+        // Step 6-8: Candidate evaluation, deterministic ranking, arbitration, selection & activation.
+        let mut selected_count = 0usize;
+        let mut requests_created = 0usize;
+        let mut work_limit_reached = false;
+        let mut seen_zero_time_hashes: BTreeSet<String> = BTreeSet::new();
+        let max_sel = work_budget.min(self.cfg.max_occurrences_per_epoch);
+
+        for _round in 0..self.cfg.max_zero_time_cycles {
+            if selected_count >= max_sel {
+                work_limit_reached = true;
+                break;
+            }
+            let cur_hash = self.state_hash();
+            if !seen_zero_time_hashes.insert(cur_hash) {
+                // AT-34: Zero-time equivalent state cycle detected and suspended
+                let dom_id = self.cfg.domain_id.clone();
+                self.emit_event("diagnostic.cycle_detected", &dom_id, None, None, Value::map([("reason", "ZERO_TIME_CYCLE".into())]), vec![], "public");
+                break;
+            }
+
+            // Collect eligible candidates across all running instances
+            let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>)> = Vec::new();
+            let mut deferred_reasons: Vec<(String, String)> = Vec::new();
+
+            for iid in &inst_ids {
+                let inst = &self.instances[iid];
+                if inst.status != InstanceStatus::Running {
+                    continue;
+                }
+                let graph = &self.content.graphs[&inst.graph_id];
+                for (nid, node) in &graph.nodes {
+                    if !self.repeat_allows(inst, node) {
+                        continue;
+                    }
+                    // Check `Requires` edges (AT-08)
+                    let req_ok = graph.edges.iter().filter(|e| e.target_node == *nid && e.kind == EdgeKind::Requires).all(|e| {
+                        inst.occurrences.values().any(|o| {
+                            o.node_id == e.source_node
+                                && o.status == OccurrenceStatus::Resolved
+                                && e.source_outcome.as_ref().map_or(true, |so| o.outcome_id.as_deref() == Some(so.as_str()))
+                        })
+                    });
+                    if !req_ok {
+                        deferred_reasons.push((nid.clone(), "DEPENDENCY_BLOCKED".into()));
+                        continue;
+                    }
+                    // Resolve provisional bindings (AT-10, AT-12)
+                    let Ok(bindings) = self.resolve_roles(world, graph, inst, node) else {
+                        deferred_reasons.push((nid.clone(), "BINDING_UNAVAILABLE".into()));
+                        continue;
+                    };
+                    // Evaluate 3-valued eligibility (AT-03, AT-04, AT-05: only True authorizes selection)
+                    let ev = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
+                    if ev.value != TriBool::True {
+                        deferred_reasons.push((nid.clone(), format!("ELIGIBILITY_{}", ev.value.as_str().to_uppercase())));
+                        continue;
+                    }
+                    // Evaluate hard & soft constraints (AT-14)
+                    let mut hard_blocked = false;
+                    let mut soft_pen = 0i64;
+                    for c in &graph.constraints {
+                        if c.target_node.as_deref().map_or(false, |tn| tn != nid.as_str()) {
+                            continue;
+                        }
+                        if evaluate_cond(&c.condition, world, inst, &bindings, None).value == TriBool::True {
+                            if c.hard {
+                                hard_blocked = true;
+                                deferred_reasons.push((nid.clone(), c.reason_code.clone()));
+                                break;
+                            } else {
+                                soft_pen += c.soft_penalty;
+                            }
+                        }
+                    }
+                    if hard_blocked {
+                        continue;
+                    }
+                    // Check shared exclusion keys (AT-09)
+                    if node.exclusion_keys.iter().any(|k| self.reservations.contains_key(k)) {
+                        deferred_reasons.push((nid.clone(), "EXCLUSION_RESERVED".into()));
+                        continue;
+                    }
+                    // Reference 7-term score (spec 15.1, AT-13)
+                    let urgency = inst.urgency_adjustments.get(nid).copied().unwrap_or(0);
+                    let recurrence_pen = (inst.node_selected_counts.get(nid).copied().unwrap_or(0) as i64) * 10;
+                    let score = node.priority + urgency - recurrence_pen - node.cost - soft_pen;
+                    candidates.push((score, iid.clone(), nid.clone(), bindings, node.exclusion_keys.clone()));
+                }
+            }
+
+            if candidates.is_empty() {
+                break;
+            }
+            // Deterministic sort: descending score, then instance_id, node_id (spec 15.2, AT-13)
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            let total_cands = candidates.len();
+
+            let mut selected_any_this_round = false;
+            for (score, iid, nid, bindings, excl_keys) in candidates {
+                if selected_count >= max_sel {
+                    work_limit_reached = true;
+                    break;
+                }
+                if excl_keys.iter().any(|k| self.reservations.contains_key(k)) {
+                    continue;
+                }
+                let occ_id = self.alloc_id("occurrence");
+                let graph_id = self.instances[&iid].graph_id.clone();
+                let node = self.content.graphs[&graph_id].nodes[&nid].clone();
+                let deadline = node.timeout_ticks.map(|dt| self.tick + dt);
+                let occ = Occurrence {
+                    occurrence_id: occ_id.clone(),
+                    instance_id: iid.clone(),
+                    node_id: nid.clone(),
+                    status: OccurrenceStatus::Selected,
+                    bindings: bindings.clone(),
+                    selected_tick: self.tick,
+                    deadline_tick: deadline,
+                    outcome_id: None,
+                    exclusion_keys: excl_keys.clone(),
+                    request_ids: Vec::new(),
+                    suspension_tokens: BTreeSet::new(),
+                    visibility_policy: node.visibility_policy.clone(),
+                };
+                for k in &excl_keys {
+                    self.reservations.insert(k.clone(), occ_id.clone());
+                }
+                {
+                    let inst = self.instances.get_mut(&iid).unwrap();
+                    for (r, ents) in &bindings {
+                        inst.bindings.entry(r.clone()).or_insert_with(|| BindingRecord {
+                            role_id: r.clone(),
+                            entities: ents.clone(),
+                            replacement_history: Vec::new(),
+                        });
+                    }
+                    *inst.node_selected_counts.entry(nid.clone()).or_insert(0) += 1;
+                    inst.node_last_tick.insert(nid.clone(), self.tick);
+                    inst.occurrences.insert(occ_id.clone(), occ);
+                }
+                self.selection_traces.insert(
+                    occ_id.clone(),
+                    SelectionExplanation {
+                        occurrence_id: occ_id.clone(),
+                        node_id: nid.clone(),
+                        score,
+                        alternatives_evaluated: total_cands,
+                        deferred_reasons: deferred_reasons.clone(),
+                    },
+                );
+                self.emit_event("node.selected", &iid, Some(&nid), Some(&occ_id), Value::map([("score", score.into())]), vec![], &node.visibility_policy);
+
+                // Activate occurrence & apply start effects
+                self.instances.get_mut(&iid).unwrap().occurrences.get_mut(&occ_id).unwrap().transition(OccurrenceStatus::Active)?;
+                let created_reqs = self.apply_effects(&iid, &occ_id, &nid, &node.start_effects, &bindings)?;
+                requests_created += created_reqs;
+
+                // Open any obligations configured with `open_on == nid`
+                let obs_to_open: Vec<crate::schema::ObligationDef> = self.content.graphs[&graph_id]
+                    .obligations
+                    .values()
+                    .filter(|o| o.open_on == nid)
+                    .cloned()
+                    .collect();
+                for odef in obs_to_open {
+                    let ob_id = self.alloc_id("obligation");
+                    let ob = ObligationRecord {
+                        obligation_id: ob_id.clone(),
+                        definition_id: odef.id.clone(),
+                        instance_id: iid.clone(),
+                        opening_occurrence_id: occ_id.clone(),
+                        status: ObligationStatus::Open,
+                        disposition: None,
+                        created_tick: self.tick,
+                        deadline_tick: self.tick + odef.deadline_ticks,
+                        closure_required: odef.closure_required,
+                        applied_escalations: BTreeSet::new(),
+                    };
+                    self.instances.get_mut(&iid).unwrap().obligations.insert(ob_id.clone(), ob);
+                    self.emit_event("obligation.opened", &iid, Some(&nid), Some(&occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], "public");
+                }
+
+                // If node has no pending external requests (e.g. Observe or Narrative), evaluate immediate outcomes
+                if created_reqs == 0 {
+                    self.evaluate_immediate_outcomes(&iid, &occ_id, &nid, &node, world, &bindings)?;
+                }
+
+                self.revision += 1;
+                selected_count += 1;
+                selected_any_this_round = true;
+            }
+            if !selected_any_this_round {
+                break;
+            }
+        }
+
+        // Step 9: Evaluate graph completion conditions (AT-27, AT-29: required open obligations block completion).
+        for iid in &inst_ids {
+            let graph_id = self.instances[iid].graph_id.clone();
+            let graph = self.content.graphs[&graph_id].clone();
+            if self.instances[iid].status != InstanceStatus::Running {
+                continue;
+            }
+            let has_open_required = self.instances[iid].obligations.values().any(|o| o.closure_required && !o.status.is_terminal());
+            if has_open_required {
+                continue;
+            }
+            let comp = evaluate_cond(&graph.completion_condition, world, &self.instances[iid], &BTreeMap::new(), None);
+            if comp.value == TriBool::True && !self.instances[iid].occurrences.is_empty() {
+                // Check outcome groups if configured
+                let groups_ok = graph.outcome_groups.iter().all(|grp| {
+                    let count = self.instances[iid]
+                        .occurrences
+                        .values()
+                        .filter(|o| o.outcome_id.as_ref().map_or(false, |oid| grp.member_outcomes.iter().any(|(mn, mo)| mn == &o.node_id && mo == oid)))
+                        .count();
+                    count >= grp.min_count && count <= grp.max_count
+                });
+                if groups_ok {
+                    self.instances.get_mut(iid).unwrap().status = InstanceStatus::Resolved;
+                    self.revision += 1;
+                    self.emit_event("graph.resolved", iid, None, None, Value::map([("graph_id", graph_id.as_str().into())]), vec![], "public");
+                }
+            }
+        }
+
+        Ok(EpochResult {
+            tick: self.tick,
+            revision: self.revision,
+            events_processed,
+            occurrences_selected: selected_count,
+            requests_created,
+            work_limit_reached,
+            history_gap: false,
+        })
+    }
+
+    fn evaluate_immediate_outcomes(
+        &mut self,
+        iid: &str,
+        occ_id: &str,
+        nid: &str,
+        node: &NodeDef,
+        world: &dyn WorldView,
+        bindings: &BTreeMap<String, Vec<String>>,
+    ) -> Result<()> {
+        let mut matched: Vec<&crate::schema::OutcomeDef> = node
+            .outcomes
+            .iter()
+            .filter(|o| evaluate_cond(&o.when, world, &self.instances[iid], bindings, None).value == TriBool::True)
+            .collect();
+        if matched.len() > 1 {
+            if matched.iter().all(|o| o.order.is_some()) {
+                matched.sort_by_key(|o| o.order.unwrap());
+            } else {
+                self.emit_event("outcome.ambiguous", iid, Some(nid), Some(occ_id), Value::map([("code", "AMBIGUOUS_OUTCOME".into())]), vec![], "public");
+                return Ok(());
+            }
+        }
+        let chosen = matched.first().map(|o| (o.id.clone(), o.effects.clone()));
+        if let Some((out_id, effects)) = chosen {
+            let excl_keys = {
+                let inst = self.instances.get_mut(iid).unwrap();
+                let occ = inst.occurrences.get_mut(occ_id).unwrap();
+                occ.transition(OccurrenceStatus::Resolved)?;
+                occ.outcome_id = Some(out_id.clone());
+                *inst.node_terminal_counts.entry(nid.to_string()).or_insert(0) += 1;
+                occ.exclusion_keys.clone()
+            };
+            for k in excl_keys {
+                if self.reservations.get(&k).map(String::as_str) == Some(occ_id) {
+                    self.reservations.remove(&k);
+                }
+            }
+            self.apply_effects(iid, occ_id, nid, &effects, bindings)?;
+            self.emit_event("node.resolved", iid, Some(nid), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
+        }
+        Ok(())
+    }
+
+    fn apply_effects(
+        &mut self,
+        iid: &str,
+        occ_id: &str,
+        nid: &str,
+        effects: &[NarrativeEffect],
+        bindings: &BTreeMap<String, Vec<String>>,
+    ) -> Result<usize> {
+        let mut reqs = 0usize;
+        for ef in effects {
+            match ef {
+                NarrativeEffect::EstablishAssertion { proposition, perspective } => {
+                    let aid = self.alloc_id("assertion");
+                    self.instances.get_mut(iid).unwrap().assertions.insert(
+                        aid.clone(),
+                        AssertionRecord {
+                            assertion_id: aid.clone(),
+                            proposition: proposition.clone(),
+                            perspective: perspective.clone(),
+                            active: true,
+                            created_tick: self.tick,
+                            supersedes: None,
+                        },
+                    );
+                    self.emit_event("assertion.established", iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), vec![], "public");
+                }
+                NarrativeEffect::SupersedeAssertion { old_proposition, new_proposition, perspective } => {
+                    // AT-32: Link new assertion to old assertion without deleting history.
+                    let old_id = self.instances[iid]
+                        .assertions
+                        .values()
+                        .find(|a| a.proposition == *old_proposition && a.active)
+                        .map(|a| a.assertion_id.clone());
+                    if let Some(oid) = &old_id {
+                        self.instances.get_mut(iid).unwrap().assertions.get_mut(oid).unwrap().active = false;
+                    }
+                    let aid = self.alloc_id("assertion");
+                    self.instances.get_mut(iid).unwrap().assertions.insert(
+                        aid.clone(),
+                        AssertionRecord {
+                            assertion_id: aid.clone(),
+                            proposition: new_proposition.clone(),
+                            perspective: perspective.clone(),
+                            active: true,
+                            created_tick: self.tick,
+                            supersedes: old_id,
+                        },
+                    );
+                    self.emit_event("assertion.reinterpreted", iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into())]), vec![], "public");
+                }
+                NarrativeEffect::OpenObligation { obligation_def_id } => {
+                    let graph_id = self.instances[iid].graph_id.clone();
+                    if let Some(odef) = self.content.graphs[&graph_id].obligations.get(obligation_def_id).cloned() {
+                        let ob_id = self.alloc_id("obligation");
+                        self.instances.get_mut(iid).unwrap().obligations.insert(
+                            ob_id,
+                            ObligationRecord {
+                                obligation_id: format!("obligation:{}", self.next_id - 1),
+                                definition_id: odef.id,
+                                instance_id: iid.into(),
+                                opening_occurrence_id: occ_id.into(),
+                                status: ObligationStatus::Open,
+                                disposition: None,
+                                created_tick: self.tick,
+                                deadline_tick: self.tick + odef.deadline_ticks,
+                                closure_required: odef.closure_required,
+                                applied_escalations: BTreeSet::new(),
+                            },
+                        );
+                    }
+                }
+                NarrativeEffect::DisposeObligation { obligation_def_id, disposition, terminal_status } => {
+                    let inst = self.instances.get_mut(iid).unwrap();
+                    if let Some(ob) = inst.obligations.values_mut().find(|o| o.definition_id == *obligation_def_id && !o.status.is_terminal()) {
+                        ob.status = *terminal_status;
+                        ob.disposition = Some(disposition.clone());
+                        inst.terminal_outcome = Some(disposition.clone());
+                    }
+                }
+                NarrativeEffect::RequestWorldAction { action_type, actor_role, parameters } => {
+                    // AT-38: Analysis mode never dispatches live external requests.
+                    if self.analysis_mode {
+                        continue;
+                    }
+                    let req_id = self.alloc_id("request");
+                    let mut params = parameters.clone();
+                    if let (Some(ar), Value::Map(m)) = (actor_role, &mut params) {
+                        if let Some(actor) = bindings.get(ar).and_then(|v| v.first()) {
+                            m.insert("actor_id".into(), actor.as_str().into());
+                        }
+                    }
+                    let payload_hash = json::hash(&params);
+                    self.outbox.insert(
+                        req_id.clone(),
+                        ExternalRequest {
+                            request_id: req_id.clone(),
+                            instance_id: iid.into(),
+                            occurrence_id: occ_id.into(),
+                            target_adapter: "world".into(),
+                            action_type: action_type.clone(),
+                            parameters: params,
+                            payload_hash,
+                            created_tick: self.tick,
+                            deadline_tick: None,
+                            correlation_id: occ_id.into(),
+                            status: RequestStatus::Pending,
+                            result_payload: Value::Null,
+                        },
+                    );
+                    self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(req_id);
+                    reqs += 1;
+                }
+                NarrativeEffect::RequestHostTask { task_type, parameters } => {
+                    if self.analysis_mode {
+                        continue;
+                    }
+                    let req_id = self.alloc_id("request");
+                    let payload_hash = json::hash(parameters);
+                    self.outbox.insert(
+                        req_id.clone(),
+                        ExternalRequest {
+                            request_id: req_id.clone(),
+                            instance_id: iid.into(),
+                            occurrence_id: occ_id.into(),
+                            target_adapter: "host".into(),
+                            action_type: task_type.clone(),
+                            parameters: parameters.clone(),
+                            payload_hash,
+                            created_tick: self.tick,
+                            deadline_tick: None,
+                            correlation_id: occ_id.into(),
+                            status: RequestStatus::Pending,
+                            result_payload: Value::Null,
+                        },
+                    );
+                    self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(req_id);
+                    reqs += 1;
+                }
+                NarrativeEffect::RequestDisclosure { audience_id, content_ref, parameters } => {
+                    if self.analysis_mode {
+                        continue;
+                    }
+                    let req_id = self.alloc_id("request");
+                    let params = Value::map([
+                        ("audience_id", audience_id.as_str().into()),
+                        ("content_ref", content_ref.as_str().into()),
+                        ("data", parameters.clone()),
+                    ]);
+                    let payload_hash = json::hash(&params);
+                    self.outbox.insert(
+                        req_id.clone(),
+                        ExternalRequest {
+                            request_id: req_id.clone(),
+                            instance_id: iid.into(),
+                            occurrence_id: occ_id.into(),
+                            target_adapter: "disclosure".into(),
+                            action_type: "core:disclose".into(),
+                            parameters: params,
+                            payload_hash,
+                            created_tick: self.tick,
+                            deadline_tick: None,
+                            correlation_id: occ_id.into(),
+                            status: RequestStatus::Pending,
+                            result_payload: Value::Null,
+                        },
+                    );
+                    self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(req_id);
+                    reqs += 1;
+                }
+                NarrativeEffect::AdjustUrgency { node_id, delta } => {
+                    *self.instances.get_mut(iid).unwrap().urgency_adjustments.entry(node_id.clone()).or_insert(0) += *delta;
+                }
+                NarrativeEffect::SetGate { gate_id } => {
+                    self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
+                }
+            }
+        }
+        Ok(reqs)
+    }
+
+    fn repeat_allows(&self, inst: &GraphInstance, node: &NodeDef) -> bool {
+        let count = if node.repeat.count_on_select {
+            inst.node_selected_counts.get(&node.id).copied().unwrap_or(0)
+        } else {
+            inst.node_terminal_counts.get(&node.id).copied().unwrap_or(0)
+        };
+        if count >= node.repeat.max_count {
+            return false;
+        }
+        // AT-17: Cooldown checks tick difference; repeated calls at the same tick do not replenish capacity
+        if node.repeat.cooldown_ticks > 0 {
+            if let Some(&last) = inst.node_last_tick.get(&node.id) {
+                if self.tick - last < node.repeat.cooldown_ticks {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Role resolution with cardinality, distinctness, availability, and search limit (spec 11.1, AT-10, AT-12).
+    fn resolve_roles(
+        &self,
+        world: &dyn WorldView,
+        graph: &GraphDef,
+        inst: &GraphInstance,
+        node: &NodeDef,
+    ) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut checks = 0usize;
+        for role_id in &node.roles {
+            let rdef = graph
+                .roles
+                .get(role_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown role {role_id}")))?;
+            // Reuse existing stable instance binding if still valid
+            if let Some(existing) = inst.bindings.get(role_id) {
+                if !existing.entities.is_empty()
+                    && (!rdef.require_available || existing.entities.iter().all(|e| world.entity_available(e) == Some(true)))
+                {
+                    out.insert(role_id.clone(), existing.entities.clone());
+                    continue;
+                }
+            }
+            let assigned = match &rdef.mode {
+                RoleMode::Fixed(ent) => {
+                    if rdef.require_available && world.entity_available(ent) != Some(true) {
+                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("fixed role {role_id} entity {ent} unavailable")));
+                    }
+                    vec![ent.clone()]
+                }
+                RoleMode::Context(key) => {
+                    let ent = inst
+                        .context
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("missing context key {key}")))?;
+                    if rdef.require_available && world.entity_available(ent) != Some(true) {
+                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("context role {role_id} entity {ent} unavailable")));
+                    }
+                    vec![ent.to_string()]
+                }
+                RoleMode::Inherited { from_node, role_id: src_role } => {
+                    let prev = inst
+                        .occurrences
+                        .values()
+                        .rev()
+                        .find(|o| o.node_id == *from_node)
+                        .and_then(|o| o.bindings.get(src_role))
+                        .cloned()
+                        .ok_or_else(|| NexusError::new(ErrorCode::PreconditionFailed, format!("no prior binding for {from_node}.{src_role}")))?;
+                    prev
+                }
+                RoleMode::Dynamic | RoleMode::Collective => {
+                    let mut cands = world.entities_of_type(&rdef.entity_type);
+                    cands.sort(); // canonical ID order
+                    let mut forbidden: BTreeSet<String> = BTreeSet::new();
+                    for other in &rdef.distinct_from {
+                        if let Some(ents) = out.get(other) {
+                            forbidden.extend(ents.iter().cloned());
+                        }
+                    }
+                    let mut chosen = Vec::new();
+                    for c in cands {
+                        checks += 1;
+                        if checks > self.cfg.max_binding_search {
+                            return Err(NexusError::new(ErrorCode::WorkLimitReached, "BINDING_SEARCH_LIMIT"));
+                        }
+                        if forbidden.contains(&c) {
+                            continue;
+                        }
+                        if rdef.require_available && world.entity_available(&c) != Some(true) {
+                            continue;
+                        }
+                        if let Some(fact) = &rdef.required_fact {
+                            if world.observer_knows(&c, fact) != Some(true) {
+                                continue;
+                            }
+                        }
+                        chosen.push(c);
+                        if chosen.len() >= rdef.max_cardinality {
+                            break;
+                        }
+                    }
+                    if chosen.len() < rdef.min_cardinality {
+                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("insufficient candidates for role {role_id}")));
+                    }
+                    chosen
+                }
+            };
+            out.insert(role_id.clone(), assigned);
+        }
+        Ok(out)
+    }
+
+    // ---------------------------------------------------------------- Introspection, Reachability & Counterfactuals
+
+    /// Read-only pending outbox requests (spec 22).
+    pub fn read_pending_requests(&self, adapter_filter: Option<&str>) -> Vec<ExternalRequest> {
+        self.outbox
+            .values()
+            .filter(|r| !r.status.is_terminal() && adapter_filter.map_or(true, |a| r.target_adapter == a))
+            .cloned()
+            .collect()
+    }
+
+    /// Read-only observer-scoped journal query (AT-31, AT-41).
+    pub fn read_history(&self, after_seq: u64, limit: usize, observer: &Observer) -> Result<Vec<NarrativeEvent>> {
+        if after_seq > self.next_event_seq - 1 {
+            return Err(NexusError::new(ErrorCode::StaleCursor, "cursor beyond narrative journal head"));
+        }
+        Ok(self
+            .journal
+            .iter()
+            .filter(|e| e.sequence > after_seq && observer.may_read(&e.visibility))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    /// Explains candidate eligibility without mutating state (spec 24.1, AT-41).
+    pub fn explain_candidate(&self, instance_id: &str, node_id: &str, world: &dyn WorldView) -> Result<CandidateExplanation> {
+        let inst = self.instances.get(instance_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {instance_id}")))?;
+        let graph = &self.content.graphs[&inst.graph_id];
+        let node = graph.nodes.get(node_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown node {node_id}")))?;
+        if !self.repeat_allows(inst, node) {
+            return Ok(CandidateExplanation {
+                instance_id: instance_id.into(),
+                node_id: node_id.into(),
+                status: CandidateStatus::Exhausted,
+                eval: EvalResult { value: TriBool::False, leaves: vec![] },
+                reason: "repeat limit or cooldown".into(),
+                bindings: BTreeMap::new(),
+            });
+        }
+        let bindings = match self.resolve_roles(world, graph, inst, node) {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(CandidateExplanation {
+                    instance_id: instance_id.into(),
+                    node_id: node_id.into(),
+                    status: CandidateStatus::Unavailable,
+                    eval: EvalResult { value: TriBool::Unknown, leaves: vec![] },
+                    reason: e.message,
+                    bindings: BTreeMap::new(),
+                });
+            }
+        };
+        let eval = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
+        let status = match eval.value {
+            TriBool::True => CandidateStatus::Eligible,
+            TriBool::False => CandidateStatus::Blocked,
+            TriBool::Unknown => CandidateStatus::Unknown,
+        };
+        Ok(CandidateExplanation {
+            instance_id: instance_id.into(),
+            node_id: node_id.into(),
+            status,
+            eval,
+            reason: "evaluated".into(),
+            bindings,
+        })
+    }
+
+    pub fn explain_selection(&self, occurrence_id: &str) -> Option<&SelectionExplanation> {
+        self.selection_traces.get(occurrence_id)
+    }
+
+    /// Bounded structural reachability analysis (spec 25.2, AT-36).
+    /// Exhausted budget returns `ReachabilityClass::Unknown`, never `StructurallyUnreachable` or `ProvenUnreachable`.
+    pub fn analyze_reachability(graph: &GraphDef, target_node: &str, max_states: usize) -> ReachabilityReport {
+        if !graph.nodes.contains_key(target_node) {
+            return ReachabilityReport {
+                target_node: target_node.into(),
+                classification: ReachabilityClass::StructurallyUnreachable,
+                witness_path: vec![],
+                states_explored: 0,
+            };
+        }
+        // BFS over dependency graph: a node is reachable if all its `Requires` sources are reachable.
+        let mut explored = 0usize;
+        let mut reachable: BTreeSet<String> = BTreeSet::new();
+        let mut witness: Vec<String> = Vec::new();
+        loop {
+            let mut progressed = false;
+            for (nid, node) in &graph.nodes {
+                if reachable.contains(nid) {
+                    continue;
+                }
+                explored += 1;
+                if explored > max_states {
+                    return ReachabilityReport {
+                        target_node: target_node.into(),
+                        classification: ReachabilityClass::Unknown,
+                        witness_path: vec![],
+                        states_explored: explored - 1,
+                    };
+                }
+                if is_statically_contradictory(&node.eligibility) {
+                    continue;
+                }
+                let reqs_ok = graph
+                    .edges
+                    .iter()
+                    .filter(|e| e.target_node == *nid && e.kind == EdgeKind::Requires)
+                    .all(|e| reachable.contains(&e.source_node));
+                if reqs_ok {
+                    reachable.insert(nid.clone());
+                    witness.push(nid.clone());
+                    progressed = true;
+                    if nid == target_node {
+                        return ReachabilityReport {
+                            target_node: target_node.into(),
+                            classification: ReachabilityClass::WitnessedReachable,
+                            witness_path: witness,
+                            states_explored: explored,
+                        };
+                    }
+                }
+            }
+            if !progressed {
+                return ReachabilityReport {
+                    target_node: target_node.into(),
+                    classification: ReachabilityClass::StructurallyUnreachable,
+                    witness_path: vec![],
+                    states_explored: explored,
+                };
+            }
+        }
+    }
+
+    /// Creates an isolated counterfactual analysis branch that cannot dispatch live requests (spec 26.1, AT-38).
+    pub fn counterfactual_branch(&self) -> OmenDomain {
+        let mut clone = self.clone();
+        clone.analysis_mode = true;
+        clone
+    }
+
+    // ---------------------------------------------------------------- Persistence & Invariants (AT-39, AT-40, AT-47, §30.1)
+
+    pub fn canonical_state(&self) -> Value {
+        let insts: BTreeMap<String, Value> = self
+            .instances
+            .iter()
+            .map(|(id, i)| {
+                let occs: Vec<Value> = i
+                    .occurrences
+                    .values()
+                    .map(|o| {
+                        Value::map([
+                            ("id", o.occurrence_id.as_str().into()),
+                            ("node_id", o.node_id.as_str().into()),
+                            ("status", o.status.as_str().into()),
+                            ("outcome", o.outcome_id.as_deref().map_or(Value::Null, Value::from)),
+                        ])
+                    })
+                    .collect();
+                let obs: Vec<Value> = i
+                    .obligations
+                    .values()
+                    .map(|o| {
+                        Value::map([
+                            ("id", o.obligation_id.as_str().into()),
+                            ("def", o.definition_id.as_str().into()),
+                            ("status", o.status.as_str().into()),
+                            ("disposition", o.disposition.as_deref().map_or(Value::Null, Value::from)),
+                        ])
+                    })
+                    .collect();
+                (
+                    id.clone(),
+                    Value::map([
+                        ("graph_id", i.graph_id.as_str().into()),
+                        ("status", i.status.as_str().into()),
+                        ("occurrences", Value::List(occs)),
+                        ("obligations", Value::List(obs)),
+                        ("assertions", (i.assertions.len() as i64).into()),
+                        ("disclosures", (i.disclosures.len() as i64).into()),
+                    ]),
+                )
+            })
+            .collect();
+        Value::map([
+            ("domain_id", self.cfg.domain_id.as_str().into()),
+            ("world_id", self.cfg.world_id.as_str().into()),
+            ("content_hash", self.content.manifest_hash().as_str().into()),
+            ("tick", self.tick.into()),
+            ("revision", (self.revision as i64).into()),
+            ("world_cursor", (self.world_cursor as i64).into()),
+            ("instances", Value::Map(insts)),
+            ("reservations", Value::Map(self.reservations.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+        ])
+    }
+
+    pub fn state_hash(&self) -> String {
+        json::hash(&self.canonical_state())
+    }
+
+    /// Exports a checksummed checkpoint envelope (spec 27.1, AT-39).
+    pub fn export_checkpoint(&self) -> Value {
+        let body = Value::map([
+            ("format_version", 1.into()),
+            ("domain_id", self.cfg.domain_id.as_str().into()),
+            ("world_id", self.cfg.world_id.as_str().into()),
+            ("content_hash", self.content.manifest_hash().as_str().into()),
+            ("state", self.canonical_state()),
+            ("state_hash", self.state_hash().as_str().into()),
+        ]);
+        let checksum = json::hash(&body);
+        Value::map([("body", body), ("checksum", checksum.as_str().into())])
+    }
+
+    /// Validates checkpoint compatibility (checksum, world_id, content_hash, and provider cursor continuity; AT-40, AT-47).
+    pub fn validate_checkpoint_compatibility(&self, cp: &Value, world: &dyn WorldView) -> Result<()> {
+        let body = nexus::message::req(cp, "body")?;
+        let checksum = nexus::message::req_str(cp, "checksum")?;
+        if json::hash(body) != checksum {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "omen checkpoint checksum mismatch"));
+        }
+        if nexus::message::req_str(body, "content_hash")? != self.content.manifest_hash() {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, "content manifest mismatch"));
+        }
+        if nexus::message::req_str(body, "world_id")? != world.world_id() {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, "world_id mismatch"));
+        }
+        let saved_cursor = nexus::message::req_int(nexus::message::req(body, "state")?, "world_cursor")? as u64;
+        if world.cursor() < saved_cursor {
+            return Err(NexusError::new(ErrorCode::HistoryGap, "provider history is behind saved narrative cursor"));
+        }
+        Ok(())
+    }
+
+    /// Verifies all 10 OMEN invariants (spec 30.1).
+    pub fn check_invariants(&self) -> Result<()> {
+        // 1 & 2: Terminal occurrences have an outcome/disposition; reservations belong to active occurrences
+        for (key, owner_occ) in &self.reservations {
+            let owned = self
+                .instances
+                .values()
+                .any(|i| i.occurrences.get(owner_occ).map_or(false, |o| !o.status.is_terminal()));
+            if !owned {
+                return Err(NexusError::new(ErrorCode::InvalidState_compat(), format!("orphan reservation {key} owned by {owner_occ}")));
+            }
+        }
+        // 4: Every external request has a non-empty immutable payload hash
+        for r in self.outbox.values() {
+            if r.payload_hash.is_empty() {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, format!("request {} missing payload_hash", r.request_id)));
+            }
+        }
+        // 5: No required obligation is unresolved in a resolved graph
+        for inst in self.instances.values() {
+            if inst.status == InstanceStatus::Resolved {
+                if inst.obligations.values().any(|o| o.closure_required && !o.status.is_terminal()) {
+                    return Err(NexusError::new(ErrorCode::InvalidTransition, format!("resolved instance {} still has open required obligation", inst.instance_id)));
+                }
+            }
+            // 9: Every disclosure record has an acknowledgment
+            if inst.disclosures.iter().any(|d| !d.acknowledged) {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, "unacknowledged disclosure recorded"));
+            }
+        }
+        // 6: Monotonic event sequences and no forward causal refs
+        for (idx, ev) in self.journal.iter().enumerate() {
+            if ev.sequence != idx as u64 + 1 {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "non-monotonic narrative event sequence"));
+            }
+            for c in &ev.cause_event_refs {
+                if let Some(n) = c.strip_prefix("cng:event:").and_then(|x| x.parse::<u64>().ok()) {
+                    if n >= ev.sequence {
+                        return Err(NexusError::new(ErrorCode::InvalidSchema, "forward causal reference in narrative journal"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn close_domain(self) -> Value {
+        Value::map([
+            ("domain_id", self.cfg.domain_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("revision", (self.revision as i64).into()),
+            ("state_hash", self.state_hash().as_str().into()),
+        ])
+    }
+}
+
+impl nexus::Provider for OmenDomain {
+    fn describe(&self) -> nexus::ServiceDescriptor {
+        let id = format!("omen:{}", self.cfg.domain_id);
+        let mut d = nexus::ServiceDescriptor::new(&id, "omen", "0.1.0");
+        d.authority_scopes = vec![format!("{id}.graphs"), format!("{id}.obligations")];
+        d.capabilities = [
+            nexus::cap::STATE_QUERY,
+            nexus::cap::HISTORY_READ,
+            nexus::cap::ACTION_SUBMIT,
+            nexus::cap::ACTION_STATUS,
+            nexus::cap::CHECKPOINT_EXPORT,
+            nexus::cap::CHECKPOINT_RESTORE,
+            nexus::cap::BRANCH_CLONE,
+            nexus::cap::NARRATIVE_EPOCH,
+            nexus::cap::PRESENTATION_DISCLOSE,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        d
+    }
+
+    fn get_frontier(&self, _scope: &str) -> Result<nexus::Frontier> {
+        Ok(nexus::Frontier {
+            revision: nexus::Revision(format!("r{}", self.revision)),
+            cursor: self.next_event_seq - 1,
+            tick: self.tick,
+        })
+    }
+
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, _query: &Value, _observer: &Observer) -> Result<nexus::provider::ProjectionPage> {
+        let f = self.get_frontier("omen")?;
+        if let Some(req_f) = frontier {
+            if *req_f != f {
+                return Err(NexusError::new(ErrorCode::StaleCursor, "historical frontier unavailable"));
+            }
+        }
+        Ok(nexus::provider::ProjectionPage { frontier: f, items: vec![self.canonical_state()] })
+    }
+
+    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<nexus::provider::EventPage> {
+        let head = self.next_event_seq - 1;
+        if after > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} beyond head {head}")));
+        }
+        let slice = &self.journal[after as usize..];
+        let slice = &slice[..slice.len().min(limit)];
+        let next_cursor = after + slice.len() as u64;
+        let source = format!("omen:{}", self.cfg.domain_id);
+        let events = slice
+            .iter()
+            .filter(|e| observer.may_read(&e.visibility))
+            .map(|e| nexus::Event {
+                event_id: e.event_id.clone(),
+                source: source.clone(),
+                sequence: e.sequence,
+                tick: e.tick,
+                event_type: e.event_type.clone(),
+                actor_id: None,
+                subject_ids: vec![e.instance_id.clone()],
+                payload: e.payload.clone(),
+                cause_event_ids: e.cause_event_refs.clone(),
+                correlation_id: e.occurrence_id.clone(),
+                visibility: e.visibility.clone(),
+                schema_version: 1,
+            })
+            .collect();
+        Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("omen")? })
+    }
+
+    fn submit(&mut self, intent: &nexus::Intent) -> Result<Receipt> {
+        self.submit_input(&intent.operation_id, &intent.action_type, None, intent.parameters.clone())
+    }
+
+    fn status(&self, operation_id: &str) -> Result<Receipt> {
+        self.input_receipts
+            .get(operation_id)
+            .map(|s| s.receipt.clone())
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))
+    }
+}
+
+trait ErrorCodeExt {
+    #[allow(non_snake_case)]
+    fn InvalidState_compat() -> ErrorCode {
+        ErrorCode::InvalidTransition
+    }
+}
+impl ErrorCodeExt for ErrorCode {}

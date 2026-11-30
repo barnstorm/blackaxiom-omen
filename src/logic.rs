@@ -1,0 +1,261 @@
+//! Three-valued Kleene logic, typed condition expression tree, pure evaluation,
+//! and static contradiction detection (spec 9, 25.1, AT-03, AT-04, AT-35).
+
+use crate::provider::WorldView;
+use crate::state::{GraphInstance, ObligationStatus};
+use nexus::{Tick, Value};
+use std::collections::BTreeMap;
+
+/// Three-valued truth type (spec 9.1, AT-03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+impl TriBool {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TriBool::True => "true",
+            TriBool::False => "false",
+            TriBool::Unknown => "unknown",
+        }
+    }
+
+    pub fn not(self) -> TriBool {
+        match self {
+            TriBool::True => TriBool::False,
+            TriBool::False => TriBool::True,
+            TriBool::Unknown => TriBool::Unknown,
+        }
+    }
+
+    /// Empty `all` returns True; False if any operand is False; True if all True; Unknown otherwise.
+    pub fn all(vals: impl IntoIterator<Item = TriBool>) -> TriBool {
+        let mut saw_unknown = false;
+        for v in vals {
+            match v {
+                TriBool::False => return TriBool::False,
+                TriBool::Unknown => saw_unknown = true,
+                TriBool::True => {}
+            }
+        }
+        if saw_unknown { TriBool::Unknown } else { TriBool::True }
+    }
+
+    /// Empty `any` returns False; True if any operand is True; False if all False; Unknown otherwise.
+    pub fn any(vals: impl IntoIterator<Item = TriBool>) -> TriBool {
+        let mut saw_unknown = false;
+        for v in vals {
+            match v {
+                TriBool::True => return TriBool::True,
+                TriBool::Unknown => saw_unknown = true,
+                TriBool::False => {}
+            }
+        }
+        if saw_unknown { TriBool::Unknown } else { TriBool::False }
+    }
+}
+
+/// Typed condition expression tree. Arbitrary text is never executed as code (spec 9.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CondExpr {
+    Lit(TriBool),
+    All(Vec<CondExpr>),
+    Any(Vec<CondExpr>),
+    Not(Box<CondExpr>),
+    EntityAvailable { role: String },
+    EntityAttrEquals { role: String, key: String, value: Value },
+    RelationshipAtLeast { source_role: String, target_role: String, dimension: String, min_value: i64 },
+    ObserverKnows { observer_role: String, fact_id: String },
+    WorldFactEquals { key: String, value: Value },
+    EventOccurred { event_type: String },
+    NodeOutcomeIs { node_id: String, outcome_id: String },
+    GateActive { gate_id: String },
+    ObligationIs { obligation_def_id: String, status: ObligationStatus },
+    AllObligationsDisposed,
+    HasAssertion { proposition: String },
+    AudienceDisclosed { audience_id: String, content_ref: String },
+    TickAtLeast(Tick),
+    RequestResultIs { expected: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafTrace {
+    pub predicate: String,
+    pub value: TriBool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalResult {
+    pub value: TriBool,
+    pub leaves: Vec<LeafTrace>,
+}
+
+/// Pure, deterministic, side-effect-free condition evaluator (spec 9.2, AT-41).
+pub fn evaluate_cond(
+    expr: &CondExpr,
+    world: &dyn WorldView,
+    inst: &GraphInstance,
+    bindings: &BTreeMap<String, Vec<String>>,
+    request_status: Option<&str>,
+) -> EvalResult {
+    let mut leaves = Vec::new();
+    let val = eval_rec(expr, world, inst, bindings, request_status, &mut leaves);
+    EvalResult { value: val, leaves }
+}
+
+fn role_first<'a>(bindings: &'a BTreeMap<String, Vec<String>>, role: &str) -> Option<&'a str> {
+    bindings.get(role).and_then(|v| v.first()).map(String::as_str)
+}
+
+fn eval_rec(
+    expr: &CondExpr,
+    world: &dyn WorldView,
+    inst: &GraphInstance,
+    bindings: &BTreeMap<String, Vec<String>>,
+    request_status: Option<&str>,
+    leaves: &mut Vec<LeafTrace>,
+) -> TriBool {
+    match expr {
+        CondExpr::Lit(b) => *b,
+        CondExpr::All(args) => TriBool::all(args.iter().map(|a| eval_rec(a, world, inst, bindings, request_status, leaves))),
+        CondExpr::Any(args) => TriBool::any(args.iter().map(|a| eval_rec(a, world, inst, bindings, request_status, leaves))),
+        CondExpr::Not(inner) => eval_rec(inner, world, inst, bindings, request_status, leaves).not(),
+        CondExpr::EntityAvailable { role } => {
+            let v = match role_first(bindings, role) {
+                None => TriBool::Unknown,
+                Some(ent) => match world.entity_available(ent) {
+                    Some(true) => TriBool::True,
+                    Some(false) => TriBool::False,
+                    None => TriBool::Unknown,
+                },
+            };
+            leaves.push(LeafTrace { predicate: format!("available({role})"), value: v, reason: format!("role {role} availability = {}", v.as_str()) });
+            v
+        }
+        CondExpr::EntityAttrEquals { role, key, value } => {
+            let v = match role_first(bindings, role) {
+                None => TriBool::Unknown,
+                Some(ent) => match world.entity_attr(ent, key) {
+                    None | Some(Value::Unknown) => TriBool::Unknown,
+                    Some(actual) => if actual == *value { TriBool::True } else { TriBool::False },
+                },
+            };
+            leaves.push(LeafTrace { predicate: format!("attr({role}.{key})"), value: v, reason: format!("attr check = {}", v.as_str()) });
+            v
+        }
+        CondExpr::RelationshipAtLeast { source_role, target_role, dimension, min_value } => {
+            let v = match (role_first(bindings, source_role), role_first(bindings, target_role)) {
+                (Some(src), Some(dst)) => match world.relationship(src, dst, dimension) {
+                    Some(val) => if val >= *min_value { TriBool::True } else { TriBool::False },
+                    None => TriBool::Unknown,
+                },
+                _ => TriBool::Unknown,
+            };
+            leaves.push(LeafTrace {
+                predicate: format!("rel({source_role}->{target_role}.{dimension}>={min_value})"),
+                value: v,
+                reason: format!("relationship check = {}", v.as_str()),
+            });
+            v
+        }
+        CondExpr::ObserverKnows { observer_role, fact_id } => {
+            let v = match role_first(bindings, observer_role) {
+                None => TriBool::Unknown,
+                Some(obs) => match world.observer_knows(obs, fact_id) {
+                    Some(true) => TriBool::True,
+                    Some(false) => TriBool::False,
+                    None => TriBool::Unknown,
+                },
+            };
+            leaves.push(LeafTrace { predicate: format!("knows({observer_role},{fact_id})"), value: v, reason: format!("belief check = {}", v.as_str()) });
+            v
+        }
+        CondExpr::WorldFactEquals { key, value } => {
+            let v = match world.fact(key) {
+                None | Some(Value::Unknown) => TriBool::Unknown,
+                Some(actual) => if actual == *value { TriBool::True } else { TriBool::False },
+            };
+            leaves.push(LeafTrace { predicate: format!("fact({key})"), value: v, reason: format!("world fact = {}", v.as_str()) });
+            v
+        }
+        CondExpr::EventOccurred { event_type } => {
+            let v = if inst.seen_event_types.contains(event_type) { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: format!("event({event_type})"), value: v, reason: format!("event seen = {}", v.as_str()) });
+            v
+        }
+        CondExpr::NodeOutcomeIs { node_id, outcome_id } => {
+            let matched = inst.occurrences.values().any(|o| o.node_id == *node_id && o.outcome_id.as_deref() == Some(outcome_id.as_str()));
+            let v = if matched { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: format!("outcome({node_id}=={outcome_id})"), value: v, reason: format!("outcome check = {}", v.as_str()) });
+            v
+        }
+        CondExpr::GateActive { gate_id } => {
+            let v = if inst.active_gates.contains(gate_id) { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: format!("gate({gate_id})"), value: v, reason: format!("gate active = {}", v.as_str()) });
+            v
+        }
+        CondExpr::ObligationIs { obligation_def_id, status } => {
+            let matched = inst.obligations.values().any(|o| o.definition_id == *obligation_def_id && o.status == *status);
+            let v = if matched { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: format!("obligation({obligation_def_id}=={})", status.as_str()), value: v, reason: format!("obligation = {}", v.as_str()) });
+            v
+        }
+        CondExpr::AllObligationsDisposed => {
+            let all_closed = inst.obligations.values().all(|o| !o.closure_required || o.status.is_terminal());
+            let v = if all_closed { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: "all_obligations_disposed".into(), value: v, reason: format!("all disposed = {}", v.as_str()) });
+            v
+        }
+        CondExpr::HasAssertion { proposition } => {
+            let has = inst.assertions.values().any(|a| a.proposition == *proposition && a.active);
+            let v = if has { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: format!("assertion({proposition})"), value: v, reason: format!("assertion = {}", v.as_str()) });
+            v
+        }
+        CondExpr::AudienceDisclosed { audience_id, content_ref } => {
+            let has = inst.disclosures.iter().any(|d| d.audience_id == *audience_id && d.content_ref == *content_ref && d.acknowledged);
+            let v = if has { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: format!("disclosed({audience_id},{content_ref})"), value: v, reason: format!("disclosed = {}", v.as_str()) });
+            v
+        }
+        CondExpr::TickAtLeast(t) => {
+            let v = if world.tick() >= *t { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: format!("tick>={t}"), value: v, reason: format!("tick {} >= {t}", world.tick()) });
+            v
+        }
+        CondExpr::RequestResultIs { expected } => {
+            let v = match request_status {
+                None => TriBool::Unknown,
+                Some(actual) => if actual == expected { TriBool::True } else { TriBool::False },
+            };
+            leaves.push(LeafTrace { predicate: format!("request_result=={expected}"), value: v, reason: format!("request result = {request_status:?}") });
+            v
+        }
+    }
+}
+
+/// Static contradiction detector for `All([...])` containing `P` and `Not(P)` or `Lit(False)` (spec 25.1, AT-35).
+pub fn is_statically_contradictory(expr: &CondExpr) -> bool {
+    match expr {
+        CondExpr::Lit(TriBool::False) => true,
+        CondExpr::Not(inner) if **inner == CondExpr::Lit(TriBool::True) => true,
+        CondExpr::All(args) => {
+            if args.iter().any(is_statically_contradictory) {
+                return true;
+            }
+            for a in args {
+                if let CondExpr::Not(inner) = a {
+                    if args.iter().any(|b| b == inner.as_ref()) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
