@@ -28,6 +28,19 @@ pub fn content_pack(v: &Value) -> Result<ContentPack> {
     Ok(pack)
 }
 
+/// A content pack from data, as `content_pack` loads it, refused when it uses a shared name that `vocabulary` does
+/// not define (NEXUS specification 15: cross-references are checked against exported symbols, not against another
+/// part's records). The error is `UNKNOWN_REFERENCE` and its details list every such use: see
+/// `ContentPack::check_vocabulary`. OMEN's own names resolve only if `vocabulary` holds them: add
+/// `omen::builtin_vocabulary()`'s symbols to it.
+///
+/// A pack needs no vocabulary to load or run: `content_pack` asks for none.
+pub fn content_pack_checked(v: &Value, vocabulary: &nexus::Vocabulary) -> Result<ContentPack> {
+    let pack = content_pack(v)?;
+    pack.check_vocabulary(vocabulary)?;
+    Ok(pack)
+}
+
 /// Parses a declarative JSON graph document into an `omen::GraphDef` (S-02, S-09, S-11).
 pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     let ver = v.get("version").and_then(Value::as_int).unwrap_or(1) as u32;

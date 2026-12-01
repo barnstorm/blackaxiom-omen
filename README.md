@@ -36,3 +36,37 @@ operation when a world resource must remain available". A role can now ask for t
 
 The domain only asks. The world provider decides and enforces (EDICT's entity holds). Tests: `tests/role_holds.rs`;
 with a real world, `blackaxiom-link/tests/narrative.rs`.
+
+## The shared vocabulary
+
+NEXUS specification 15: "Cross-reference validation shall use exported schemas, not engine-private records." OMEN
+says which names are its own, lists the shared names a content pack uses, and can check them against a
+`nexus::Vocabulary`. It needs no vocabulary to load or run a pack.
+
+- `omen::builtin_vocabulary()` returns the names OMEN defines, owner `omen:core`: the inputs a domain accepts and
+  `core:disclose` (`action`, with their parameters), the types of event in the narrative journal (`event`, with
+  the fields each carries) and `public` (`observer_policy`). `to_file("omen:core", omen::vocabulary::VERSION)`
+  writes them as a symbol file any program can read. The domain takes these names from the same catalog
+  (`omen::vocabulary::InputType`, `JournalEventType`).
+- `ContentPack::references()` and `GraphDef::references()` list every use of a shared name, with its kind and
+  where it is used:
+
+  | Where (`at`) | What is listed |
+  |---|---|
+  | `graphs/<graph>` | the completion condition's names |
+  | `graphs/<graph>/roles/<role>` | `entity_type`; `required_fact` as a `predicate`; what a hold refuses, and `core:place_hold` and `core:release_hold`, as `action`s |
+  | `graphs/<graph>/nodes/<node>` | the names in its conditions; the `action` of each world request and host task; `core:disclose` for a disclosure; `visibility_policy` as an `observer_policy` |
+  | `graphs/<graph>/constraints/<constraint>` | the condition's names |
+
+  A condition names `event`s (`event_occurred`, `event_within`), `predicate`s (`fact_equals`, `knows`),
+  `relationship`s (`relationship_at_least`) and `attribute`s (`attr_equals`).
+- `ContentPack::check_vocabulary(&vocabulary)` and `omen::load::content_pack_checked(&data, &vocabulary)` fail
+  with `UNKNOWN_REFERENCE` when a use names nothing. The details are
+  `{"pack_id": .., "unresolved": [{"kind": .., "id": .., "at": ..}, ..]}`. Only the vocabulary given is consulted:
+  add the built-in names to it for OMEN's own to resolve.
+
+Not listed, because they are not shared symbols: the narrative's own names (graphs, arcs, roles, nodes, outcomes,
+edges, gates, obligations, dispositions, assertions), the identifiers of entities and audiences, references to
+content the host owns, and the parameters passed with a request. The pack's `required_capabilities` are provider
+capabilities of the protocol (`nexus::cap`), a different thing from the `capability` kind of symbol, and are not
+listed either. Tests: `tests/vocabulary.rs`.

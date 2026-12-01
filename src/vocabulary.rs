@@ -1,14 +1,23 @@
 //! OMEN and the shared vocabulary (NEXUS specification 15; authoring guidance section 6, AA-020 to AA-028).
 //!
-//! The names OMEN defines itself, as a `nexus::Vocabulary` any program can read as a symbol file
-//! ([`builtin_vocabulary`]).
+//! Three things, and no more:
+//!
+//! - the names OMEN defines itself, as a `nexus::Vocabulary` any program can read as a symbol file
+//!   ([`builtin_vocabulary`]);
+//! - every shared name a content pack uses, with its kind and where it is used ([`ContentPack::references`]);
+//! - a check of those uses against a vocabulary ([`ContentPack::check_vocabulary`]).
+//!
+//! OMEN looks names up in the vocabulary it is given. It does not look in another part's records, and it does
+//! not need a vocabulary to load or run a pack.
 //!
 //! The catalogs below are the one place OMEN's own names are written. The domain takes its input types and its
 //! journal event types from them, so the vocabulary cannot list a name the engine does not use, or miss one it
 //! does.
 
+use crate::logic::CondExpr;
+use crate::schema::{ContentPack, GraphDef, NarrativeEffect, NodeDef, RoleDef};
 use crate::state::{ObligationStatus, RequestStatus};
-use nexus::{Symbol, SymbolKind, Value, Vocabulary};
+use nexus::{ErrorCode, NexusError, Reference, Result, Symbol, SymbolKind, Value, Vocabulary};
 
 /// The owner of every name OMEN defines.
 pub const OWNER: &str = "omen:core";
@@ -267,4 +276,157 @@ pub fn builtin_vocabulary() -> Vocabulary {
         v.define(symbol).expect("the built-in names do not collide");
     }
     v
+}
+
+/// The uses of shared names in one definition, in the order they are met, each listed once.
+struct Uses {
+    at: String,
+    found: Vec<Reference>,
+}
+
+impl Uses {
+    fn at(at: String) -> Uses {
+        Uses { at, found: Vec::new() }
+    }
+
+    fn name(&mut self, kind: SymbolKind, id: &str) {
+        let r = Reference::new(kind, id, &self.at);
+        if !self.found.contains(&r) {
+            self.found.push(r);
+        }
+    }
+
+    /// A condition names world events, world facts, what an observer knows, relationship dimensions and
+    /// attributes. Everything else in it is the narrative's own (roles, nodes, outcomes, gates, obligations,
+    /// assertions), an audience or a piece of content the host owns, or a number.
+    fn condition(&mut self, c: &CondExpr) {
+        match c {
+            CondExpr::All(args) | CondExpr::Any(args) => args.iter().for_each(|a| self.condition(a)),
+            CondExpr::Not(inner) => self.condition(inner),
+            CondExpr::EntityAttrEquals { key, .. } => self.name(SymbolKind::Attribute, key),
+            CondExpr::RelationshipAtLeast { dimension, .. } => self.name(SymbolKind::Relationship, dimension),
+            CondExpr::ObserverKnows { fact_id, .. } => self.name(SymbolKind::Predicate, fact_id),
+            CondExpr::WorldFactEquals { key, .. } => self.name(SymbolKind::Predicate, key),
+            CondExpr::EventOccurred { event_type } | CondExpr::EventWithin { event_type, .. } => self.name(SymbolKind::Event, event_type),
+            CondExpr::Lit(_)
+            | CondExpr::EntityAvailable { .. }
+            | CondExpr::NodeOutcomeIs { .. }
+            | CondExpr::GateActive { .. }
+            | CondExpr::ObligationIs { .. }
+            | CondExpr::LatestObligationIs { .. }
+            | CondExpr::AllObligationsDisposed
+            | CondExpr::HasAssertion { .. }
+            | CondExpr::AudienceDisclosed { .. }
+            | CondExpr::TickAtLeast(_)
+            | CondExpr::RequestResultIs { .. } => {}
+        }
+    }
+
+    /// An effect names the action it asks the world or the host for. A disclosure is asked for under OMEN's own
+    /// name. The rest change only narrative state.
+    fn effect(&mut self, e: &NarrativeEffect) {
+        match e {
+            NarrativeEffect::RequestWorldAction { action_type, .. } => self.name(SymbolKind::Action, action_type),
+            NarrativeEffect::RequestHostTask { task_type, .. } => self.name(SymbolKind::Action, task_type),
+            NarrativeEffect::RequestDisclosure { .. } => self.name(SymbolKind::Action, DISCLOSE),
+            NarrativeEffect::EstablishAssertion { .. }
+            | NarrativeEffect::SupersedeAssertion { .. }
+            | NarrativeEffect::OpenObligation { .. }
+            | NarrativeEffect::DisposeObligation { .. }
+            | NarrativeEffect::AdjustUrgency { .. }
+            | NarrativeEffect::SetGate { .. }
+            | NarrativeEffect::ClearGate { .. } => {}
+        }
+    }
+
+    fn role(&mut self, r: &RoleDef) {
+        self.name(SymbolKind::EntityType, &r.entity_type);
+        // What whoever fills the role must know: the same question a `knows` condition asks.
+        if let Some(fact) = &r.required_fact {
+            self.name(SymbolKind::Predicate, fact);
+        }
+        if let Some(hold) = &r.hold {
+            // `*` refuses every operation and names none.
+            for op in hold.refuses.iter().filter(|op| op.as_str() != "*") {
+                self.name(SymbolKind::Action, op);
+            }
+            self.name(SymbolKind::Action, PLACE_HOLD);
+            self.name(SymbolKind::Action, RELEASE_HOLD);
+        }
+    }
+
+    fn node(&mut self, n: &NodeDef) {
+        self.condition(&n.eligibility);
+        if let Some(c) = &n.invalidation {
+            self.condition(c);
+        }
+        n.start_effects.iter().for_each(|e| self.effect(e));
+        for o in &n.outcomes {
+            self.condition(&o.when);
+            o.effects.iter().for_each(|e| self.effect(e));
+        }
+        self.name(SymbolKind::ObserverPolicy, &n.visibility_policy);
+    }
+}
+
+impl GraphDef {
+    /// Every use of a shared name in this graph, with its kind and where it is: `graphs/<graph id>` for the
+    /// completion condition, then `graphs/<graph id>/roles/<role id>`, `graphs/<graph id>/nodes/<node id>` and
+    /// `graphs/<graph id>/constraints/<constraint id>`, each in the graph's own order. A name used several times
+    /// in one definition is listed once for it.
+    ///
+    /// Listed: entity types (roles), attributes, relationship dimensions, world facts and what an observer knows
+    /// (`predicate`), world events (conditions), the actions asked of the world and the host (effects, and what a
+    /// role's hold asks and refuses), and visibility (`observer_policy`).
+    ///
+    /// Not listed, because they are not shared symbols: the narrative's own names (graphs, arcs, roles, nodes,
+    /// outcomes, edges, gates, obligations, dispositions, assertions, exclusion keys, reason codes), the
+    /// identifiers of individual entities and audiences, references to content the host owns, context keys, and
+    /// the values and parameters passed along with a request.
+    pub fn references(&self) -> Vec<Reference> {
+        let graph = format!("graphs/{}", self.id);
+        let mut out = Vec::new();
+        let mut uses = Uses::at(graph.clone());
+        uses.condition(&self.completion_condition);
+        out.append(&mut uses.found);
+        for r in self.roles.values() {
+            let mut uses = Uses::at(format!("{graph}/roles/{}", r.id));
+            uses.role(r);
+            out.append(&mut uses.found);
+        }
+        for n in self.nodes.values() {
+            let mut uses = Uses::at(format!("{graph}/nodes/{}", n.id));
+            uses.node(n);
+            out.append(&mut uses.found);
+        }
+        for c in &self.constraints {
+            let mut uses = Uses::at(format!("{graph}/constraints/{}", c.id));
+            uses.condition(&c.condition);
+            out.append(&mut uses.found);
+        }
+        out
+    }
+}
+
+impl ContentPack {
+    /// Every use of a shared name in the pack: each graph's, in graph id order. See [`GraphDef::references`].
+    pub fn references(&self) -> Vec<Reference> {
+        self.graphs.values().flat_map(GraphDef::references).collect()
+    }
+
+    /// Checks every shared name the pack uses against `vocabulary`, and only against it: to have OMEN's own
+    /// names resolve, the vocabulary must hold [`builtin_vocabulary`]'s symbols too.
+    ///
+    /// Fails with `UNKNOWN_REFERENCE` when a use names nothing. The error's details are
+    /// `{"pack_id": .., "unresolved": [{"kind": .., "id": .., "at": ..}, ..]}`, every such use in the pack's order.
+    pub fn check_vocabulary(&self, vocabulary: &Vocabulary) -> Result<()> {
+        let unresolved = vocabulary.check(&self.references());
+        if unresolved.is_empty() {
+            return Ok(());
+        }
+        let named: Vec<String> = unresolved.iter().map(|r| format!("{} {} at {}", r.kind.as_str(), r.id, r.at)).collect();
+        let message = format!("content pack {} uses {} name(s) the vocabulary does not define: {}", self.pack_id, unresolved.len(), named.join("; "));
+        let details = Value::map([("pack_id", self.pack_id.as_str().into()), ("unresolved", Value::List(unresolved.iter().map(Reference::to_value).collect()))]);
+        Err(NexusError::new(ErrorCode::UnknownReference, message).with_details(details))
+    }
 }
