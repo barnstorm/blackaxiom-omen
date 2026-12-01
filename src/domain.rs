@@ -129,6 +129,9 @@ pub struct OmenDomain {
     pub outbox: BTreeMap<String, ExternalRequest>,
     /// Shared exclusion reservations: exclusion_key -> occurrence_id (AT-09).
     pub reservations: BTreeMap<String, String>,
+    /// World holds this domain asked for, by hold id: `(instance, role, entity)`. Released when the instance ends
+    /// or the role is rebound.
+    pub holds: BTreeMap<String, (String, String, String)>,
     pub journal: Vec<NarrativeEvent>,
     input_receipts: BTreeMap<String, StoredInputReceipt>,
     selection_traces: BTreeMap<String, SelectionExplanation>,
@@ -239,6 +242,7 @@ impl OmenDomain {
             instances: BTreeMap::new(),
             outbox: BTreeMap::new(),
             reservations: BTreeMap::new(),
+            holds: BTreeMap::new(),
             journal: Vec::new(),
             input_receipts: BTreeMap::new(),
             selection_traces: BTreeMap::new(),
@@ -365,6 +369,9 @@ impl OmenDomain {
                 if already_terminal {
                     // AT-25: Late result recorded in journal, terminal occurrence unchanged.
                     self.emit_event("request.late_result", &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into())]), vec![], "public");
+                } else if occ_id.is_empty() {
+                    // A request the domain made for itself (a role's world hold): nothing to resolve, but say how it went.
+                    self.emit_event("hold.result", &inst_id, None, None, Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], "public");
                 } else {
                     self.resolve_occurrence_from_request(&inst_id, &occ_id, &st_str)?;
                 }
@@ -452,8 +459,16 @@ impl OmenDomain {
                     entities: Vec::new(),
                     replacement_history: Vec::new(),
                 });
-                rec.replacement_history.push((old, vec![new_ent.clone()], cause, tick));
-                rec.entities = vec![new_ent];
+                rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause, tick));
+                rec.entities = vec![new_ent.clone()];
+                let hold = rdef.hold.clone();
+                // The world's hold follows the role: off the one who left it, onto the one who has it now.
+                for e in old.iter().filter(|e| **e != new_ent) {
+                    self.release_hold(&inst_id, &role_id, e);
+                }
+                if let Some(h) = hold {
+                    self.place_hold(&inst_id, &role_id, &new_ent, &h);
+                }
             }
             other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown input type {other:?}"))),
         }
@@ -462,6 +477,64 @@ impl OmenDomain {
         receipt.authority_revision = Some(format!("r{}", self.revision));
         self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
         Ok(receipt)
+    }
+
+    fn hold_id(inst_id: &str, role_id: &str, entity: &str) -> String {
+        format!("hold:{inst_id}:{role_id}:{entity}")
+    }
+
+    fn world_request(&mut self, inst_id: &str, action_type: &str, parameters: Value) {
+        if self.analysis_mode {
+            return;
+        }
+        let req_id = self.alloc_id("request");
+        let payload_hash = json::hash(&parameters);
+        self.outbox.insert(
+            req_id.clone(),
+            ExternalRequest {
+                request_id: req_id,
+                instance_id: inst_id.into(),
+                occurrence_id: String::new(),
+                target_adapter: "world".into(),
+                action_type: action_type.into(),
+                parameters,
+                payload_hash,
+                created_tick: self.tick,
+                deadline_tick: None,
+                correlation_id: inst_id.into(),
+                status: RequestStatus::Pending,
+                result_payload: Value::Null,
+            },
+        );
+    }
+
+    /// Asks the world to hold `entity` for a role (spec 11.2), once per instance, role and entity.
+    fn place_hold(&mut self, inst_id: &str, role_id: &str, entity: &str, hold: &crate::schema::RoleHold) {
+        let id = Self::hold_id(inst_id, role_id, entity);
+        if self.holds.contains_key(&id) {
+            return;
+        }
+        self.holds.insert(id.clone(), (inst_id.into(), role_id.into(), entity.into()));
+        let mut params = vec![
+            ("id", id.as_str().into()),
+            ("entity", entity.into()),
+            ("holder", format!("omen:{inst_id}").as_str().into()),
+            ("refuses", Value::List(hold.refuses.iter().map(|r| r.as_str().into()).collect())),
+        ];
+        if !hold.reason.is_empty() {
+            params.push(("reason", hold.reason.as_str().into()));
+        }
+        self.world_request(inst_id, "core:place_hold", Value::map(params));
+        self.emit_event("role.hold_requested", inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], "public");
+    }
+
+    fn release_hold(&mut self, inst_id: &str, role_id: &str, entity: &str) {
+        let id = Self::hold_id(inst_id, role_id, entity);
+        if self.holds.remove(&id).is_none() {
+            return;
+        }
+        self.world_request(inst_id, "core:release_hold", Value::map([("hold", id.as_str().into()), ("holder", format!("omen:{inst_id}").as_str().into())]));
+        self.emit_event("role.hold_released", inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], "public");
     }
 
     fn resolve_occurrence_from_request(&mut self, inst_id: &str, occ_id: &str, req_status: &str) -> Result<()> {
@@ -741,6 +814,16 @@ impl OmenDomain {
                 for k in &excl_keys {
                     self.reservations.insert(k.clone(), occ_id.clone());
                 }
+                // A role bound for the first time asks the world to hold whoever fills it, if the role says so.
+                let newly_bound: Vec<(String, Vec<String>)> =
+                    bindings.iter().filter(|(r, _)| !self.instances[&iid].bindings.contains_key(*r)).map(|(r, e)| (r.clone(), e.clone())).collect();
+                for (r, ents) in newly_bound {
+                    if let Some(h) = self.content.graphs[&self.instances[&iid].graph_id].roles.get(&r).and_then(|d| d.hold.clone()) {
+                        for e in &ents {
+                            self.place_hold(&iid, &r, e, &h);
+                        }
+                    }
+                }
                 {
                     let inst = self.instances.get_mut(&iid).unwrap();
                     for (r, ents) in &bindings {
@@ -835,6 +918,11 @@ impl OmenDomain {
                 if groups_ok {
                     self.instances.get_mut(iid).unwrap().status = InstanceStatus::Resolved;
                     self.revision += 1;
+                    // The story no longer needs them: give the world's holds back.
+                    let held: Vec<(String, String)> = self.holds.values().filter(|(i, _, _)| i == iid).map(|(_, r, e)| (r.clone(), e.clone())).collect();
+                    for (r, e) in held {
+                        self.release_hold(iid, &r, &e);
+                    }
                     self.emit_event("graph.resolved", iid, None, None, Value::map([("graph_id", graph_id.as_str().into())]), vec![], "public");
                 }
             }
@@ -1389,7 +1477,7 @@ impl OmenDomain {
                 )
             })
             .collect();
-        Value::map([
+        let mut state = Value::map([
             ("domain_id", self.cfg.domain_id.as_str().into()),
             ("world_id", self.cfg.world_id.as_str().into()),
             ("content_hash", self.content.manifest_hash().as_str().into()),
@@ -1398,7 +1486,13 @@ impl OmenDomain {
             ("world_cursor", (self.world_cursor as i64).into()),
             ("instances", Value::Map(insts)),
             ("reservations", Value::Map(self.reservations.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
-        ])
+        ]);
+        // World holds asked for on behalf of roles; written only when there are any.
+        if let (false, Value::Map(m)) = (self.holds.is_empty(), &mut state) {
+            let holds = self.holds.iter().map(|(id, (i, r, e))| (id.clone(), Value::map([("instance", i.as_str().into()), ("role", r.as_str().into()), ("entity", e.as_str().into())]))).collect();
+            m.insert("holds".into(), Value::Map(holds));
+        }
+        state
     }
 
     pub fn state_hash(&self) -> String {

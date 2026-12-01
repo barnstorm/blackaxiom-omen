@@ -54,6 +54,13 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             if let Some(fact) = r.get("required_fact").and_then(Value::as_str) {
                 rd.required_fact = Some(fact.into());
             }
+            if let Some(h) = r.get("hold").filter(|h| **h != Value::Null) {
+                let refuses: Vec<String> = h.get("refuses").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                if refuses.is_empty() {
+                    return Err(nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, format!("role {rid}: a hold must refuse at least one operation")));
+                }
+                rd.hold = Some(crate::schema::RoleHold { refuses, reason: h.get("reason").and_then(Value::as_str).unwrap_or("").to_string() });
+            }
             g.add_role(rd);
         }
     }

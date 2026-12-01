@@ -58,6 +58,16 @@ pub enum RoleMode {
     Collective,
 }
 
+/// What the narrative asks the world to refuse for whoever fills a role (spec 11.2: a narrative reservation does
+/// not protect a world entity; the provider's own reservation does). The world holds the entity until the graph
+/// instance ends or the role is given to someone else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleHold {
+    /// World operations refused on the entity: core commands or content action ids, or `*`.
+    pub refuses: Vec<String>,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleDef {
     pub id: String,
@@ -69,6 +79,7 @@ pub struct RoleDef {
     pub require_available: bool,
     pub required_fact: Option<String>,
     pub replacement_allowed: bool,
+    pub hold: Option<RoleHold>,
 }
 
 impl RoleDef {
@@ -83,6 +94,7 @@ impl RoleDef {
             require_available: true,
             required_fact: None,
             replacement_allowed: true,
+            hold: None,
         }
     }
 }
