@@ -172,7 +172,7 @@ impl NodeDef {
             timeout_ticks: None,
             start_effects: Vec::new(),
             outcomes: Vec::new(),
-            visibility_policy: "public".into(),
+            visibility_policy: crate::vocabulary::PUBLIC_POLICY.into(),
         }
     }
 }

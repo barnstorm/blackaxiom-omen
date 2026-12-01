@@ -12,6 +12,7 @@ use crate::state::{
     InstanceStatus, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
     OccurrenceStatus, RequestStatus,
 };
+use crate::vocabulary::{InputType, JournalEventType, DISCLOSE, PLACE_HOLD, PUBLIC_POLICY, RELEASE_HOLD};
 use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -260,7 +261,7 @@ impl OmenDomain {
 
     fn emit_event(
         &mut self,
-        event_type: &str,
+        event_type: JournalEventType,
         instance_id: &str,
         node_id: Option<&str>,
         occurrence_id: Option<&str>,
@@ -275,7 +276,7 @@ impl OmenDomain {
             event_id: eid.clone(),
             sequence: seq,
             tick: self.tick,
-            event_type: event_type.into(),
+            event_type: event_type.as_str().into(),
             instance_id: instance_id.into(),
             node_id: node_id.map(str::to_string),
             occurrence_id: occurrence_id.map(str::to_string),
@@ -308,7 +309,7 @@ impl OmenDomain {
         let inst = GraphInstance::new(&inst_id, graph_id, context);
         self.instances.insert(inst_id.clone(), inst);
         self.revision += 1;
-        self.emit_event("graph.instantiated", &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], "public");
+        self.emit_event(JournalEventType::GraphInstantiated, &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], PUBLIC_POLICY);
         let mut r = Receipt::new(command_id, Status::Completed);
         r.message = inst_id.clone();
         r.authority_revision = Some(format!("r{}", self.revision));
@@ -338,8 +339,8 @@ impl OmenDomain {
             }
         }
         let s = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        match input_type {
-            "core:record_request_ack" => {
+        match InputType::parse(input_type) {
+            Some(InputType::RecordRequestAck) => {
                 // AT-20: Queued/acknowledged receipt does NOT resolve the occurrence.
                 let req_id = s("request_id");
                 let req = self.outbox.get_mut(&req_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
@@ -347,7 +348,7 @@ impl OmenDomain {
                     req.status = RequestStatus::Acknowledged;
                 }
             }
-            "core:record_task_result" => {
+            Some(InputType::RecordTaskResult) => {
                 let req_id = s("request_id");
                 let st_str = s("status");
                 let result_val = payload.get("result").cloned().unwrap_or(Value::Null);
@@ -368,15 +369,15 @@ impl OmenDomain {
                 };
                 if already_terminal {
                     // AT-25: Late result recorded in journal, terminal occurrence unchanged.
-                    self.emit_event("request.late_result", &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into())]), vec![], "public");
+                    self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into())]), vec![], PUBLIC_POLICY);
                 } else if occ_id.is_empty() {
                     // A request the domain made for itself (a role's world hold): nothing to resolve, but say how it went.
-                    self.emit_event("hold.result", &inst_id, None, None, Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], "public");
+                    self.emit_event(JournalEventType::HoldResult, &inst_id, None, None, Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], PUBLIC_POLICY);
                 } else {
                     self.resolve_occurrence_from_request(&inst_id, &occ_id, &st_str)?;
                 }
             }
-            "core:acknowledge_disclosure" => {
+            Some(InputType::AcknowledgeDisclosure) => {
                 // AT-30: Audience disclosure recorded ONLY upon host acknowledgment.
                 let req_id = s("request_id");
                 let (inst_id, occ_id, audience, content_ref) = {
@@ -401,10 +402,10 @@ impl OmenDomain {
                         ack_tick: tick,
                     });
                 }
-                self.emit_event("disclosure.acknowledged", &inst_id, None, Some(&occ_id), Value::map([("disclosure_id", did.as_str().into()), ("audience_id", audience.as_str().into())]), vec![], "public");
+                self.emit_event(JournalEventType::DisclosureAcknowledged, &inst_id, None, Some(&occ_id), Value::map([("disclosure_id", did.as_str().into()), ("audience_id", audience.as_str().into())]), vec![], PUBLIC_POLICY);
                 self.resolve_occurrence_from_request(&inst_id, &occ_id, "completed")?;
             }
-            "core:dispose_obligation" => {
+            Some(InputType::DisposeObligation) => {
                 // AT-29: Authorized non-fulfillment / administrative disposition permits graph completion.
                 let inst_id = s("instance_id");
                 let ob_def = s("obligation_def_id");
@@ -425,9 +426,9 @@ impl OmenDomain {
                 ob.status = st;
                 ob.disposition = Some(disp.clone());
                 let ob_id = ob.obligation_id.clone();
-                self.emit_event("obligation.disposed", &inst_id, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disp.as_str().into())]), vec![], "public");
+                self.emit_event(JournalEventType::ObligationDisposed, &inst_id, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disp.as_str().into())]), vec![], PUBLIC_POLICY);
             }
-            "core:suspend_instance" => {
+            Some(InputType::SuspendInstance) => {
                 let inst_id = s("instance_id");
                 let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
                 if inst.status.is_terminal() {
@@ -435,7 +436,7 @@ impl OmenDomain {
                 }
                 inst.status = InstanceStatus::Suspended;
             }
-            "core:resume_instance" => {
+            Some(InputType::ResumeInstance) => {
                 let inst_id = s("instance_id");
                 let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
                 if inst.status != InstanceStatus::Suspended {
@@ -443,7 +444,7 @@ impl OmenDomain {
                 }
                 inst.status = InstanceStatus::Running;
             }
-            "core:replace_binding" => {
+            Some(InputType::ReplaceBinding) => {
                 // AT-11: Explicit binding replacement preserving replacement history.
                 let (inst_id, role_id, new_ent, cause) = (s("instance_id"), s("role_id"), s("entity_id"), s("cause"));
                 let tick = self.tick;
@@ -470,7 +471,7 @@ impl OmenDomain {
                     self.place_hold(&inst_id, &role_id, &new_ent, &h);
                 }
             }
-            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown input type {other:?}"))),
+            None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown input type {input_type:?}"))),
         }
         self.revision += 1;
         let mut receipt = Receipt::new(command_id, Status::Completed);
@@ -524,8 +525,8 @@ impl OmenDomain {
         if !hold.reason.is_empty() {
             params.push(("reason", hold.reason.as_str().into()));
         }
-        self.world_request(inst_id, "core:place_hold", Value::map(params));
-        self.emit_event("role.hold_requested", inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], "public");
+        self.world_request(inst_id, PLACE_HOLD, Value::map(params));
+        self.emit_event(JournalEventType::RoleHoldRequested, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], PUBLIC_POLICY);
     }
 
     fn release_hold(&mut self, inst_id: &str, role_id: &str, entity: &str) {
@@ -533,8 +534,8 @@ impl OmenDomain {
         if self.holds.remove(&id).is_none() {
             return;
         }
-        self.world_request(inst_id, "core:release_hold", Value::map([("hold", id.as_str().into()), ("holder", format!("omen:{inst_id}").as_str().into())]));
-        self.emit_event("role.hold_released", inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], "public");
+        self.world_request(inst_id, RELEASE_HOLD, Value::map([("hold", id.as_str().into()), ("holder", format!("omen:{inst_id}").as_str().into())]));
+        self.emit_event(JournalEventType::RoleHoldReleased, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], PUBLIC_POLICY);
     }
 
     fn resolve_occurrence_from_request(&mut self, inst_id: &str, occ_id: &str, req_status: &str) -> Result<()> {
@@ -560,7 +561,7 @@ impl OmenDomain {
                 matched.sort_by_key(|o| o.order.unwrap());
             } else {
                 // AT-19: Ambiguous outcome collision suspends resolution without committing an arbitrary result
-                self.emit_event("outcome.ambiguous", inst_id, Some(&node_id), Some(occ_id), Value::map([("code", "AMBIGUOUS_OUTCOME".into())]), vec![], "public");
+                self.emit_event(JournalEventType::OutcomeAmbiguous, inst_id, Some(&node_id), Some(occ_id), Value::map([("code", "AMBIGUOUS_OUTCOME".into())]), vec![], PUBLIC_POLICY);
                 return Err(NexusError::new(ErrorCode::InvalidTransition, "AMBIGUOUS_OUTCOME: multiple outcomes matched without declared order"));
             }
         }
@@ -582,7 +583,7 @@ impl OmenDomain {
                 }
             }
             self.apply_effects(inst_id, occ_id, &node_id, &effects, &bindings)?;
-            self.emit_event("node.resolved", inst_id, Some(&node_id), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
+            self.emit_event(JournalEventType::NodeResolved, inst_id, Some(&node_id), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
         }
         Ok(())
     }
@@ -662,7 +663,7 @@ impl OmenDomain {
                         inst.active_gates.insert(g);
                     }
                 }
-                self.emit_event("obligation.escalated", iid, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("step", step_id.as_str().into())]), vec![], "public");
+                self.emit_event(JournalEventType::ObligationEscalated, iid, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("step", step_id.as_str().into())]), vec![], PUBLIC_POLICY);
             }
 
             // Active occurrence timeouts
@@ -683,7 +684,7 @@ impl OmenDomain {
                         self.reservations.remove(&k);
                     }
                 }
-                self.emit_event("node.expired", iid, None, Some(&oid), Value::map([("occurrence_id", oid.as_str().into())]), vec![], "public");
+                self.emit_event(JournalEventType::NodeExpired, iid, None, Some(&oid), Value::map([("occurrence_id", oid.as_str().into())]), vec![], PUBLIC_POLICY);
             }
         }
 
@@ -703,7 +704,7 @@ impl OmenDomain {
             if !seen_zero_time_hashes.insert(cur_hash) {
                 // AT-34: Zero-time equivalent state cycle detected and suspended
                 let dom_id = self.cfg.domain_id.clone();
-                self.emit_event("diagnostic.cycle_detected", &dom_id, None, None, Value::map([("reason", "ZERO_TIME_CYCLE".into())]), vec![], "public");
+                self.emit_event(JournalEventType::CycleDetected, &dom_id, None, None, Value::map([("reason", "ZERO_TIME_CYCLE".into())]), vec![], PUBLIC_POLICY);
                 break;
             }
 
@@ -847,7 +848,7 @@ impl OmenDomain {
                         deferred_reasons: deferred_reasons.clone(),
                     },
                 );
-                self.emit_event("node.selected", &iid, Some(&nid), Some(&occ_id), Value::map([("score", score.into())]), vec![], &node.visibility_policy);
+                self.emit_event(JournalEventType::NodeSelected, &iid, Some(&nid), Some(&occ_id), Value::map([("score", score.into())]), vec![], &node.visibility_policy);
 
                 // Activate occurrence & apply start effects
                 self.instances.get_mut(&iid).unwrap().occurrences.get_mut(&occ_id).unwrap().transition(OccurrenceStatus::Active)?;
@@ -876,7 +877,7 @@ impl OmenDomain {
                         applied_escalations: BTreeSet::new(),
                     };
                     self.instances.get_mut(&iid).unwrap().obligations.insert(ob_id.clone(), ob);
-                    self.emit_event("obligation.opened", &iid, Some(&nid), Some(&occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], "public");
+                    self.emit_event(JournalEventType::ObligationOpened, &iid, Some(&nid), Some(&occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
                 }
 
                 // If node has no pending external requests (e.g. Observe or Narrative), evaluate immediate outcomes
@@ -923,7 +924,7 @@ impl OmenDomain {
                     for (r, e) in held {
                         self.release_hold(iid, &r, &e);
                     }
-                    self.emit_event("graph.resolved", iid, None, None, Value::map([("graph_id", graph_id.as_str().into())]), vec![], "public");
+                    self.emit_event(JournalEventType::GraphResolved, iid, None, None, Value::map([("graph_id", graph_id.as_str().into())]), vec![], PUBLIC_POLICY);
                 }
             }
         }
@@ -957,7 +958,7 @@ impl OmenDomain {
             if matched.iter().all(|o| o.order.is_some()) {
                 matched.sort_by_key(|o| o.order.unwrap());
             } else {
-                self.emit_event("outcome.ambiguous", iid, Some(nid), Some(occ_id), Value::map([("code", "AMBIGUOUS_OUTCOME".into())]), vec![], "public");
+                self.emit_event(JournalEventType::OutcomeAmbiguous, iid, Some(nid), Some(occ_id), Value::map([("code", "AMBIGUOUS_OUTCOME".into())]), vec![], PUBLIC_POLICY);
                 return Ok(());
             }
         }
@@ -977,7 +978,7 @@ impl OmenDomain {
                 }
             }
             self.apply_effects(iid, occ_id, nid, &effects, bindings)?;
-            self.emit_event("node.resolved", iid, Some(nid), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
+            self.emit_event(JournalEventType::NodeResolved, iid, Some(nid), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
         }
         Ok(())
     }
@@ -1006,7 +1007,7 @@ impl OmenDomain {
                             supersedes: None,
                         },
                     );
-                    self.emit_event("assertion.established", iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), vec![], "public");
+                    self.emit_event(JournalEventType::AssertionEstablished, iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), vec![], PUBLIC_POLICY);
                 }
                 NarrativeEffect::SupersedeAssertion { old_proposition, new_proposition, perspective } => {
                     // AT-32: Link new assertion to old assertion without deleting history.
@@ -1030,7 +1031,7 @@ impl OmenDomain {
                             supersedes: old_id,
                         },
                     );
-                    self.emit_event("assertion.reinterpreted", iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into())]), vec![], "public");
+                    self.emit_event(JournalEventType::AssertionReinterpreted, iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into())]), vec![], PUBLIC_POLICY);
                 }
                 NarrativeEffect::OpenObligation { obligation_def_id } => {
                     let graph_id = self.instances[iid].graph_id.clone();
@@ -1052,7 +1053,7 @@ impl OmenDomain {
                             },
                         );
                         // The same history record as an obligation opened by its definition's `open_on`.
-                        self.emit_event("obligation.opened", iid, None, Some(occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], "public");
+                        self.emit_event(JournalEventType::ObligationOpened, iid, None, Some(occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
                     }
                 }
                 NarrativeEffect::DisposeObligation { obligation_def_id, disposition, terminal_status } => {
@@ -1148,7 +1149,7 @@ impl OmenDomain {
                             instance_id: iid.into(),
                             occurrence_id: occ_id.into(),
                             target_adapter: "disclosure".into(),
-                            action_type: "core:disclose".into(),
+                            action_type: DISCLOSE.into(),
                             parameters: params,
                             payload_hash,
                             created_tick: self.tick,

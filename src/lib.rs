@@ -10,6 +10,7 @@ pub mod provider;
 pub mod scenario;
 pub mod schema;
 pub mod state;
+pub mod vocabulary;
 
 pub use domain::{
     CandidateExplanation, CandidateStatus, DomainConfig, EpochResult, OmenDomain,
@@ -28,3 +29,4 @@ pub use state::{
     InstanceStatus, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
     OccurrenceStatus, RequestStatus,
 };
+pub use vocabulary::{builtin_vocabulary, InputType, JournalEventType};
