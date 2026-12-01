@@ -111,6 +111,8 @@ pub enum NarrativeEffect {
     RequestDisclosure { audience_id: String, content_ref: String, parameters: Value },
     AdjustUrgency { node_id: String, delta: i64 },
     SetGate { gate_id: String },
+    /// Closes a gate again, so a recurring structure (an escalation that opens a fallback) can rearm.
+    ClearGate { gate_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

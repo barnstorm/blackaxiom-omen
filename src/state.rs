@@ -266,6 +266,8 @@ pub struct GraphInstance {
     pub node_terminal_counts: BTreeMap<String, u32>,
     pub node_last_tick: BTreeMap<String, Tick>,
     pub seen_event_types: BTreeSet<String>,
+    /// The latest tick each world event type was seen at, for time-windowed conditions (`EventWithin`).
+    pub event_last_tick: BTreeMap<String, Tick>,
     pub processed_edge_keys: BTreeSet<String>,
     pub terminal_outcome: Option<String>,
 }
@@ -288,6 +290,7 @@ impl GraphInstance {
             node_terminal_counts: BTreeMap::new(),
             node_last_tick: BTreeMap::new(),
             seen_event_types: BTreeSet::new(),
+            event_last_tick: BTreeMap::new(),
             processed_edge_keys: BTreeSet::new(),
             terminal_outcome: None,
         }

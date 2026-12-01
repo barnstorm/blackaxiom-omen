@@ -544,6 +544,7 @@ impl OmenDomain {
             for inst in self.instances.values_mut() {
                 for ev in &world_events {
                     inst.seen_event_types.insert(ev.event_type.clone());
+                    inst.event_last_tick.insert(ev.event_type.clone(), ev.tick);
                 }
             }
         }
@@ -948,9 +949,9 @@ impl OmenDomain {
                     if let Some(odef) = self.content.graphs[&graph_id].obligations.get(obligation_def_id).cloned() {
                         let ob_id = self.alloc_id("obligation");
                         self.instances.get_mut(iid).unwrap().obligations.insert(
-                            ob_id,
+                            ob_id.clone(),
                             ObligationRecord {
-                                obligation_id: format!("obligation:{}", self.next_id - 1),
+                                obligation_id: ob_id.clone(),
                                 definition_id: odef.id,
                                 instance_id: iid.into(),
                                 opening_occurrence_id: occ_id.into(),
@@ -962,11 +963,21 @@ impl OmenDomain {
                                 applied_escalations: BTreeSet::new(),
                             },
                         );
+                        // The same history record as an obligation opened by its definition's `open_on`.
+                        self.emit_event("obligation.opened", iid, None, Some(occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], "public");
                     }
                 }
                 NarrativeEffect::DisposeObligation { obligation_def_id, disposition, terminal_status } => {
                     let inst = self.instances.get_mut(iid).unwrap();
-                    if let Some(ob) = inst.obligations.values_mut().find(|o| o.definition_id == *obligation_def_id && !o.status.is_terminal()) {
+                    // The oldest open obligation of this definition: the one opened first is answered first, whatever
+                    // order the obligation ids sort in.
+                    let target = inst
+                        .obligations
+                        .values()
+                        .filter(|o| o.definition_id == *obligation_def_id && !o.status.is_terminal())
+                        .min_by_key(|o| (o.created_tick, o.obligation_id.trim_start_matches("obligation:").parse::<u64>().unwrap_or(u64::MAX), o.obligation_id.clone()))
+                        .map(|o| o.obligation_id.clone());
+                    if let Some(ob) = target.and_then(|t| inst.obligations.values_mut().find(|o| o.obligation_id == t)) {
                         ob.status = *terminal_status;
                         ob.disposition = Some(disposition.clone());
                         inst.terminal_outcome = Some(disposition.clone());
@@ -1067,6 +1078,9 @@ impl OmenDomain {
                 }
                 NarrativeEffect::SetGate { gate_id } => {
                     self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
+                }
+                NarrativeEffect::ClearGate { gate_id } => {
+                    self.instances.get_mut(iid).unwrap().active_gates.remove(gate_id);
                 }
             }
         }

@@ -71,9 +71,15 @@ pub enum CondExpr {
     ObserverKnows { observer_role: String, fact_id: String },
     WorldFactEquals { key: String, value: Value },
     EventOccurred { event_type: String },
+    /// A world event of this type was seen within the last `ticks` ticks (0: at the current world tick). The
+    /// time-window predicate a recurring node needs: "a hanging this week", not "a hanging ever" (spec 9.2, 10).
+    EventWithin { event_type: String, ticks: Tick },
     NodeOutcomeIs { node_id: String, outcome_id: String },
     GateActive { gate_id: String },
     ObligationIs { obligation_def_id: String, status: ObligationStatus },
+    /// The most recently opened obligation of this definition has this status: the "latest matching occurrence"
+    /// correlation rule for repeated nodes (spec 10). False when none has been opened.
+    LatestObligationIs { obligation_def_id: String, status: ObligationStatus },
     AllObligationsDisposed,
     HasAssertion { proposition: String },
     AudienceDisclosed { audience_id: String, content_ref: String },
@@ -196,6 +202,20 @@ fn eval_rec(
         CondExpr::GateActive { gate_id } => {
             let v = if inst.active_gates.contains(gate_id) { TriBool::True } else { TriBool::False };
             leaves.push(LeafTrace { predicate: format!("gate({gate_id})"), value: v, reason: format!("gate active = {}", v.as_str()) });
+            v
+        }
+        CondExpr::EventWithin { event_type, ticks } => {
+            let v = match inst.event_last_tick.get(event_type) {
+                Some(t) if world.tick() - *t <= *ticks => TriBool::True,
+                _ => TriBool::False,
+            };
+            leaves.push(LeafTrace { predicate: format!("event_within({event_type}, {ticks})"), value: v, reason: format!("last seen at {:?}", inst.event_last_tick.get(event_type)) });
+            v
+        }
+        CondExpr::LatestObligationIs { obligation_def_id, status } => {
+            let latest = inst.obligations.values().filter(|o| o.definition_id == *obligation_def_id).max_by(|a, b| (a.created_tick, &a.obligation_id).cmp(&(b.created_tick, &b.obligation_id)));
+            let v = if latest.map_or(false, |o| o.status == *status) { TriBool::True } else { TriBool::False };
+            leaves.push(LeafTrace { predicate: format!("latest_obligation({obligation_def_id}=={})", status.as_str()), value: v, reason: format!("latest = {:?}", latest.map(|o| o.status.as_str())) });
             v
         }
         CondExpr::ObligationIs { obligation_def_id, status } => {
