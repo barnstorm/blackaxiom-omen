@@ -4,6 +4,7 @@
 //! or integrated with EDICT / any external world provider through `WorldView`.
 
 pub mod domain;
+pub mod load;
 pub mod logic;
 pub mod provider;
 pub mod scenario;

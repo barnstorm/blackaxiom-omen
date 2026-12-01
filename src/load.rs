@@ -1,0 +1,322 @@
+//! Loading OMEN content from declarative data: a graph document (the authoring tool's JSON form) into a `GraphDef`,
+//! and a whole content pack, so a host can run graphs without the authoring tool (spec 6, S-02, S-09, S-11).
+
+use crate::logic::{CondExpr, TriBool};
+use crate::schema::{
+    ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, NarrativeEffect, NodeDef,
+    NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RoleDef, RoleMode,
+};
+use crate::state::ObligationStatus;
+use nexus::{ErrorCode, NexusError, Result, Value};
+use std::collections::BTreeMap;
+
+/// A content pack from data: `{pack_id, version, required_capabilities: [..], graphs: {graph_id: graph document}}`.
+/// The inverse of what an authoring tool writes; graphs are parsed with `parse_graph_def`.
+pub fn content_pack(v: &Value) -> Result<ContentPack> {
+    let bad = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("content pack: {m}"));
+    let pack_id = v.get("pack_id").and_then(Value::as_str).ok_or_else(|| bad("pack_id"))?;
+    let version = v.get("version").and_then(Value::as_str).unwrap_or("1");
+    let mut pack = ContentPack::new(pack_id, version);
+    pack.required_capabilities = v
+        .get("required_capabilities")
+        .and_then(Value::as_list)
+        .map(|l| l.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    for (gid, def) in v.get("graphs").and_then(Value::as_map).into_iter().flatten() {
+        pack.add_graph(parse_graph_def(gid, def)?);
+    }
+    Ok(pack)
+}
+
+/// Parses a declarative JSON graph document into an `omen::GraphDef` (S-02, S-09, S-11).
+pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
+    let ver = v.get("version").and_then(Value::as_int).unwrap_or(1) as u32;
+    let mut g = GraphDef::new(graph_id, ver);
+    if let Some(arcs) = v.get("arcs").and_then(Value::as_list) {
+        g.arcs = arcs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    }
+    if let Some(comp) = v.get("completion_condition") {
+        g.completion_condition = parse_cond(comp)?;
+    }
+    if let Some(roles) = v.get("roles").and_then(Value::as_list) {
+        for r in roles {
+            let rid = nexus::message::req_str(r, "id")?;
+            let etype = r.get("entity_type").and_then(Value::as_str).unwrap_or("individual");
+            let mut rd = RoleDef::dynamic(&rid, etype);
+            if let Some(mode) = r.get("mode").and_then(Value::as_str) {
+                rd.mode = match mode {
+                    "fixed" => RoleMode::Fixed(nexus::message::req_str(r, "entity")?),
+                    "context" => RoleMode::Context(nexus::message::req_str(r, "context_key")?),
+                    "collective" => RoleMode::Collective,
+                    _ => RoleMode::Dynamic,
+                };
+            }
+            if let Some(fact) = r.get("required_fact").and_then(Value::as_str) {
+                rd.required_fact = Some(fact.into());
+            }
+            g.add_role(rd);
+        }
+    }
+    if let Some(nodes) = v.get("nodes").and_then(Value::as_list) {
+        for n in nodes {
+            let nid = nexus::message::req_str(n, "id")?;
+            let arc = n.get("arc_id").and_then(Value::as_str).unwrap_or("main");
+            let kind = match n.get("kind").and_then(Value::as_str).unwrap_or("narrative") {
+                "observe" => NodeKind::Observe,
+                "world_action" => NodeKind::WorldAction,
+                "host_task" => NodeKind::HostTask,
+                "disclose" => NodeKind::Disclose,
+                "narrative" => NodeKind::Narrative,
+                other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown node kind {other:?}"))),
+            };
+            let mut nd = NodeDef::new(&nid, arc, kind);
+            if let Some(pol) = n.get("policy").and_then(Value::as_str) {
+                nd.policy = match pol {
+                    "observational" => ControlPolicy::Observational,
+                    "emergent" => ControlPolicy::Emergent,
+                    "directed" => ControlPolicy::Directed,
+                    "scripted" => ControlPolicy::Scripted,
+                    _ => ControlPolicy::Hybrid,
+                };
+            }
+            if let Some(p) = n.get("priority").and_then(Value::as_int) {
+                nd.priority = p;
+            }
+            if let Some(c) = n.get("cost").and_then(Value::as_int) {
+                nd.cost = c;
+            }
+            if let Some(rs) = n.get("roles").and_then(Value::as_list) {
+                nd.roles = rs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+            }
+            if let Some(ex) = n.get("exclusion_keys").and_then(Value::as_list) {
+                nd.exclusion_keys = ex.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+            }
+            if let Some(rep) = n.get("repeat") {
+                nd.repeat = RepeatPolicy {
+                    max_count: rep.get("max_count").and_then(Value::as_int).unwrap_or(1).max(1) as u32,
+                    cooldown_ticks: rep.get("cooldown_ticks").and_then(Value::as_int).unwrap_or(0),
+                    count_on_select: rep.get("count_on_select").and_then(Value::as_bool).unwrap_or(true),
+                };
+            }
+            if let Some(el) = n.get("eligibility") {
+                nd.eligibility = parse_cond(el)?;
+            }
+            if let Some(efs) = n.get("start_effects").and_then(Value::as_list) {
+                for ef in efs {
+                    nd.start_effects.push(parse_effect(ef)?);
+                }
+            }
+            if let Some(outs) = n.get("outcomes").and_then(Value::as_list) {
+                for o in outs {
+                    let oid = nexus::message::req_str(o, "id")?;
+                    let when = match o.get("when") {
+                        Some(w) => parse_cond(w)?,
+                        None => CondExpr::Lit(TriBool::True),
+                    };
+                    let order = o.get("order").and_then(Value::as_int);
+                    let mut effects = Vec::new();
+                    if let Some(efs) = o.get("effects").and_then(Value::as_list) {
+                        for ef in efs {
+                            effects.push(parse_effect(ef)?);
+                        }
+                    }
+                    nd.outcomes.push(OutcomeDef { id: oid, when, order, effects });
+                }
+            }
+            if let Some(vis) = n.get("visibility_policy").and_then(Value::as_str) {
+                nd.visibility_policy = vis.into();
+            }
+            g.add_node(nd);
+        }
+    }
+    if let Some(edges) = v.get("edges").and_then(Value::as_list) {
+        for e in edges {
+            let eid = nexus::message::req_str(e, "id")?;
+            let src = nexus::message::req_str(e, "source")?;
+            let dst = nexus::message::req_str(e, "target")?;
+            let kind = match nexus::message::req_str(e, "kind")?.as_str() {
+                "requires" => EdgeKind::Requires,
+                "enables" => EdgeKind::Enables,
+                "excludes" => EdgeKind::Excludes,
+                "invalidates" => EdgeKind::Invalidates,
+                "suspends" => EdgeKind::Suspends,
+                "resumes" => EdgeKind::Resumes,
+                "escalates" => EdgeKind::Escalates,
+                "resolves" => EdgeKind::Resolves,
+                "recontextualizes" => EdgeKind::Recontextualizes,
+                other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown edge kind {other:?}"))),
+            };
+            g.add_edge(EdgeDef {
+                id: eid,
+                source_node: src,
+                target_node: dst,
+                source_outcome: e.get("source_outcome").and_then(Value::as_str).map(str::to_string),
+                kind,
+                token: e.get("token").and_then(Value::as_str).map(str::to_string),
+                urgency_delta: e.get("urgency_delta").and_then(Value::as_int).unwrap_or(0),
+            });
+        }
+    }
+    if let Some(cons) = v.get("constraints").and_then(Value::as_list) {
+        for c in cons {
+            g.add_constraint(ConstraintDef {
+                id: nexus::message::req_str(c, "id")?,
+                target_node: c.get("target_node").and_then(Value::as_str).map(str::to_string),
+                condition: match c.get("condition") {
+                    Some(x) => parse_cond(x)?,
+                    None => CondExpr::Lit(TriBool::True),
+                },
+                hard: c.get("hard").and_then(Value::as_bool).unwrap_or(true),
+                soft_penalty: c.get("soft_penalty").and_then(Value::as_int).unwrap_or(0),
+                reason_code: c.get("reason_code").and_then(Value::as_str).unwrap_or("CONSTRAINT_BLOCKED").into(),
+            });
+        }
+    }
+    if let Some(obs) = v.get("obligations").and_then(Value::as_list) {
+        for o in obs {
+            let mut esc = Vec::new();
+            if let Some(es) = o.get("escalation").and_then(Value::as_list) {
+                for step in es {
+                    esc.push(EscalationStep {
+                        id: nexus::message::req_str(step, "id")?,
+                        after_ticks: nexus::message::req_int(step, "after_ticks")?,
+                        urgency_delta: step.get("urgency_delta").and_then(Value::as_int).unwrap_or(0),
+                        target_node: step.get("target_node").and_then(Value::as_str).map(str::to_string),
+                        activate_gate: step.get("activate_gate").and_then(Value::as_str).map(str::to_string),
+                    });
+                }
+            }
+            g.add_obligation(ObligationDef {
+                id: nexus::message::req_str(o, "id")?,
+                open_on: nexus::message::req_str(o, "open_on")?,
+                permitted_dispositions: o
+                    .get("permitted_dispositions")
+                    .and_then(Value::as_list)
+                    .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
+                deadline_ticks: o.get("deadline_ticks").and_then(Value::as_int).unwrap_or(20),
+                escalation: esc,
+                closure_required: o.get("closure_required").and_then(Value::as_bool).unwrap_or(true),
+            });
+        }
+    }
+    if let Some(ogs) = v.get("outcome_groups").and_then(Value::as_list) {
+        for og in ogs {
+            let members = og
+                .get("members")
+                .and_then(Value::as_list)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(|m| Some((m.get("node")?.as_str()?.to_string(), m.get("outcome")?.as_str()?.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            g.outcome_groups.push(OutcomeGroupDef {
+                id: nexus::message::req_str(og, "id")?,
+                min_count: og.get("min_count").and_then(Value::as_int).unwrap_or(1) as usize,
+                max_count: og.get("max_count").and_then(Value::as_int).unwrap_or(1) as usize,
+                member_outcomes: members,
+            });
+        }
+    }
+    Ok(g)
+}
+
+pub fn parse_cond(v: &Value) -> Result<CondExpr> {
+    let op = nexus::message::req_str(v, "op")?;
+    match op.as_str() {
+        "lit" => match v.get("value").and_then(Value::as_str) {
+            Some("true") => Ok(CondExpr::Lit(TriBool::True)),
+            Some("false") => Ok(CondExpr::Lit(TriBool::False)),
+            Some("unknown") => Ok(CondExpr::Lit(TriBool::Unknown)),
+            _ => Err(NexusError::new(ErrorCode::InvalidSchema, "lit.value must be true|false|unknown")),
+        },
+        "all" => {
+            let args = v.get("args").and_then(Value::as_list).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "all.args must be list"))?;
+            Ok(CondExpr::All(args.iter().map(parse_cond).collect::<Result<_>>()?))
+        }
+        "any" => {
+            let args = v.get("args").and_then(Value::as_list).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "any.args must be list"))?;
+            Ok(CondExpr::Any(args.iter().map(parse_cond).collect::<Result<_>>()?))
+        }
+        "not" => Ok(CondExpr::Not(Box::new(parse_cond(nexus::message::req(v, "arg")?)?))),
+        "available" => Ok(CondExpr::EntityAvailable { role: nexus::message::req_str(v, "role")? }),
+        "knows" => Ok(CondExpr::ObserverKnows { observer_role: nexus::message::req_str(v, "observer")?, fact_id: nexus::message::req_str(v, "fact")? }),
+        "relationship_at_least" => Ok(CondExpr::RelationshipAtLeast {
+            source_role: nexus::message::req_str(v, "source")?,
+            target_role: nexus::message::req_str(v, "target")?,
+            dimension: nexus::message::req_str(v, "dimension")?,
+            min_value: nexus::message::req_int(v, "value")?,
+        }),
+        "fact_equals" => Ok(CondExpr::WorldFactEquals { key: nexus::message::req_str(v, "key")?, value: nexus::message::req(v, "value")?.clone() }),
+        "event_occurred" => Ok(CondExpr::EventOccurred { event_type: nexus::message::req_str(v, "event_type")? }),
+        "event_within" => Ok(CondExpr::EventWithin { event_type: nexus::message::req_str(v, "event_type")?, ticks: nexus::message::req_int(v, "ticks")? }),
+        "attr_equals" => Ok(CondExpr::EntityAttrEquals { role: nexus::message::req_str(v, "role")?, key: nexus::message::req_str(v, "key")?, value: nexus::message::req(v, "value")?.clone() }),
+        "outcome_is" => Ok(CondExpr::NodeOutcomeIs { node_id: nexus::message::req_str(v, "node")?, outcome_id: nexus::message::req_str(v, "outcome")? }),
+        "obligation_is" => Ok(CondExpr::ObligationIs { obligation_def_id: nexus::message::req_str(v, "obligation")?, status: obligation_status(v)? }),
+        "latest_obligation_is" => Ok(CondExpr::LatestObligationIs { obligation_def_id: nexus::message::req_str(v, "obligation")?, status: obligation_status(v)? }),
+        "gate_active" => Ok(CondExpr::GateActive { gate_id: nexus::message::req_str(v, "gate_id")? }),
+        "has_assertion" => Ok(CondExpr::HasAssertion { proposition: nexus::message::req_str(v, "proposition")? }),
+        "disclosed" => Ok(CondExpr::AudienceDisclosed { audience_id: nexus::message::req_str(v, "audience")?, content_ref: nexus::message::req_str(v, "content")? }),
+        "tick_at_least" => Ok(CondExpr::TickAtLeast(nexus::message::req_int(v, "tick")?)),
+        "all_obligations_disposed" => Ok(CondExpr::AllObligationsDisposed),
+        "request_result_is" => Ok(CondExpr::RequestResultIs { expected: nexus::message::req_str(v, "value")? }),
+        other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown condition op {other:?}"))),
+    }
+}
+
+fn obligation_status(v: &Value) -> Result<ObligationStatus> {
+    Ok(match v.get("status").and_then(Value::as_str).unwrap_or("open") {
+        "open" => ObligationStatus::Open,
+        "suspended" => ObligationStatus::Suspended,
+        "fulfilled" => ObligationStatus::Fulfilled,
+        "broken" => ObligationStatus::Broken,
+        "waived" => ObligationStatus::Waived,
+        "invalidated" => ObligationStatus::Invalidated,
+        other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown obligation status {other:?}"))),
+    })
+}
+
+fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
+    let ty = nexus::message::req_str(v, "type")?;
+    match ty.as_str() {
+        "establish_assertion" => Ok(NarrativeEffect::EstablishAssertion {
+            proposition: nexus::message::req_str(v, "proposition")?,
+            perspective: v.get("perspective").and_then(Value::as_str).unwrap_or("narrator").into(),
+        }),
+        "open_obligation" => Ok(NarrativeEffect::OpenObligation { obligation_def_id: nexus::message::req_str(v, "obligation")? }),
+        "dispose_obligation" => Ok(NarrativeEffect::DisposeObligation {
+            obligation_def_id: nexus::message::req_str(v, "obligation")?,
+            disposition: nexus::message::req_str(v, "disposition")?,
+            terminal_status: match v.get("status").and_then(Value::as_str).unwrap_or("fulfilled") {
+                "broken" => ObligationStatus::Broken,
+                "waived" => ObligationStatus::Waived,
+                "invalidated" => ObligationStatus::Invalidated,
+                _ => ObligationStatus::Fulfilled,
+            },
+        }),
+        "request_world_action" => Ok(NarrativeEffect::RequestWorldAction {
+            action_type: nexus::message::req_str(v, "action")?,
+            actor_role: v.get("actor").and_then(Value::as_str).map(str::to_string),
+            parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+        }),
+        "request_disclosure" => Ok(NarrativeEffect::RequestDisclosure {
+            audience_id: nexus::message::req_str(v, "audience")?,
+            content_ref: nexus::message::req_str(v, "content")?,
+            parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+        }),
+        "set_gate" => Ok(NarrativeEffect::SetGate { gate_id: nexus::message::req_str(v, "gate")? }),
+        "clear_gate" => Ok(NarrativeEffect::ClearGate { gate_id: nexus::message::req_str(v, "gate")? }),
+        "supersede_assertion" => Ok(NarrativeEffect::SupersedeAssertion {
+            old_proposition: nexus::message::req_str(v, "old")?,
+            new_proposition: nexus::message::req_str(v, "new")?,
+            perspective: v.get("perspective").and_then(Value::as_str).unwrap_or("narrator").into(),
+        }),
+        "request_host_task" => Ok(NarrativeEffect::RequestHostTask {
+            task_type: nexus::message::req_str(v, "task")?,
+            parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+        }),
+        "adjust_urgency" => Ok(NarrativeEffect::AdjustUrgency { node_id: nexus::message::req_str(v, "node")?, delta: nexus::message::req_int(v, "delta")? }),
+        other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown narrative effect type {other:?}"))),
+    }
+}
