@@ -17,6 +17,28 @@ cargo run --release --bin omen -- analyze
 - **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded 10-step epochs, history-gap detection (`AT-33`), role resolution with `BINDING_SEARCH_LIMIT` (`AT-10`..`12`), deterministic 7-term scoring (`AT-13`), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` detection (`AT-19`), durable idempotent outbox (`AT-20`..`25`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), confidentiality (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection (`AT-34`), bounded reachability analysis (`AT-36`), counterfactual branching (`AT-38`), checkpoints & compatibility checks (`AT-39`, `AT-40`, `AT-47`), and all 10 §30.1 invariants (`check_invariants`).
 - **Reference Scenario (`omen::scenario`)**: Complete `example:inquiry` graph with all three regression paths (`cooperation succeeds`, `substitute witness succeeds`, `deadline resolves impossible`) verified standalone (`AT-44`).
 
+## Repeat limits per binding
+
+Spec 12.1: "Define a repeat key from the node ID, repeat scope, and configured binding key." A node's repeat policy has
+a scope. With the instance scope (the default, and what content written before scopes means) the count is the
+node's, as before. With a binding scope it is each entity's:
+
+```json
+{"id": "example:interview", "roles": ["example:witness"],
+ "repeat": {"scope": "binding", "key_roles": ["example:witness"], "max_count": 1}}
+```
+
+- `omen::schema::RepeatScope::Binding { roles }` (`RepeatScope::key` gives the key); `GraphInstance::
+  repeat_selected_counts`, `repeat_terminal_counts` and `repeat_last_tick` are kept per key; each `Occurrence`
+  carries its `repeat_key`. The node's own `node_*_counts` stay the node's totals.
+- At most `max_count` occurrences for one key are in flight at once, whatever count the policy uses ("a once-only
+  node shall not produce multiple concurrent occurrences for the same repeat key").
+- `explain_candidate` says `exhausted` for the person who would fill the role now. A key role the node does not
+  have is refused at validation (`UNKNOWN_REFERENCE`); a binding scope with no `key_roles` is not content.
+- A node stopped by its repeat policy is deferred with `REPEAT_EXHAUSTED` (in `EpochResult::deferred`).
+
+Tests: `tests/repeat_binding.rs`.
+
 ## Who fills a role is a decision message
 
 Spec 11 asks a role for a selection predicate and a ranking expression. Rule 3 and the owner's decision D5 govern

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 const OBL: &str = "example:weekly_inspection";
 
 fn every_tick() -> RepeatPolicy {
-    RepeatPolicy { max_count: 10_000, cooldown_ticks: 1, count_on_select: true }
+    RepeatPolicy { scope: Default::default(), max_count: 10_000, cooldown_ticks: 1, count_on_select: true }
 }
 
 fn always(id: &str, effects: Vec<NarrativeEffect>) -> OutcomeDef {

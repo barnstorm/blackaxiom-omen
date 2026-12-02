@@ -6,7 +6,7 @@ use crate::decision::{reason, source, DecisionAnswer, DecisionPoint, DecisionReq
 use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBool};
 use crate::provider::WorldView;
 use crate::schema::{
-    ContentPack, ControlPolicy, EdgeKind, GraphDef, NarrativeEffect, NodeDef, RoleMode,
+    ContentPack, ControlPolicy, EdgeKind, GraphDef, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
@@ -208,6 +208,18 @@ impl OmenDomain {
                             code: "UNKNOWN_REFERENCE".into(),
                             message: format!("node {nid} references unknown role {r}"),
                         });
+                    }
+                }
+                if let RepeatScope::Binding { roles } = &node.repeat.scope {
+                    for key_role in roles {
+                        if !node.roles.contains(key_role) {
+                            diagnostics.push(ValidationDiagnostic {
+                                definition_id: nid.clone(),
+                                severity: "error".into(),
+                                code: "UNKNOWN_REFERENCE".into(),
+                                message: format!("node {nid} repeats per binding of role {key_role}, which the node does not have"),
+                            });
+                        }
                     }
                 }
                 if is_statically_contradictory(&node.eligibility) {
@@ -641,6 +653,7 @@ impl OmenDomain {
                 occ.transition(final_status)?;
                 occ.outcome_id = Some(out_id.clone());
                 *inst.node_terminal_counts.entry(node_id.clone()).or_insert(0) += 1;
+                *inst.repeat_terminal_counts.entry(occ.repeat_key.clone()).or_insert(0) += 1;
                 occ.exclusion_keys.clone()
             };
             for k in excl_keys {
@@ -788,7 +801,11 @@ impl OmenDomain {
                 }
                 let graph = &self.content.graphs[&inst.graph_id];
                 for (nid, node) in &graph.nodes {
-                    if !self.repeat_allows(inst, node) {
+                    // The repeat limit, as far as it can be known before the roles are bound (a limit per binding
+                    // is checked once they are).
+                    if !self.repeat_allows(inst, node, None) {
+                        deferred_reasons.push((nid.clone(), "REPEAT_EXHAUSTED".into()));
+                        deferred.push((iid.clone(), nid.clone(), "REPEAT_EXHAUSTED".into()));
                         continue;
                     }
                     // Check `Requires` edges (AT-08)
@@ -815,6 +832,11 @@ impl OmenDomain {
                             continue;
                         }
                     };
+                    if !self.repeat_allows(inst, node, Some(&bindings)) {
+                        deferred_reasons.push((nid.clone(), "REPEAT_EXHAUSTED".into()));
+                        deferred.push((iid.clone(), nid.clone(), "REPEAT_EXHAUSTED".into()));
+                        continue;
+                    }
                     // Evaluate 3-valued eligibility (AT-03, AT-04, AT-05: only True authorizes selection)
                     let ev = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
                     if ev.value != TriBool::True {
@@ -888,6 +910,7 @@ impl OmenDomain {
                     request_ids: Vec::new(),
                     suspension_tokens: BTreeSet::new(),
                     visibility_policy: node.visibility_policy.clone(),
+                    repeat_key: node.repeat.scope.key(&node.id, Some(&bindings)).expect("bindings are known at selection"),
                 };
                 for k in &excl_keys {
                     self.reservations.insert(k.clone(), occ_id.clone());
@@ -913,6 +936,9 @@ impl OmenDomain {
                     }
                     *inst.node_selected_counts.entry(nid.clone()).or_insert(0) += 1;
                     inst.node_last_tick.insert(nid.clone(), self.tick);
+                    // What it counts against (spec 12.1): the node, or the node and whoever fills the key roles.
+                    *inst.repeat_selected_counts.entry(occ.repeat_key.clone()).or_insert(0) += 1;
+                    inst.repeat_last_tick.insert(occ.repeat_key.clone(), self.tick);
                     inst.occurrences.insert(occ_id.clone(), occ);
                 }
                 self.selection_traces.insert(
@@ -1049,6 +1075,7 @@ impl OmenDomain {
                 occ.transition(OccurrenceStatus::Resolved)?;
                 occ.outcome_id = Some(out_id.clone());
                 *inst.node_terminal_counts.entry(nid.to_string()).or_insert(0) += 1;
+                *inst.repeat_terminal_counts.entry(occ.repeat_key.clone()).or_insert(0) += 1;
                 occ.exclusion_keys.clone()
             };
             for k in excl_keys {
@@ -1255,18 +1282,28 @@ impl OmenDomain {
         Ok(reqs)
     }
 
-    fn repeat_allows(&self, inst: &GraphInstance, node: &NodeDef) -> bool {
+    /// Whether the node may be selected now under its repeat policy (spec 12.1, AT-16, AT-17), as far as `bindings`
+    /// let it be known: the count and the cooldown are kept per repeat key, so a limit per binding is each
+    /// entity's own. A binding-scoped limit with no bindings yet is not decided here. Whatever count the policy
+    /// uses, as many occurrences as `max_count` may not be in flight for one key at once ("a once-only node shall
+    /// not produce multiple concurrent occurrences for the same repeat key").
+    fn repeat_allows(&self, inst: &GraphInstance, node: &NodeDef, bindings: Option<&BTreeMap<String, Vec<String>>>) -> bool {
+        let Some(key) = node.repeat.scope.key(&node.id, bindings) else { return true };
         let count = if node.repeat.count_on_select {
-            inst.node_selected_counts.get(&node.id).copied().unwrap_or(0)
+            inst.repeat_selected_counts.get(&key).copied().unwrap_or(0)
         } else {
-            inst.node_terminal_counts.get(&node.id).copied().unwrap_or(0)
+            inst.repeat_terminal_counts.get(&key).copied().unwrap_or(0)
         };
         if count >= node.repeat.max_count {
             return false;
         }
+        let in_flight = inst.occurrences.values().filter(|o| o.repeat_key == key && !o.status.is_terminal()).count() as u32;
+        if in_flight >= node.repeat.max_count {
+            return false;
+        }
         // AT-17: Cooldown checks tick difference; repeated calls at the same tick do not replenish capacity
         if node.repeat.cooldown_ticks > 0 {
-            if let Some(&last) = inst.node_last_tick.get(&node.id) {
+            if let Some(&last) = inst.repeat_last_tick.get(&key) {
                 if self.tick - last < node.repeat.cooldown_ticks {
                     return false;
                 }
@@ -1455,7 +1492,7 @@ impl OmenDomain {
             bindings: BTreeMap::new(),
             roles: Vec::new(),
         };
-        if !self.repeat_allows(inst, node) {
+        if !self.repeat_allows(inst, node, None) {
             return Ok(empty(CandidateStatus::Exhausted, TriBool::False, "repeat limit or cooldown"));
         }
         // A query puts no choice to the host (AT-41): it shows the alternatives and the fixed-order binding.
@@ -1463,6 +1500,10 @@ impl OmenDomain {
             Ok(b) => b,
             Err(e) => return Ok(empty(CandidateStatus::Unavailable, TriBool::Unknown, &e.message)),
         };
+        // A limit per binding is the limit of whoever would fill the role now.
+        if !self.repeat_allows(inst, node, Some(&bindings)) {
+            return Ok(empty(CandidateStatus::Exhausted, TriBool::False, "repeat limit or cooldown"));
+        }
         let eval = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
         let status = match eval.value {
             TriBool::True => CandidateStatus::Eligible,

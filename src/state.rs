@@ -164,6 +164,9 @@ pub struct Occurrence {
     pub request_ids: Vec<String>,
     pub suspension_tokens: BTreeSet<String>,
     pub visibility_policy: String,
+    /// What repeat limit this occurrence counts against (spec 12.1): the node, or the node and whoever was bound
+    /// to the key roles when it was selected.
+    pub repeat_key: String,
 }
 
 impl Occurrence {
@@ -265,6 +268,11 @@ pub struct GraphInstance {
     pub node_selected_counts: BTreeMap<String, u32>,
     pub node_terminal_counts: BTreeMap<String, u32>,
     pub node_last_tick: BTreeMap<String, Tick>,
+    /// The same three by repeat key (spec 12.1): the node id when the repeat scope is the instance, else the node id
+    /// and the key roles' entities. The node's own counters above stay the node's totals.
+    pub repeat_selected_counts: BTreeMap<String, u32>,
+    pub repeat_terminal_counts: BTreeMap<String, u32>,
+    pub repeat_last_tick: BTreeMap<String, Tick>,
     pub seen_event_types: BTreeSet<String>,
     /// The latest tick each world event type was seen at, for time-windowed conditions (`EventWithin`).
     pub event_last_tick: BTreeMap<String, Tick>,
@@ -289,6 +297,9 @@ impl GraphInstance {
             node_selected_counts: BTreeMap::new(),
             node_terminal_counts: BTreeMap::new(),
             node_last_tick: BTreeMap::new(),
+            repeat_selected_counts: BTreeMap::new(),
+            repeat_terminal_counts: BTreeMap::new(),
+            repeat_last_tick: BTreeMap::new(),
             seen_event_types: BTreeSet::new(),
             event_last_tick: BTreeMap::new(),
             processed_edge_keys: BTreeSet::new(),

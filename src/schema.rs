@@ -99,8 +99,20 @@ impl RoleDef {
     }
 }
 
+/// What a node's repeat limit counts for (spec 12.1: "Define a repeat key from the node ID, repeat scope, and
+/// configured binding key").
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum RepeatScope {
+    /// The whole graph instance, whoever fills the roles.
+    #[default]
+    Instance,
+    /// Each entity bound to the named roles: once per person. With several roles, once for each way of filling them.
+    Binding { roles: Vec<String> },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepeatPolicy {
+    pub scope: RepeatScope,
     pub max_count: u32,
     pub cooldown_ticks: Tick,
     pub count_on_select: bool,
@@ -108,7 +120,27 @@ pub struct RepeatPolicy {
 
 impl Default for RepeatPolicy {
     fn default() -> Self {
-        RepeatPolicy { max_count: 1, cooldown_ticks: 0, count_on_select: true }
+        RepeatPolicy { scope: RepeatScope::Instance, max_count: 1, cooldown_ticks: 0, count_on_select: true }
+    }
+}
+
+impl RepeatScope {
+    /// The repeat key of a node for a binding set: the node id, or the node id and the key roles' entities in the
+    /// order the scope names them. `None` when the scope is a binding's and the bindings are not known yet.
+    pub fn key(&self, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<String> {
+        match self {
+            RepeatScope::Instance => Some(node_id.to_string()),
+            RepeatScope::Binding { roles } => bindings.map(|b| {
+                let mut key = node_id.to_string();
+                for role in roles {
+                    key.push('|');
+                    key.push_str(role);
+                    key.push('=');
+                    key.push_str(&b.get(role).map(|ents| ents.join("+")).unwrap_or_default());
+                }
+                key
+            }),
+        }
     }
 }
 

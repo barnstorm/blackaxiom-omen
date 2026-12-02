@@ -131,7 +131,7 @@ fn at08_to_at18_scheduling_constraints_roles_and_lifecycle() {
 
     // Repeatable node with max_count=2 and cooldown=3 (AT-16, AT-17)
     let mut rep = NodeDef::new("n:repeat", "arc", NodeKind::Narrative);
-    rep.repeat = RepeatPolicy { max_count: 2, cooldown_ticks: 3, count_on_select: true };
+    rep.repeat = RepeatPolicy { scope: Default::default(), max_count: 2, cooldown_ticks: 3, count_on_select: true };
     rep.outcomes = vec![OutcomeDef { id: "done".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] }];
     g.add_node(rep);
 
@@ -188,6 +188,7 @@ fn at08_to_at18_scheduling_constraints_roles_and_lifecycle() {
         request_ids: vec![],
         suspension_tokens: BTreeSet::new(),
         visibility_policy: "public".into(),
+        repeat_key: "n:repeat".into(),
     };
     assert_eq!(occ.transition(OccurrenceStatus::Active).unwrap_err().code, ErrorCode::InvalidTransition);
     dom.check_invariants().unwrap();

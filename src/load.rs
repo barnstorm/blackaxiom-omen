@@ -4,7 +4,7 @@
 use crate::logic::{CondExpr, TriBool};
 use crate::schema::{
     ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, NarrativeEffect, NodeDef,
-    NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RoleDef, RoleMode,
+    NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, RoleDef, RoleMode,
 };
 use crate::state::ObligationStatus;
 use nexus::{ErrorCode, NexusError, Result, Value};
@@ -112,7 +112,21 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 nd.exclusion_keys = ex.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
             }
             if let Some(rep) = n.get("repeat") {
+                // The scope is the instance unless the content says the limit is per binding (spec 12.1: "once per
+                // person"); content written before the scope existed limits per instance.
+                let scope = match rep.get("scope").and_then(Value::as_str).unwrap_or("instance") {
+                    "instance" => RepeatScope::Instance,
+                    "binding" => {
+                        let roles: Vec<String> = rep.get("key_roles").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                        if roles.is_empty() {
+                            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("node {nid}: a repeat scoped to a binding needs key_roles, the roles whose bound entities the limit counts for")));
+                        }
+                        RepeatScope::Binding { roles }
+                    }
+                    other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("node {nid}: unknown repeat scope {other:?}"))),
+                };
                 nd.repeat = RepeatPolicy {
+                    scope,
                     max_count: rep.get("max_count").and_then(Value::as_int).unwrap_or(1).max(1) as u32,
                     cooldown_ticks: rep.get("cooldown_ticks").and_then(Value::as_int).unwrap_or(0),
                     count_on_select: rep.get("count_on_select").and_then(Value::as_bool).unwrap_or(true),

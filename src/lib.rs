@@ -28,7 +28,7 @@ pub use nexus_world::ProviderView;
 pub use provider::{ReferenceNarrativeWorld, WorldView};
 pub use schema::{
     ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef,
-    NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy,
+    NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
     RoleDef, RoleMode,
 };
 pub use state::{
