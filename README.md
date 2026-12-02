@@ -17,6 +17,23 @@ cargo run --release --bin omen -- analyze
 - **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded 10-step epochs, history-gap detection (`AT-33`), role resolution with `BINDING_SEARCH_LIMIT` (`AT-10`..`12`), deterministic 7-term scoring (`AT-13`), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` detection (`AT-19`), durable idempotent outbox (`AT-20`..`25`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), confidentiality (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection (`AT-34`), bounded reachability analysis (`AT-36`), counterfactual branching (`AT-38`), checkpoints & compatibility checks (`AT-39`, `AT-40`, `AT-47`), and all 10 §30.1 invariants (`check_invariants`).
 - **Reference Scenario (`omen::scenario`)**: Complete `example:inquiry` graph with all three regression paths (`cooperation succeeds`, `substitute witness succeeds`, `deadline resolves impossible`) verified standalone (`AT-44`).
 
+## Conditions the world answers
+
+Spec 9.2 names institutional membership, resource quantity and aggregate count as predicate families. They are the
+world's facts and attributes (rule 1), published under the world's own names and asked through the shared query:
+
+- `attr_equals { role, key, value }` asks `EntityAttr { entity_id: <who fills the role>, key }`: an attribute of the
+  entity, and anything the world publishes as one (a membership, a holding).
+- `fact_equals { key, value }` asks `WorldFact { predicate: key }`: a world fact with no subject (a count, a
+  quantity in total, a threshold the world states, such as `example:has_quorum`).
+- `knows { observer: role, fact }` asks `ObserverKnows`: what an observer knows.
+
+`ProviderView` maps each to the shared query, so any world answers; `ReferenceNarrativeWorld` answers the same
+questions in memory. OMEN compares for equality (and a relationship for "at least") and adds no operator: an ordered
+comparison on a quantity or count, a count the narrative computes itself, a fact about the entity bound to a role,
+or a condition on the event that matched a trigger would each be a new condition leaf. Rule 3 and the owner's D4
+(the condition operators are frozen) leave those for the owner's decision. Tests: `tests/world_predicates.rs`.
+
 ## Repeat limits per binding
 
 Spec 12.1: "Define a repeat key from the node ID, repeat scope, and configured binding key." A node's repeat policy has

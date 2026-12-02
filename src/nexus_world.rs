@@ -30,6 +30,10 @@ impl ProviderView<'_> {
     }
 }
 
+/// Each question is one of the shared query shapes (`nexus::SharedQuery`), so any world answers it: EDICT, the game's
+/// own world, an external service. Membership, quantities, counts and thresholds are the world's facts and
+/// attributes under the world's own names (the `predicate` and `attribute` kinds of the shared vocabulary); OMEN
+/// asks and compares for equality. See [`WorldView`].
 impl WorldView for ProviderView<'_> {
     fn world_id(&self) -> &str {
         &self.id

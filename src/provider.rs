@@ -12,6 +12,15 @@ pub struct ProviderWorldEvent {
 }
 
 /// Read-only world provider view consumed by OMEN predicates and role resolution (spec 20, AT-41).
+///
+/// The questions are the world's to answer (spec 9.2 predicate families; AGENTS.md rule 1: facts belong to whoever
+/// fills the world slot), each through the shared query in [`crate::nexus_world::ProviderView`]: availability
+/// (`EntityAvailable`), an attribute of an entity (`EntityAttr`: entity attribute, and anything the world publishes
+/// as one, such as a membership), the entities of a type (`EntitiesOfType`), a relationship dimension
+/// (`Relationship`), what an observer knows (`ObserverKnows`) and a world fact (`WorldFact`: a quantity, a count,
+/// a threshold, anything the world states under its own name). OMEN compares an answer for equality, or a
+/// relationship for "at least", and adds no operator of its own: a comparison, a count or a condition on the event
+/// that matched a trigger is the world's predicate or the owner's decision (rule 3; D4).
 pub trait WorldView {
     fn world_id(&self) -> &str;
     fn tick(&self) -> Tick;
