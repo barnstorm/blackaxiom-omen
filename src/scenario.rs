@@ -16,10 +16,10 @@ use std::collections::BTreeMap;
 
 pub fn inquiry_pack() -> ContentPack {
     let mut pack = ContentPack::new("example:inquiry_pack", "1.0.0");
-    pack.required_capabilities.insert("state.query".into());
-    pack.required_capabilities.insert("history.read".into());
-    pack.required_capabilities.insert("action.submit".into());
-    pack.required_capabilities.insert("presentation.disclose".into());
+    pack.required_capabilities.insert(nexus::cap::STATE_QUERY.into());
+    pack.required_capabilities.insert(nexus::cap::HISTORY_READ.into());
+    pack.required_capabilities.insert(nexus::cap::ACTION_SUBMIT.into());
+    pack.required_capabilities.insert(nexus::cap::PRESENTATION_DISCLOSE.into());
 
     let mut g = GraphDef::new("example:inquiry", 1);
     g.arcs = vec!["example:investigation".into()];
