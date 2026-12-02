@@ -106,6 +106,10 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
             ("requests_created", (r.requests_created as i64).into()),
             ("work_limit_reached", r.work_limit_reached.into()),
             ("history_gap", r.history_gap.into()),
+            (
+                "deferred",
+                Value::List(r.deferred.iter().map(|(i, n, why)| Value::map([("instance_id", i.as_str().into()), ("node_id", n.as_str().into()), ("reason", why.as_str().into())])).collect()),
+            ),
         ]))
     }
 

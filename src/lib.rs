@@ -6,6 +6,7 @@
 //! `vocabulary` holds the names OMEN defines and lists the shared names a content pack uses, so they can be
 //! checked against a `nexus::Vocabulary`. OMEN loads and runs a pack without one.
 
+pub mod decision;
 pub mod domain;
 pub mod load;
 pub mod logic;
@@ -21,6 +22,7 @@ pub use domain::{
     ReachabilityClass, ReachabilityReport, SelectionExplanation, ValidationDiagnostic,
     ValidationReport,
 };
+pub use decision::{DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
 pub use logic::{CondExpr, EvalResult, TriBool};
 pub use nexus_world::ProviderView;
 pub use provider::{ReferenceNarrativeWorld, WorldView};

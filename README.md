@@ -17,6 +17,27 @@ cargo run --release --bin omen -- analyze
 - **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded 10-step epochs, history-gap detection (`AT-33`), role resolution with `BINDING_SEARCH_LIMIT` (`AT-10`..`12`), deterministic 7-term scoring (`AT-13`), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` detection (`AT-19`), durable idempotent outbox (`AT-20`..`25`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), confidentiality (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection (`AT-34`), bounded reachability analysis (`AT-36`), counterfactual branching (`AT-38`), checkpoints & compatibility checks (`AT-39`, `AT-40`, `AT-47`), and all 10 §30.1 invariants (`check_invariants`).
 - **Reference Scenario (`omen::scenario`)**: Complete `example:inquiry` graph with all three regression paths (`cooperation succeeds`, `substitute witness succeeds`, `deadline resolves impossible`) verified standalone (`AT-44`).
 
+## Who fills a role is a decision message
+
+Spec 11 asks a role for a selection predicate and a ranking expression. Rule 3 and the owner's decision D5 govern
+where they differ: the run-time does not rank. `omen::decision` is the point where the choice is made:
+
+- `DecisionRequest::FillRole { instance_id, node_id, role_id, tick, candidates, rejected }`: the eligible entities
+  in stable id order (`candidates`; the first is the fixed-order default) and the other entities of the role's type,
+  each with its reason (`rejected`: `UNAVAILABLE`, `AVAILABILITY_UNKNOWN`, `DISTINCT_FROM`,
+  `REQUIRED_FACT_NOT_KNOWN`).
+- `DecisionAnswer::Choose(i)` or `Decline`; `default_answer()` is the first candidate, else nothing. A `Choose`
+  beyond the candidates counts as a decline. A role with several places (collective) is asked once per place.
+- `OmenDomain::set_decision_point(point)` takes any `impl DecisionPoint` (a closure works); `take_decision_point()`
+  removes it; with none, the id order stands. `explain_candidate` never asks it (a query puts no choice to the
+  host, AT-41) and shows the alternatives.
+- The selection trace (`explain_selection(..).roles`) and the candidate explanation (`explain_candidate(..).roles`)
+  hold a `RoleChoice` per dynamic role: the candidates, the rejected and why, who was taken, and whose word
+  (`FIXED_ORDER` or `HOST`). `EpochResult.deferred` says why each candidate of the last round was not selected.
+- A clone of a domain (a counterfactual branch, AT-38) has no decision point.
+
+No score formula and no policy language. Tests: `tests/role_choice.rs`.
+
 ## Starting a graph instance with a context
 
 Spec 7.2, 22.1: a graph instance is created from a definition and a context, and graph instantiation is one of the

@@ -2,6 +2,7 @@
 //! obligations, explanations, bounded reachability analysis, counterfactual branching,
 //! coordinated checkpoints, and invariant verification (spec 11-28, 30.1).
 
+use crate::decision::{reason, source, DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
 use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBool};
 use crate::provider::WorldView;
 use crate::schema::{
@@ -72,6 +73,9 @@ pub struct CandidateExplanation {
     pub eval: EvalResult,
     pub reason: String,
     pub bindings: BTreeMap<String, Vec<String>>,
+    /// For each dynamic role the node has and could fill: who was eligible, who was rejected and why, and who the
+    /// fixed-order default binds. A query puts no choice to the host (AT-41).
+    pub roles: Vec<RoleChoice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +85,9 @@ pub struct SelectionExplanation {
     pub score: i64,
     pub alternatives_evaluated: usize,
     pub deferred_reasons: Vec<(String, String)>,
+    /// What was put for the occurrence's roles: the eligible alternatives in the order offered, the rejected
+    /// entities and their reasons, who was taken and on whose word (spec 11.1 steps 7 and 8, 23).
+    pub roles: Vec<RoleChoice>,
 }
 
 /// Reachability classification (spec 25.2, AT-36).
@@ -110,6 +117,10 @@ pub struct EpochResult {
     pub requests_created: usize,
     pub work_limit_reached: bool,
     pub history_gap: bool,
+    /// Why each candidate the last round left unselected was not selected, with its instance and node (spec 15.2
+    /// step 8: "Record deferred candidates and the exact reason for deferral"). A role nobody would fill is here
+    /// as `BINDING_UNAVAILABLE: ..`.
+    pub deferred: Vec<(String, String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,7 +130,6 @@ struct StoredInputReceipt {
 }
 
 /// The Conditional Narrative Graph runtime domain (spec 5, 19, 22).
-#[derive(Clone)]
 pub struct OmenDomain {
     pub cfg: DomainConfig,
     pub content: ContentPack,
@@ -140,6 +150,32 @@ pub struct OmenDomain {
     next_event_seq: u64,
     /// When true, this domain is an isolated counterfactual analysis branch (AT-38).
     pub analysis_mode: bool,
+    /// Whoever answers the domain's choices (spec 11; rule 3; D5). With none, every choice takes its fixed-order
+    /// default. A host's point is live-side state: a clone (an analysis branch) has none.
+    decision_point: Option<Box<dyn DecisionPoint>>,
+}
+
+impl Clone for OmenDomain {
+    fn clone(&self) -> Self {
+        OmenDomain {
+            cfg: self.cfg.clone(),
+            content: self.content.clone(),
+            tick: self.tick,
+            revision: self.revision,
+            world_cursor: self.world_cursor,
+            instances: self.instances.clone(),
+            outbox: self.outbox.clone(),
+            reservations: self.reservations.clone(),
+            holds: self.holds.clone(),
+            journal: self.journal.clone(),
+            input_receipts: self.input_receipts.clone(),
+            selection_traces: self.selection_traces.clone(),
+            next_id: self.next_id,
+            next_event_seq: self.next_event_seq,
+            analysis_mode: self.analysis_mode,
+            decision_point: None,
+        }
+    }
 }
 
 impl OmenDomain {
@@ -250,7 +286,23 @@ impl OmenDomain {
             next_id: 1,
             next_event_seq: 1,
             analysis_mode: false,
+            decision_point: None,
         })
+    }
+
+    /// Gives the domain a decision point: a host callback or any decision provider that answers who fills a role
+    /// (spec 11; rule 3; D5). With none, the eligible candidates' stable id order stands.
+    pub fn set_decision_point(&mut self, point: impl DecisionPoint + 'static) {
+        self.decision_point = Some(Box::new(point));
+    }
+
+    /// Removes the decision point; the fixed-order default stands again.
+    pub fn take_decision_point(&mut self) -> Option<Box<dyn DecisionPoint>> {
+        self.decision_point.take()
+    }
+
+    pub fn has_decision_point(&self) -> bool {
+        self.decision_point.is_some()
     }
 
     fn alloc_id(&mut self, prefix: &str) -> String {
@@ -622,6 +674,7 @@ impl OmenDomain {
                     requests_created: 0,
                     work_limit_reached: false,
                     history_gap: true,
+                    deferred: Vec::new(),
                 });
             }
             expected_seq = ev.sequence + 1;
@@ -706,6 +759,7 @@ impl OmenDomain {
         let mut selected_count = 0usize;
         let mut requests_created = 0usize;
         let mut work_limit_reached = false;
+        let mut last_deferred: Vec<(String, String, String)> = Vec::new();
         let mut seen_zero_time_hashes: BTreeSet<String> = BTreeSet::new();
         let max_sel = work_budget.min(self.cfg.max_occurrences_per_epoch);
 
@@ -723,8 +777,9 @@ impl OmenDomain {
             }
 
             // Collect eligible candidates across all running instances
-            let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>)> = Vec::new();
+            let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>)> = Vec::new();
             let mut deferred_reasons: Vec<(String, String)> = Vec::new();
+            let mut deferred: Vec<(String, String, String)> = Vec::new();
 
             for iid in &inst_ids {
                 let inst = &self.instances[iid];
@@ -746,12 +801,19 @@ impl OmenDomain {
                     });
                     if !req_ok {
                         deferred_reasons.push((nid.clone(), "DEPENDENCY_BLOCKED".into()));
+                        deferred.push((iid.clone(), nid.clone(), "DEPENDENCY_BLOCKED".into()));
                         continue;
                     }
-                    // Resolve provisional bindings (AT-10, AT-12)
-                    let Ok(bindings) = self.resolve_roles(world, graph, inst, node) else {
-                        deferred_reasons.push((nid.clone(), "BINDING_UNAVAILABLE".into()));
-                        continue;
+                    // Resolve provisional bindings (AT-10, AT-12). A dynamic role is a choice: put to the decision
+                    // point when the domain has one, else taken in fixed order (spec 11; rule 3; D5).
+                    let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
+                    let (bindings, roles) = match Self::resolve_roles(&self.cfg, point, world, graph, inst, node) {
+                        Ok(resolved) => resolved,
+                        Err(e) => {
+                            deferred_reasons.push((nid.clone(), format!("BINDING_UNAVAILABLE: {}", e.message)));
+                            deferred.push((iid.clone(), nid.clone(), format!("BINDING_UNAVAILABLE: {}", e.message)));
+                            continue;
+                        }
                     };
                     // Evaluate 3-valued eligibility (AT-03, AT-04, AT-05: only True authorizes selection)
                     let ev = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
@@ -788,10 +850,11 @@ impl OmenDomain {
                     let urgency = inst.urgency_adjustments.get(nid).copied().unwrap_or(0);
                     let recurrence_pen = (inst.node_selected_counts.get(nid).copied().unwrap_or(0) as i64) * 10;
                     let score = node.priority + urgency - recurrence_pen - node.cost - soft_pen;
-                    candidates.push((score, iid.clone(), nid.clone(), bindings, node.exclusion_keys.clone()));
+                    candidates.push((score, iid.clone(), nid.clone(), bindings, node.exclusion_keys.clone(), roles));
                 }
             }
 
+            last_deferred = deferred;
             if candidates.is_empty() {
                 break;
             }
@@ -800,7 +863,7 @@ impl OmenDomain {
             let total_cands = candidates.len();
 
             let mut selected_any_this_round = false;
-            for (score, iid, nid, bindings, excl_keys) in candidates {
+            for (score, iid, nid, bindings, excl_keys, roles) in candidates {
                 if selected_count >= max_sel {
                     work_limit_reached = true;
                     break;
@@ -860,6 +923,7 @@ impl OmenDomain {
                         score,
                         alternatives_evaluated: total_cands,
                         deferred_reasons: deferred_reasons.clone(),
+                        roles,
                     },
                 );
                 self.emit_event(JournalEventType::NodeSelected, &iid, Some(&nid), Some(&occ_id), Value::map([("score", score.into())]), vec![], &node.visibility_policy);
@@ -951,6 +1015,7 @@ impl OmenDomain {
             requests_created,
             work_limit_reached,
             history_gap: false,
+            deferred: last_deferred,
         })
     }
 
@@ -1210,15 +1275,22 @@ impl OmenDomain {
         true
     }
 
-    /// Role resolution with cardinality, distinctness, availability, and search limit (spec 11.1, AT-10, AT-12).
+    /// Role resolution (spec 11.1, AT-10, AT-12): fixed, context and inherited roles resolve to who they name;
+    /// a binding that still holds is kept (spec 11: stable within its scope); a dynamic or collective role is a
+    /// choice. Its entity type's entities are enumerated in stable id order, each turned away with a reason code
+    /// or kept as a candidate, and the candidates are put to the decision point, one place at a time, or taken in
+    /// order with no point (the fixed-order default; rule 3; D5). Returns the bindings and, for each role that was
+    /// a choice, what was offered and what was taken.
     fn resolve_roles(
-        &self,
+        cfg: &DomainConfig,
+        mut point: Option<&mut dyn DecisionPoint>,
         world: &dyn WorldView,
         graph: &GraphDef,
         inst: &GraphInstance,
         node: &NodeDef,
-    ) -> Result<BTreeMap<String, Vec<String>>> {
+    ) -> Result<(BTreeMap<String, Vec<String>>, Vec<RoleChoice>)> {
         let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut choices: Vec<RoleChoice> = Vec::new();
         let mut checks = 0usize;
         for role_id in &node.roles {
             let rdef = graph
@@ -1265,44 +1337,83 @@ impl OmenDomain {
                 }
                 RoleMode::Dynamic | RoleMode::Collective => {
                     let mut cands = world.entities_of_type(&rdef.entity_type);
-                    cands.sort(); // canonical ID order
-                    let mut forbidden: BTreeSet<String> = BTreeSet::new();
-                    for other in &rdef.distinct_from {
-                        if let Some(ents) = out.get(other) {
-                            forbidden.extend(ents.iter().cloned());
-                        }
-                    }
-                    let mut chosen = Vec::new();
+                    cands.sort(); // canonical ID order: the default order
+                    let forbidden: BTreeSet<String> = rdef.distinct_from.iter().filter_map(|other| out.get(other)).flatten().cloned().collect();
+                    let mut eligible = Vec::new();
+                    let mut rejected: Vec<RejectedCandidate> = Vec::new();
                     for c in cands {
                         checks += 1;
-                        if checks > self.cfg.max_binding_search {
+                        if checks > cfg.max_binding_search {
                             return Err(NexusError::new(ErrorCode::WorkLimitReached, "BINDING_SEARCH_LIMIT"));
                         }
-                        if forbidden.contains(&c) {
-                            continue;
-                        }
-                        if rdef.require_available && world.entity_available(&c) != Some(true) {
-                            continue;
-                        }
-                        if let Some(fact) = &rdef.required_fact {
-                            if world.observer_knows(&c, fact) != Some(true) {
-                                continue;
+                        let turned_away = if forbidden.contains(&c) {
+                            Some(reason::DISTINCT_FROM)
+                        } else if rdef.require_available {
+                            match world.entity_available(&c) {
+                                Some(true) => None,
+                                Some(false) => Some(reason::UNAVAILABLE),
+                                None => Some(reason::AVAILABILITY_UNKNOWN),
                             }
+                        } else if rdef.required_fact.as_ref().map_or(false, |fact| world.observer_knows(&c, fact) != Some(true)) {
+                            Some(reason::REQUIRED_FACT_NOT_KNOWN)
+                        } else {
+                            None
+                        };
+                        match turned_away {
+                            Some(reason) => rejected.push(RejectedCandidate { entity_id: c, reason: reason.into() }),
+                            None => eligible.push(c),
                         }
-                        chosen.push(c);
-                        if chosen.len() >= rdef.max_cardinality {
+                    }
+                    // One entity for each place of the role, from those still eligible, in id order.
+                    let mut chosen: Vec<String> = Vec::new();
+                    let mut declined = false;
+                    while chosen.len() < rdef.max_cardinality {
+                        let remaining: Vec<String> = eligible.iter().filter(|c| !chosen.contains(c)).cloned().collect();
+                        if remaining.is_empty() {
                             break;
+                        }
+                        let taken = match point.as_deref_mut() {
+                            None => Some(remaining[0].clone()),
+                            Some(p) => {
+                                let request = DecisionRequest::FillRole {
+                                    instance_id: inst.instance_id.clone(),
+                                    node_id: node.id.clone(),
+                                    role_id: role_id.clone(),
+                                    tick: world.tick(),
+                                    candidates: remaining.clone(),
+                                    rejected: rejected.clone(),
+                                };
+                                match p.decide(&request) {
+                                    DecisionAnswer::Choose(i) => remaining.get(i).cloned(),
+                                    DecisionAnswer::Decline => None,
+                                }
+                            }
+                        };
+                        match taken {
+                            Some(c) => chosen.push(c),
+                            None => {
+                                declined = true;
+                                break;
+                            }
                         }
                     }
                     if chosen.len() < rdef.min_cardinality {
-                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("insufficient candidates for role {role_id}")));
+                        let why = if declined { "the decision point declined" } else { "insufficient candidates" };
+                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("role {role_id} left unfilled: {why}")));
                     }
+                    choices.push(RoleChoice {
+                        role_id: role_id.clone(),
+                        candidates: eligible,
+                        rejected,
+                        chosen: chosen.clone(),
+                        source: if point.is_some() { source::HOST } else { source::FIXED_ORDER }.into(),
+                    });
                     chosen
                 }
             };
             out.insert(role_id.clone(), assigned);
         }
-        Ok(out)
+        Ok((out, choices))
     }
 
     // ---------------------------------------------------------------- Introspection, Reachability & Counterfactuals
@@ -1335,28 +1446,22 @@ impl OmenDomain {
         let inst = self.instances.get(instance_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {instance_id}")))?;
         let graph = &self.content.graphs[&inst.graph_id];
         let node = graph.nodes.get(node_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown node {node_id}")))?;
+        let empty = |status, value, reason: &str| CandidateExplanation {
+            instance_id: instance_id.into(),
+            node_id: node_id.into(),
+            status,
+            eval: EvalResult { value, leaves: vec![] },
+            reason: reason.into(),
+            bindings: BTreeMap::new(),
+            roles: Vec::new(),
+        };
         if !self.repeat_allows(inst, node) {
-            return Ok(CandidateExplanation {
-                instance_id: instance_id.into(),
-                node_id: node_id.into(),
-                status: CandidateStatus::Exhausted,
-                eval: EvalResult { value: TriBool::False, leaves: vec![] },
-                reason: "repeat limit or cooldown".into(),
-                bindings: BTreeMap::new(),
-            });
+            return Ok(empty(CandidateStatus::Exhausted, TriBool::False, "repeat limit or cooldown"));
         }
-        let bindings = match self.resolve_roles(world, graph, inst, node) {
+        // A query puts no choice to the host (AT-41): it shows the alternatives and the fixed-order binding.
+        let (bindings, roles) = match Self::resolve_roles(&self.cfg, None, world, graph, inst, node) {
             Ok(b) => b,
-            Err(e) => {
-                return Ok(CandidateExplanation {
-                    instance_id: instance_id.into(),
-                    node_id: node_id.into(),
-                    status: CandidateStatus::Unavailable,
-                    eval: EvalResult { value: TriBool::Unknown, leaves: vec![] },
-                    reason: e.message,
-                    bindings: BTreeMap::new(),
-                });
-            }
+            Err(e) => return Ok(empty(CandidateStatus::Unavailable, TriBool::Unknown, &e.message)),
         };
         let eval = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
         let status = match eval.value {
@@ -1371,6 +1476,7 @@ impl OmenDomain {
             eval,
             reason: "evaluated".into(),
             bindings,
+            roles,
         })
     }
 

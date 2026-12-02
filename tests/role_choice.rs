@@ -1,0 +1,237 @@
+//! Who fills a narrative role is a decision message (spec 11, 11.1; AGENTS.md rule 3; the owner's decision D5).
+//!
+//! The domain enumerates the eligible entities in stable id order and puts them to a decision point: a host
+//! callback, a decision provider, or nobody. With nobody, the first is taken (the fixed-order default: what the
+//! run-time did before). The message carries the alternatives and the reason each other entity was rejected, and
+//! the selection trace records who was taken and on whose word. No ranking expression, no score.
+
+use nexus::{Tick, Value};
+use omen::decision::{DecisionAnswer, DecisionPoint, DecisionRequest};
+use omen::provider::ReferenceNarrativeWorld;
+use omen::schema::{RoleDef, RoleMode};
+use omen::{scenario, ContentPack, DomainConfig, GraphDef, NodeDef, NodeKind, OmenDomain, OutcomeDef, WorldView};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+fn world() -> ReferenceNarrativeWorld {
+    let mut w = ReferenceNarrativeWorld::new("inquiry_world");
+    w.add_entity("person:reviewer", "individual", true);
+    for id in ["person:w1", "person:w2", "person:w3"] {
+        w.add_entity(id, "individual", true);
+        w.set_belief(id, "example:report_location", true);
+        w.set_relationship(id, "person:reviewer", "example:trust", 80);
+    }
+    w.emit_event("example:review_requested", Value::map([]));
+    w
+}
+
+
+fn start(dom: &mut OmenDomain) -> String {
+    dom.instantiate_graph("example:inquiry", BTreeMap::from([("reviewer_id".into(), "person:reviewer".into())]), "i1").unwrap()
+}
+
+fn occurrence_of(dom: &OmenDomain, inst: &str, node: &str) -> String {
+    dom.instances[inst].occurrences.values().find(|o| o.node_id == node).map(|o| o.occurrence_id.clone()).unwrap_or_else(|| panic!("no occurrence of {node}"))
+}
+
+#[test]
+fn without_a_decision_point_the_first_eligible_candidate_in_id_order_is_taken_and_the_alternatives_are_recorded() {
+    let mut w = world();
+    w.set_available("person:w1", false);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "inquiry_world", 1), scenario::inquiry_pack(), &w.capabilities()).unwrap();
+    let inst = start(&mut dom);
+    dom.process_epoch(&w, 10).unwrap();
+    // The fixed-order default: the first eligible in id order, as before.
+    assert_eq!(dom.instances[&inst].bindings["example:witness"].entities, vec!["person:w2".to_string()]);
+    // The trace says what was offered and what was turned away, and why (spec 11.1 steps 7-8, 23).
+    let trace = dom.explain_selection(&occurrence_of(&dom, &inst, "example:identify_witness")).unwrap();
+    let choice = trace.roles.iter().find(|c| c.role_id == "example:witness").unwrap();
+    assert_eq!(choice.candidates, vec!["person:w2".to_string(), "person:w3".to_string()], "the alternatives, in the order offered");
+    assert_eq!(
+        choice.rejected,
+        vec![
+            omen::decision::RejectedCandidate { entity_id: "person:reviewer".into(), reason: "DISTINCT_FROM".into() },
+            omen::decision::RejectedCandidate { entity_id: "person:w1".into(), reason: "UNAVAILABLE".into() },
+        ]
+    );
+    assert_eq!(choice.chosen, vec!["person:w2".to_string()]);
+    assert_eq!(choice.source, "FIXED_ORDER");
+    // The context role was not a choice: nobody was asked for it.
+    assert!(trace.roles.iter().all(|c| c.role_id != "example:reviewer"));
+    dom.check_invariants().unwrap();
+}
+
+#[test]
+fn a_host_callback_chooses_who_fills_the_role_and_the_choice_is_recorded() {
+    let w = world();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "inquiry_world", 1), scenario::inquiry_pack(), &w.capabilities()).unwrap();
+    let inst = start(&mut dom);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    dom.set_decision_point(move |req: &DecisionRequest| {
+        log.borrow_mut().push(req.clone());
+        match req {
+            DecisionRequest::FillRole { candidates, .. } => DecisionAnswer::Choose(candidates.len() - 1),
+        }
+    });
+    dom.process_epoch(&w, 10).unwrap();
+    // The last candidate, on the host's word; the default would have been the first.
+    assert_eq!(dom.instances[&inst].bindings["example:witness"].entities, vec!["person:w3".to_string()]);
+
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1, "asked once, for the one role that is a choice: {seen:?}");
+    let DecisionRequest::FillRole { instance_id, node_id, role_id, tick, candidates, rejected } = &seen[0];
+    assert_eq!((instance_id.as_str(), node_id.as_str(), role_id.as_str()), (inst.as_str(), "example:identify_witness", "example:witness"));
+    assert_eq!(*tick, 0);
+    assert_eq!(candidates, &vec!["person:w1".to_string(), "person:w2".to_string(), "person:w3".to_string()]);
+    assert_eq!(rejected.iter().map(|r| (r.entity_id.as_str(), r.reason.as_str())).collect::<Vec<_>>(), vec![("person:reviewer", "DISTINCT_FROM")]);
+    drop(seen);
+    let trace = dom.explain_selection(&occurrence_of(&dom, &inst, "example:identify_witness")).unwrap();
+    let choice = trace.roles.iter().find(|c| c.role_id == "example:witness").unwrap();
+    assert_eq!((choice.chosen.clone(), choice.source.as_str()), (vec!["person:w3".to_string()], "HOST"));
+    assert_eq!(choice.candidates.len(), 3, "the alternatives are kept with the choice");
+}
+
+#[test]
+fn a_declined_or_mistaken_choice_leaves_the_role_unfilled_and_the_node_deferred_with_the_reason() {
+    for answer in [DecisionAnswer::Decline, DecisionAnswer::Choose(99)] {
+        let w = world();
+        let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "inquiry_world", 1), scenario::inquiry_pack(), &w.capabilities()).unwrap();
+        let inst = start(&mut dom);
+        dom.set_decision_point(move |_: &DecisionRequest| answer);
+        let r = dom.process_epoch(&w, 10).unwrap();
+        // The observe node ran; the node whose role was declined did not, and the epoch says why (spec 15.2 step 8).
+        assert_eq!(r.occurrences_selected, 1, "{answer:?}");
+        assert!(dom.instances[&inst].occurrences.values().all(|o| o.node_id != "example:identify_witness"), "{answer:?}");
+        assert!(!dom.instances[&inst].bindings.contains_key("example:witness"), "{answer:?}");
+        let reason = r.deferred.iter().find(|(i, n, _)| i == &inst && n == "example:identify_witness").map(|(_, _, why)| why.as_str()).unwrap_or_else(|| panic!("{answer:?}: {:?}", r.deferred));
+        assert!(reason.starts_with("BINDING_UNAVAILABLE") && reason.contains("declined"), "{answer:?}: {reason}");
+        dom.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn taking_the_point_away_restores_the_fixed_order_and_a_branch_is_born_without_one() {
+    let w = world();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "inquiry_world", 1), scenario::inquiry_pack(), &w.capabilities()).unwrap();
+    let inst = start(&mut dom);
+    dom.set_decision_point(|_: &DecisionRequest| DecisionAnswer::Decline);
+    dom.process_epoch(&w, 10).unwrap();
+    assert!(!dom.instances[&inst].bindings.contains_key("example:witness"));
+    // A counterfactual branch is an analysis domain (AT-38): it does not dispatch live work and asks no host.
+    assert!(dom.has_decision_point());
+    assert!(!dom.counterfactual_branch().has_decision_point());
+    assert!(dom.take_decision_point().is_some());
+    assert!(!dom.has_decision_point());
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(dom.instances[&inst].bindings["example:witness"].entities, vec!["person:w1".to_string()], "the reference order stands again");
+}
+
+#[test]
+fn explain_candidate_shows_the_alternatives_and_does_not_ask_the_point() {
+    struct Never;
+    impl DecisionPoint for Never {
+        fn decide(&mut self, _: &DecisionRequest) -> DecisionAnswer {
+            panic!("a query does not put a choice to the host (AT-41)")
+        }
+    }
+    let w = world();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "inquiry_world", 1), scenario::inquiry_pack(), &w.capabilities()).unwrap();
+    let inst = start(&mut dom);
+    dom.set_decision_point(Never);
+    let before = dom.state_hash();
+    let c = dom.explain_candidate(&inst, "example:identify_witness", &w).unwrap();
+    assert_eq!(c.status, omen::CandidateStatus::Eligible);
+    let choice = c.roles.iter().find(|c| c.role_id == "example:witness").unwrap();
+    assert_eq!(choice.candidates, vec!["person:w1".to_string(), "person:w2".to_string(), "person:w3".to_string()]);
+    assert_eq!(choice.chosen, vec!["person:w1".to_string()], "the explanation shows the fixed-order binding");
+    assert_eq!(choice.source, "FIXED_ORDER");
+    assert_eq!(dom.state_hash(), before);
+}
+
+#[test]
+fn a_collective_role_is_asked_once_for_each_place() {
+    let mut pack = ContentPack::new("example:panel_pack", "1");
+    let mut g = GraphDef::new("example:panel", 1);
+    g.completion_condition = omen::CondExpr::Lit(omen::TriBool::False);
+    let mut panel = RoleDef::dynamic("example:panelist", "individual");
+    panel.mode = RoleMode::Collective;
+    panel.max_cardinality = 2;
+    g.add_role(panel);
+    let mut sit = NodeDef::new("example:sit", "arc", NodeKind::Narrative);
+    sit.roles = vec!["example:panelist".into()];
+    sit.outcomes = vec![OutcomeDef { id: "sat".into(), when: omen::CondExpr::Lit(omen::TriBool::True), order: Some(1), effects: vec![] }];
+    g.add_node(sit);
+    pack.add_graph(g);
+
+    let mut w = ReferenceNarrativeWorld::new("w");
+    for id in ["person:a", "person:b", "person:c"] {
+        w.add_entity(id, "individual", true);
+    }
+    let asks = Rc::new(Cell::new(0));
+    let counted = asks.clone();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), pack.clone(), &w.capabilities()).unwrap();
+    dom.set_decision_point(move |req: &DecisionRequest| {
+        counted.set(counted.get() + 1);
+        match req {
+            DecisionRequest::FillRole { candidates, .. } => DecisionAnswer::Choose(candidates.len() - 1),
+        }
+    });
+    let inst = dom.instantiate_graph("example:panel", BTreeMap::new(), "i1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(dom.instances[&inst].bindings["example:panelist"].entities, vec!["person:c".to_string(), "person:b".to_string()], "the host took the last of each offer");
+    assert_eq!(asks.get(), 2, "once for each place of the role");
+    let trace = dom.explain_selection(&occurrence_of(&dom, &inst, "example:sit")).unwrap();
+    let choice = &trace.roles[0];
+    assert_eq!(choice.chosen, vec!["person:c".to_string(), "person:b".to_string()]);
+    assert_eq!(choice.candidates, vec!["person:a".to_string(), "person:b".to_string(), "person:c".to_string()], "the first offer, which the default would have taken in order");
+
+    // Without the host, the two places are filled in id order, as before.
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), pack, &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("example:panel", BTreeMap::new(), "i1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(dom.instances[&inst].bindings["example:panelist"].entities, vec!["person:a".to_string(), "person:b".to_string()]);
+}
+
+#[test]
+fn the_request_is_data_and_its_default_is_the_fixed_order() {
+    let request = DecisionRequest::FillRole {
+        instance_id: "instance:1".into(),
+        node_id: "example:identify_witness".into(),
+        role_id: "example:witness".into(),
+        tick: 4 as Tick,
+        candidates: vec!["person:w1".into(), "person:w2".into()],
+        rejected: vec![omen::decision::RejectedCandidate { entity_id: "person:w0".into(), reason: "UNAVAILABLE".into() }],
+    };
+    assert_eq!(request.default_answer(), DecisionAnswer::Choose(0));
+    let none = DecisionRequest::FillRole { instance_id: "instance:1".into(), node_id: "example:identify_witness".into(), role_id: "example:witness".into(), tick: 4, candidates: vec![], rejected: vec![] };
+    assert_eq!(none.default_answer(), DecisionAnswer::Decline);
+    let v = request.to_value();
+    assert_eq!(v.get("kind").and_then(Value::as_str), Some("fill_role"));
+    assert_eq!(v.get("role_id").and_then(Value::as_str), Some("example:witness"));
+    assert_eq!(v.get("candidates").and_then(Value::as_list).map(|l| l.len()), Some(2));
+    assert_eq!(v.get("rejected").and_then(Value::as_list).map(|l| l.len()), Some(1));
+}
+
+#[test]
+fn a_binding_that_became_unavailable_is_a_new_choice_not_a_stale_one() {
+    // The role is asked for once, for the node that first needs it; the node that needs it next keeps the binding.
+    let w = world();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "inquiry_world", 1), scenario::inquiry_pack(), &w.capabilities()).unwrap();
+    let inst = start(&mut dom);
+    let picks = Rc::new(Cell::new(0));
+    let counted = picks.clone();
+    dom.set_decision_point(move |req: &DecisionRequest| {
+        counted.set(counted.get() + 1);
+        match req {
+            DecisionRequest::FillRole { candidates, .. } => DecisionAnswer::Choose(candidates.len() - 1),
+        }
+    });
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(dom.instances[&inst].occurrences.values().find(|o| o.node_id == "example:identify_witness").unwrap().bindings["example:witness"], vec!["person:w3".to_string()]);
+    // The request that follows names the witness again: it is still available, so it is not a choice.
+    let req = dom.read_pending_requests(Some("world")).remove(0);
+    assert_eq!(req.parameters.get("actor_id").and_then(Value::as_str), Some("person:w3"));
+    assert_eq!(picks.get(), 1);
+}
