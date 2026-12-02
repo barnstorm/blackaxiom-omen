@@ -287,21 +287,23 @@ impl OmenDomain {
         eid
     }
 
-    /// Instantiates a graph from the loaded content pack (spec 22).
+    /// Starts a graph instance from the loaded content pack (spec 7.2, 22). The same thing as the input
+    /// [`crate::vocabulary::InputType::InstantiateGraph`] through [`Self::submit_input`], under the same command id
+    /// and payload: one door for a host, an intent or the narrative runner, and one receipt either way. The result
+    /// is the instance id, which is also the receipt's message.
     pub fn instantiate_graph(
         &mut self,
         graph_id: &str,
         context: BTreeMap<String, Value>,
         command_id: &str,
     ) -> Result<String> {
-        let payload = Value::map([("graph_id", graph_id.into()), ("context", Value::Map(context.clone()))]);
-        let hash = json::hash(&payload);
-        if let Some(prev) = self.input_receipts.get(command_id) {
-            if prev.payload_hash == hash {
-                return Ok(prev.receipt.message.clone());
-            }
-            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("command {command_id} reused with different payload")));
-        }
+        let payload = Value::map([("graph_id", graph_id.into()), ("context", Value::Map(context))]);
+        Ok(self.submit_input(command_id, crate::vocabulary::InputType::InstantiateGraph.as_str(), None, payload)?.message)
+    }
+
+    /// Creates the instance; the caller holds the command's receipt. The context is the instance's (spec 7.2:
+    /// "context parameters"), where a context role reads it.
+    fn start_instance(&mut self, graph_id: &str, context: BTreeMap<String, Value>) -> Result<String> {
         if !self.content.graphs.contains_key(graph_id) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown graph {graph_id}")));
         }
@@ -310,10 +312,6 @@ impl OmenDomain {
         self.instances.insert(inst_id.clone(), inst);
         self.revision += 1;
         self.emit_event(JournalEventType::GraphInstantiated, &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], PUBLIC_POLICY);
-        let mut r = Receipt::new(command_id, Status::Completed);
-        r.message = inst_id.clone();
-        r.authority_revision = Some(format!("r{}", self.revision));
-        self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: r });
         Ok(inst_id)
     }
 
@@ -339,7 +337,22 @@ impl OmenDomain {
             }
         }
         let s = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        // What the input made, for the receipt's message: the instance an instantiation started.
+        let mut made = String::new();
         match InputType::parse(input_type) {
+            Some(InputType::InstantiateGraph) => {
+                // Spec 7.2, 22.1: graph instantiation is an input, with the context its context roles read.
+                let graph_id = match payload.get("graph_id").and_then(Value::as_str) {
+                    Some(g) => g,
+                    None => return Err(NexusError::new(ErrorCode::InvalidSchema, "graph_id must be a string naming the graph to start")),
+                };
+                let context = match payload.get("context") {
+                    None | Some(Value::Null) => BTreeMap::new(),
+                    Some(Value::Map(m)) => m.clone(),
+                    Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "context must be a map of context values")),
+                };
+                made = self.start_instance(graph_id, context)?;
+            }
             Some(InputType::RecordRequestAck) => {
                 // AT-20: Queued/acknowledged receipt does NOT resolve the occurrence.
                 let req_id = s("request_id");
@@ -475,6 +488,7 @@ impl OmenDomain {
         }
         self.revision += 1;
         let mut receipt = Receipt::new(command_id, Status::Completed);
+        receipt.message = made;
         receipt.authority_revision = Some(format!("r{}", self.revision));
         self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
         Ok(receipt)

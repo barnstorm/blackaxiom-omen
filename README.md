@@ -17,6 +17,22 @@ cargo run --release --bin omen -- analyze
 - **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded 10-step epochs, history-gap detection (`AT-33`), role resolution with `BINDING_SEARCH_LIMIT` (`AT-10`..`12`), deterministic 7-term scoring (`AT-13`), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` detection (`AT-19`), durable idempotent outbox (`AT-20`..`25`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), confidentiality (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection (`AT-34`), bounded reachability analysis (`AT-36`), counterfactual branching (`AT-38`), checkpoints & compatibility checks (`AT-39`, `AT-40`, `AT-47`), and all 10 §30.1 invariants (`check_invariants`).
 - **Reference Scenario (`omen::scenario`)**: Complete `example:inquiry` graph with all three regression paths (`cooperation succeeds`, `substitute witness succeeds`, `deadline resolves impossible`) verified standalone (`AT-44`).
 
+## Starting a graph instance with a context
+
+Spec 7.2, 22.1: a graph instance is created from a definition and a context, and graph instantiation is one of the
+required input types. `core:instantiate_graph` is in `omen::vocabulary::InputType` (parameters: `graph_id`,
+`context`), so a host, an intent through `nexus::Provider::submit` or the composition's `NarrativeRunner` can start
+an instance with the values its context roles read:
+
+```json
+{"command_id": "host:start:1", "type": "core:instantiate_graph",
+ "payload": {"graph_id": "example:inquiry", "context": {"reviewer_id": "person:reviewer"}}}
+```
+
+The receipt's message is the instance id. `OmenDomain::instantiate_graph` is the same door under the same command
+id and payload: replaying either returns the one receipt (AT-21), and a different payload under the same id is
+`DUPLICATE_CONFLICT` (AT-22). Tests: `tests/input_envelope.rs`.
+
 ## A role that holds whoever fills it
 
 Spec 11.2: a narrative reservation protects a role, not a world entity; "use the provider's authorized reservation

@@ -104,6 +104,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "core:acknowledge_disclosure",
             "core:disclose",
             "core:dispose_obligation",
+            "core:instantiate_graph",
             "core:record_request_ack",
             "core:record_task_result",
             "core:replace_binding",
@@ -137,7 +138,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     // `public` is owned by NEXUS, so OMEN declares no observer policies of its own.
     assert!(of(SymbolKind::ObserverPolicy).is_empty());
     // OMEN defines no entity type, fact, relationship or resource: those belong to whoever fills the world slot.
-    assert_eq!(v.len(), 8 + 17);
+    assert_eq!(v.len(), 9 + 17);
 
     // An action says what it takes; an event says what it carries.
     let field_names = |k: SymbolKind, id: &str, list: &str| -> Vec<String> {
@@ -146,6 +147,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     };
     assert_eq!(field_names(SymbolKind::Action, "core:record_task_result", "parameters"), ["request_id", "status", "result"]);
     assert_eq!(field_names(SymbolKind::Action, "core:replace_binding", "parameters"), ["instance_id", "role_id", "entity_id", "cause"]);
+    assert_eq!(field_names(SymbolKind::Action, "core:instantiate_graph", "parameters"), ["graph_id", "context"]);
     assert_eq!(field_names(SymbolKind::Action, "core:disclose", "parameters"), ["audience_id", "content_ref", "data"]);
     assert_eq!(field_names(SymbolKind::Event, "role.hold_requested", "fields"), ["role", "entity", "hold"]);
     assert_eq!(field_names(SymbolKind::Event, "node.selected", "fields"), ["score"]);
@@ -177,7 +179,7 @@ fn the_built_in_actions_are_the_inputs_the_domain_accepts() {
     let mut catalog: Vec<&str> = InputType::ALL.iter().map(|t| t.as_str()).collect();
     catalog.sort();
     assert_eq!(inputs, catalog);
-    assert_eq!(inputs.len(), 7);
+    assert_eq!(inputs.len(), 8);
 
     let world = ReferenceNarrativeWorld::new("w");
     let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), ContentPack::new("example:empty", "1"), &world.capabilities()).unwrap();
@@ -188,12 +190,13 @@ fn the_built_in_actions_are_the_inputs_the_domain_accepts() {
         }
     }
     // And it knows no other.
-    for other in ["core:disclose", "core:not_an_input", "record_task_result"] {
+    for other in ["core:disclose", "core:not_an_input", "record_task_result", "core:start_graph"] {
         let e = dom.submit_input(&format!("x:{other}"), other, None, Value::map([])).unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidSchema);
         assert!(e.message.contains("unknown input type"), "{}", e.message);
     }
     assert_eq!(InputType::parse("core:record_task_result"), Some(InputType::RecordTaskResult));
+    assert_eq!(InputType::parse("core:instantiate_graph"), Some(InputType::InstantiateGraph));
     assert_eq!(InputType::parse("core:disclose"), None);
 }
 

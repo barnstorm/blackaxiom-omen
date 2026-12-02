@@ -46,10 +46,12 @@ pub enum InputType {
     SuspendInstance,
     ResumeInstance,
     ReplaceBinding,
+    /// Starts a graph instance, with the context its context roles read (specification 7.2, 22.1).
+    InstantiateGraph,
 }
 
 impl InputType {
-    pub const ALL: [InputType; 7] = [
+    pub const ALL: [InputType; 8] = [
         InputType::RecordRequestAck,
         InputType::RecordTaskResult,
         InputType::AcknowledgeDisclosure,
@@ -57,6 +59,7 @@ impl InputType {
         InputType::SuspendInstance,
         InputType::ResumeInstance,
         InputType::ReplaceBinding,
+        InputType::InstantiateGraph,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -68,6 +71,7 @@ impl InputType {
             InputType::SuspendInstance => "core:suspend_instance",
             InputType::ResumeInstance => "core:resume_instance",
             InputType::ReplaceBinding => "core:replace_binding",
+            InputType::InstantiateGraph => "core:instantiate_graph",
         }
     }
 
@@ -84,6 +88,7 @@ impl InputType {
             InputType::SuspendInstance => "Suspend a graph instance",
             InputType::ResumeInstance => "Resume a suspended graph instance",
             InputType::ReplaceBinding => "Give a role to another entity",
+            InputType::InstantiateGraph => "Start a graph instance, with the context its context roles read",
         }
     }
 
@@ -112,6 +117,7 @@ impl InputType {
             ],
             InputType::SuspendInstance | InputType::ResumeInstance => vec![instance()],
             InputType::ReplaceBinding => vec![instance(), field("role_id", "string", true), field("entity_id", "entity", true), field("cause", "string", false)],
+            InputType::InstantiateGraph => vec![field("graph_id", "string", true), field("context", "map", false)],
         }
     }
 }
