@@ -1383,19 +1383,26 @@ impl OmenDomain {
                         if checks > cfg.max_binding_search {
                             return Err(NexusError::new(ErrorCode::WorkLimitReached, "BINDING_SEARCH_LIMIT"));
                         }
-                        let turned_away = if forbidden.contains(&c) {
-                            Some(reason::DISTINCT_FROM)
+                        // Each filter in turn, as before: distinctness, availability, the required fact. The first to
+                        // fail is the reason; an entity that passes them all is a candidate. (A regression in bee71b7
+                        // made the fact an alternative to the availability check instead of a further one.)
+                        let mut turned_away = None;
+                        if forbidden.contains(&c) {
+                            turned_away = Some(reason::DISTINCT_FROM);
                         } else if rdef.require_available {
-                            match world.entity_available(&c) {
+                            turned_away = match world.entity_available(&c) {
                                 Some(true) => None,
                                 Some(false) => Some(reason::UNAVAILABLE),
                                 None => Some(reason::AVAILABILITY_UNKNOWN),
+                            };
+                        }
+                        if turned_away.is_none() {
+                            if let Some(fact) = &rdef.required_fact {
+                                if world.observer_knows(&c, fact) != Some(true) {
+                                    turned_away = Some(reason::REQUIRED_FACT_NOT_KNOWN);
+                                }
                             }
-                        } else if rdef.required_fact.as_ref().map_or(false, |fact| world.observer_knows(&c, fact) != Some(true)) {
-                            Some(reason::REQUIRED_FACT_NOT_KNOWN)
-                        } else {
-                            None
-                        };
+                        }
                         match turned_away {
                             Some(reason) => rejected.push(RejectedCandidate { entity_id: c, reason: reason.into() }),
                             None => eligible.push(c),

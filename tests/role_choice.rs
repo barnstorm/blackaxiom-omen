@@ -7,9 +7,11 @@
 
 use nexus::{Tick, Value};
 use omen::decision::{DecisionAnswer, DecisionPoint, DecisionRequest};
+use omen::logic::CondExpr;
 use omen::provider::ReferenceNarrativeWorld;
-use omen::schema::{RoleDef, RoleMode};
-use omen::{scenario, ContentPack, DomainConfig, GraphDef, NodeDef, NodeKind, OmenDomain, OutcomeDef, WorldView};
+use omen::schema::{ObligationDef, RoleDef, RoleMode};
+use omen::state::{InstanceStatus, ObligationStatus};
+use omen::{scenario, ContentPack, DomainConfig, GraphDef, NarrativeEffect, NodeDef, NodeKind, OmenDomain, OutcomeDef, WorldView};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -234,4 +236,75 @@ fn a_binding_that_became_unavailable_is_a_new_choice_not_a_stale_one() {
     let req = dom.read_pending_requests(Some("world")).remove(0);
     assert_eq!(req.parameters.get("actor_id").and_then(Value::as_str), Some("person:w3"));
     assert_eq!(picks.get(), 1);
+}
+
+#[test]
+fn a_role_that_requires_a_fact_binds_the_first_who_knows_it_whatever_the_order_of_ids() {
+    // The shape of a trial that resolved before the decision point existed (SCRIBE's inquiry: a context reviewer
+    // and a dynamic witness who must know where the report is, with no distinct_from between them). The reviewer's
+    // id sorts first and the reviewer does not know: the role must still bind the witness, with no decision point
+    // set, and the graph must resolve as it did. Regression: the candidate filter in bee71b7 stopped after the
+    // availability check and never asked the required fact.
+    let mut w = ReferenceNarrativeWorld::new("inquiry_world");
+    w.add_entity("person:rev", "individual", true);
+    w.add_entity("person:w1", "individual", true);
+    w.set_belief("person:w1", "example:report_location", true);
+    w.emit_event("example:review_requested", Value::map([]));
+
+    let mut g = GraphDef::new("example:inquiry", 1);
+    let mut reviewer = RoleDef::dynamic("example:reviewer", "individual");
+    reviewer.mode = RoleMode::Context("reviewer_id".into());
+    g.add_role(reviewer);
+    let mut witness = RoleDef::dynamic("example:witness", "individual");
+    witness.required_fact = Some("example:report_location".into());
+    g.add_role(witness);
+    let mut reveal = NodeDef::new("example:reveal_report", "arc", NodeKind::WorldAction);
+    reveal.roles = vec!["example:reviewer".into(), "example:witness".into()];
+    reveal.eligibility = CondExpr::All(vec![
+        CondExpr::EntityAvailable { role: "example:witness".into() },
+        CondExpr::ObserverKnows { observer_role: "example:witness".into(), fact_id: "example:report_location".into() },
+    ]);
+    reveal.start_effects = vec![NarrativeEffect::RequestWorldAction { action_type: "example:share_report".into(), actor_role: Some("example:witness".into()), parameters: Value::map([]) }];
+    reveal.outcomes = vec![OutcomeDef {
+        id: "shared".into(),
+        when: CondExpr::RequestResultIs { expected: "completed".into() },
+        order: Some(1),
+        effects: vec![
+            NarrativeEffect::EstablishAssertion { proposition: "example:report_shared".into(), perspective: "narrator".into() },
+            NarrativeEffect::DisposeObligation { obligation_def_id: "example:account_for_report".into(), disposition: "explained".into(), terminal_status: ObligationStatus::Fulfilled },
+        ],
+    }];
+    g.add_node(reveal);
+    g.add_obligation(ObligationDef {
+        id: "example:account_for_report".into(),
+        open_on: "example:reveal_report".into(),
+        permitted_dispositions: vec!["explained".into()],
+        deadline_ticks: 20,
+        escalation: vec![],
+        closure_required: true,
+    });
+    let mut pack = ContentPack::new("example:inquiry_pack", "1.0.0");
+    pack.add_graph(g);
+
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "inquiry_world", 1), pack, &w.capabilities()).unwrap();
+    assert!(!dom.has_decision_point(), "the fixed order is the only word");
+    let inst = dom.instantiate_graph("example:inquiry", BTreeMap::from([("reviewer_id".into(), "person:rev".into())]), "i1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(dom.instances[&inst].bindings["example:witness"].entities, vec!["person:w1".to_string()], "the first who knows the fact, not the first by id");
+    assert_eq!(dom.instances[&inst].bindings["example:reviewer"].entities, vec!["person:rev".to_string()]);
+    let req = dom.read_pending_requests(Some("world")).remove(0);
+    assert_eq!(req.action_type, "example:share_report");
+    assert_eq!(req.parameters.get("actor_id").and_then(Value::as_str), Some("person:w1"));
+    // The trace says why the other was turned away: the fact, not the availability.
+    let trace = dom.explain_selection(&occurrence_of(&dom, &inst, "example:reveal_report")).unwrap();
+    assert_eq!(trace.roles[0].rejected, vec![omen::decision::RejectedCandidate { entity_id: "person:rev".into(), reason: "REQUIRED_FACT_NOT_KNOWN".into() }]);
+    assert_eq!((trace.roles[0].chosen.clone(), trace.roles[0].source.as_str()), (vec!["person:w1".to_string()], "FIXED_ORDER"));
+
+    // The world carries it out: the obligation is disposed, the assertion stands, the graph resolves.
+    dom.submit_input("done", "core:record_task_result", None, Value::map([("request_id", req.request_id.as_str().into()), ("status", "completed".into())])).unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(dom.instances[&inst].status, InstanceStatus::Resolved);
+    assert!(dom.instances[&inst].obligations.values().all(|o| o.status.is_terminal()), "obligation example:account_for_report is disposed");
+    assert!(dom.instances[&inst].assertions.values().any(|a| a.proposition == "example:report_shared" && a.active), "active assertion example:report_shared");
+    dom.check_invariants().unwrap();
 }
