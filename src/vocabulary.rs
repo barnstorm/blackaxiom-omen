@@ -26,7 +26,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The visibility a node has when it names none, and that the domain's own journal events have. Its meaning is
 /// NEXUS's (`nexus::Observer::may_read`: every observer may read it).
-pub const PUBLIC_POLICY: &str = "public";
+pub const PUBLIC_POLICY: &str = nexus::provider::PUBLIC_POLICY;
 
 /// The request a `request_disclosure` effect makes of the disclosure adapter.
 pub const DISCLOSE: &str = "core:disclose";
@@ -268,7 +268,7 @@ pub fn builtin_vocabulary() -> Vocabulary {
     for t in JournalEventType::ALL {
         symbols.push((SymbolKind::Event, t.as_str(), Value::map([("fields", Value::List(t.fields()))]), t.label()));
     }
-    symbols.push((SymbolKind::ObserverPolicy, PUBLIC_POLICY, Value::map([]), "Every observer may read it"));
+    // `public` observer_policy is owned by NEXUS (`nexus::builtin_vocabulary()`).
 
     let mut v = Vocabulary::new();
     for (kind, id, definition, label) in symbols {

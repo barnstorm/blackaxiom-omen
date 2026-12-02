@@ -36,7 +36,7 @@ fn declared(kind: SymbolKind, id: &str) -> Symbol {
 /// OMEN's built-in names plus the given declarations, with one name of the whole set left out.
 fn vocabulary_without(own: &[(&str, &str)], missing: Option<(&str, &str)>) -> Vocabulary {
     let mut v = Vocabulary::new();
-    for s in omen::builtin_vocabulary().symbols() {
+    for s in nexus::builtin_vocabulary().symbols().chain(omen::builtin_vocabulary().symbols()) {
         if missing != Some((s.kind.as_str(), s.id.as_str())) {
             v.define(s.clone()).unwrap();
         }
@@ -134,10 +134,10 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "role.hold_requested",
         ]
     );
-    // The visibility a node has when it names none, and that every journal event of the domain's own has.
-    assert_eq!(of(SymbolKind::ObserverPolicy), ["public"]);
+    // `public` is owned by NEXUS, so OMEN declares no observer policies of its own.
+    assert!(of(SymbolKind::ObserverPolicy).is_empty());
     // OMEN defines no entity type, fact, relationship or resource: those belong to whoever fills the world slot.
-    assert_eq!(v.len(), 8 + 17 + 1);
+    assert_eq!(v.len(), 8 + 17);
 
     // An action says what it takes; an event says what it carries.
     let field_names = |k: SymbolKind, id: &str, list: &str| -> Vec<String> {
@@ -167,7 +167,7 @@ fn the_built_in_vocabulary_round_trips_as_a_symbol_file() {
     // A plain JSON reader finds the names with no engine: this is all a script in a host needs to do.
     let entries = file.get("symbols").and_then(Value::as_list).unwrap();
     let has = |k: &str, id: &str| entries.iter().any(|s| s.get("kind").and_then(Value::as_str) == Some(k) && s.get("id").and_then(Value::as_str) == Some(id));
-    assert!(has("action", "core:record_task_result") && has("event", "graph.resolved") && has("observer_policy", "public"));
+    assert!(has("action", "core:record_task_result") && has("event", "graph.resolved") && !has("observer_policy", "public"));
 }
 
 #[test]
@@ -379,7 +379,11 @@ fn the_reference_scenario_resolves_against_the_built_ins_and_its_own_declaration
     each_missing_name_is_reported_where_it_is_used(&scenario::inquiry_pack(), INQUIRY_NAMES, INQUIRY_USES);
     // The built-ins alone do not hold the world's names, and the world's names alone do not hold OMEN's.
     let pack = scenario::inquiry_pack();
-    let alone = omen::builtin_vocabulary().check(&pack.references());
+    let mut builtins = nexus::builtin_vocabulary();
+    for s in omen::builtin_vocabulary().symbols() {
+        builtins.define(s.clone()).unwrap();
+    }
+    let alone = builtins.check(&pack.references());
     assert_eq!(alone.len(), 7, "{alone:?}");
     assert!(alone.iter().all(|r| INQUIRY_NAMES.contains(&(r.kind.as_str(), r.id.as_str()))));
     let mut world_only = Vocabulary::new();
