@@ -1593,15 +1593,25 @@ impl OmenDomain {
 impl nexus::Provider for OmenDomain {
     fn describe(&self) -> nexus::ServiceDescriptor {
         let id = format!("omen:{}", self.cfg.domain_id);
-        let mut d = nexus::ServiceDescriptor::new(&id, "omen", "0.1.0");
-        d.authority_scopes = vec![format!("{id}.graphs"), format!("{id}.obligations")];
+        let mut d = nexus::ServiceDescriptor::new(&id, "omen", env!("CARGO_PKG_VERSION"));
+        // Shared family names (NEXUS §7): what the narrative owns, whoever else is present.
+        d.authority_scopes = [
+            nexus::ownership::family::GRAPH_INSTANCES,
+            nexus::ownership::family::BINDINGS,
+            nexus::ownership::family::ASSERTIONS,
+            nexus::ownership::family::OBLIGATIONS,
+            nexus::ownership::family::DISCLOSURES,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Advertised only when something is behind it: the domain exports a checkpoint and has no restore.
         d.capabilities = [
             nexus::cap::STATE_QUERY,
             nexus::cap::HISTORY_READ,
             nexus::cap::ACTION_SUBMIT,
             nexus::cap::ACTION_STATUS,
             nexus::cap::CHECKPOINT_EXPORT,
-            nexus::cap::CHECKPOINT_RESTORE,
             nexus::cap::BRANCH_CLONE,
             nexus::cap::NARRATIVE_EPOCH,
             nexus::cap::PRESENTATION_DISCLOSE,

@@ -9,6 +9,7 @@
 pub mod domain;
 pub mod load;
 pub mod logic;
+pub mod nexus_world;
 pub mod provider;
 pub mod scenario;
 pub mod schema;
@@ -21,6 +22,7 @@ pub use domain::{
     ValidationReport,
 };
 pub use logic::{CondExpr, EvalResult, TriBool};
+pub use nexus_world::ProviderView;
 pub use provider::{ReferenceNarrativeWorld, WorldView};
 pub use schema::{
     ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef,

@@ -1,0 +1,135 @@
+//! OMEN speaking NEXUS's contract: any `nexus::Provider` as the domain's world (ARC-005, I-02, I-10),
+//! shared family scopes (NEXUS §7), and `NarrativeRunner` for the contract-only composition.
+
+use nexus::ownership::family;
+use nexus::provider::ProjectionPage;
+use nexus::{cap, Advance, Composition, Cursor, Event, Frontier, Intent, NarrativeRunner, Observer, Provider, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
+use omen::domain::{DomainConfig, OmenDomain};
+use omen::nexus_world::ProviderView;
+use omen::{scenario, WorldView};
+use std::collections::BTreeSet;
+
+struct TinyWorld {
+    tick: Tick,
+    rev: u64,
+    events: Vec<Event>,
+    attrs: Vec<(String, String, Value)>,
+}
+
+impl TinyWorld {
+    fn new() -> Self {
+        TinyWorld { tick: 0, rev: 0, events: Vec::new(), attrs: Vec::new() }
+    }
+    fn frontier(&self) -> Frontier {
+        Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
+    }
+    fn emit(&mut self, event_type: &str, subject: &str) {
+        let seq = (self.events.len() + 1) as u64;
+        self.events.push(Event {
+            event_id: format!("tiny:ev:{seq}"),
+            source: "tiny:world".into(),
+            sequence: seq,
+            tick: self.tick,
+            event_type: event_type.into(),
+            actor_id: None,
+            subject_ids: vec![subject.into()],
+            payload: Value::Map(Default::default()),
+            cause_event_ids: vec![],
+            correlation_id: None,
+            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
+    }
+}
+
+impl Provider for TinyWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new("tiny:world", "tiny_world", "1");
+        d.authority_scopes = vec![family::FACTS.into()];
+        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.frontier())
+    }
+    fn query_at(&self, _f: Option<&Frontier>, q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+        let items = match SharedQuery::try_from_value(q)?.expect("shared query") {
+            SharedQuery::EntityAttr { entity_id, key } => self.attrs.iter().filter(|(e, k, _)| e == &entity_id && k == &key).map(|(_, _, v)| Value::map([("value", v.clone())])).collect(),
+            SharedQuery::EntityAvailable { entity_id } => vec![Value::map([("available", (entity_id == "individual:7").into())])],
+            _ => vec![],
+        };
+        Ok(ProjectionPage { frontier: self.frontier(), items })
+    }
+    fn read_events(&self, after: Cursor, limit: usize, o: &Observer) -> Result<nexus::provider::EventPage> {
+        let events = self.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility)).cloned().collect();
+        Ok(nexus::provider::EventPage { events, next_cursor: self.events.len() as u64, frontier: self.frontier() })
+    }
+}
+
+impl Advance for TinyWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        self.tick = target;
+        self.rev += 1;
+        Ok(self.frontier())
+    }
+}
+
+fn caps() -> BTreeSet<String> {
+    [cap::STATE_QUERY, cap::HISTORY_READ, cap::ACTION_SUBMIT, cap::PRESENTATION_DISCLOSE].iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn a_domain_reads_any_nexus_provider_and_declares_family_scopes_without_unbacked_capabilities() {
+    let mut world = TinyWorld::new();
+    world.attrs.push(("individual:7".into(), "name".into(), "Bess".into()));
+    let view = ProviderView::new(&world, Observer::unrestricted("omen"));
+    assert_eq!(view.world_id(), "tiny:world");
+    assert_eq!(view.entity_attr("individual:7", "name"), Some("Bess".into()));
+    assert_eq!(view.entity_available("individual:7"), Some(true));
+    assert_eq!(view.entities_of_type("individual"), Vec::<String>::new());
+    assert_eq!(view.relationship("a", "b", "trust"), None);
+
+    let dom = OmenDomain::create_domain(DomainConfig::new("d1", "tiny:world", 1), scenario::inquiry_pack(), &caps()).unwrap();
+    let desc = Provider::describe(&dom);
+    for s in [family::GRAPH_INSTANCES, family::OBLIGATIONS, family::ASSERTIONS] {
+        assert!(desc.authority_scopes.contains(&s.to_string()), "{s} missing from {:?}", desc.authority_scopes);
+    }
+    assert!(desc.authority_scopes.iter().all(|s| !s.starts_with("omen:")));
+    assert!(desc.has(cap::CHECKPOINT_EXPORT));
+    assert!(!desc.has(cap::CHECKPOINT_RESTORE), "nothing is behind restore, so it is not advertised");
+}
+
+#[test]
+fn narrative_runner_runs_an_epoch_over_the_contract_without_advancing_world_time() {
+    let mut world = TinyWorld::new();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d2", "tiny:world", 1), scenario::inquiry_pack(), &caps()).unwrap();
+    dom.instantiate_graph("example:inquiry", Default::default(), "inst:1").unwrap();
+    let obs = Observer::unrestricted("coord");
+
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), narrative: Some("omen:d2".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:omen", &slots, &[&world]).unwrap();
+    world.emit("example:review_requested", "individual:7");
+    let rep = comp.step_tick(&mut world, None, Some(&mut dom), &obs, 1, 100).unwrap();
+    let epoch = rep.narrative_epoch.unwrap();
+    assert_eq!(epoch.get("events_processed").and_then(Value::as_int), Some(1), "the event committed by the world reached the narrative");
+    assert_eq!(rep.tick, 1);
+    assert_eq!(world.tick, 1, "the narrative epoch did not advance the world");
+
+    // The composition checks I-10 itself; a narrative that moved the clock would be refused.
+    let pending = dom.pending_requests();
+    assert!(pending.iter().all(|r| r.get("request_id").and_then(Value::as_str).is_some()));
+}
+
+#[test]
+fn a_submitted_intent_is_an_input_the_domain_accepts() {
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d3", "tiny:world", 1), scenario::inquiry_pack(), &caps()).unwrap();
+    let inst = dom.instantiate_graph("example:inquiry", Default::default(), "cmd:1").unwrap();
+    let suspend = Intent { operation_id: "op:1".into(), issuer_id: "host".into(), actor_ref: None, action_type: "core:suspend_instance".into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: Value::map([("instance_id", inst.clone().into())]) };
+    let r = Provider::submit(&mut dom, &suspend).unwrap();
+    assert_eq!(r.operation_id, "op:1");
+    assert!(matches!(r.status, Status::Completed | Status::Accepted), "the input was applied, not dropped: {r:?}");
+    // An input that names nothing is refused with its reason, not accepted.
+    let bad = Intent { operation_id: "op:2".into(), parameters: Value::map([("instance_id", "inst:none".into())]), ..suspend };
+    assert_eq!(Provider::submit(&mut dom, &bad).unwrap_err().code, nexus::ErrorCode::UnknownReference);
+    assert_eq!(NarrativeRunner::submit_narrative_input(&mut dom, "op:3", "core:resume_instance", Value::map([("instance_id", inst.into())])).unwrap().status, Status::Completed);
+}
