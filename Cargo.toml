@@ -12,4 +12,3 @@ blackaxiom-nexus = { path = "../blackaxiom-nexus" }
 sha2 = "0.10"
 
 [dev-dependencies]
-blackaxiom-edict = { path = "../blackaxiom-edict" }
