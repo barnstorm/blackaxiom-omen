@@ -14,8 +14,14 @@ use crate::state::{
     OccurrenceStatus, RequestStatus,
 };
 use crate::vocabulary::{InputType, JournalEventType, DISCLOSE, PLACE_HOLD, PUBLIC_POLICY, RELEASE_HOLD};
+use nexus::message::{req, req_int, req_str};
 use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The format of the checkpoint envelope [`OmenDomain::export_checkpoint`] writes and [`OmenDomain::restore_checkpoint`]
+/// reads (spec 27.1): `{ body: { format_version, domain_id, world_id, content_hash, state, state_hash, journal },
+/// checksum }`, the checksum over the body.
+pub const CHECKPOINT_FORMAT_VERSION: i64 = 1;
 
 #[derive(Clone, Debug)]
 pub struct DomainConfig {
@@ -127,6 +133,16 @@ pub struct EpochResult {
 struct StoredInputReceipt {
     payload_hash: String,
     receipt: Receipt,
+}
+
+impl StoredInputReceipt {
+    fn to_value(&self) -> Value {
+        Value::map([("payload_hash", self.payload_hash.as_str().into()), ("receipt", self.receipt.to_value())])
+    }
+
+    fn from_value(v: &Value) -> Result<Self> {
+        Ok(StoredInputReceipt { payload_hash: req_str(v, "payload_hash")?, receipt: Receipt::from_value(req(v, "receipt")?)? })
+    }
 }
 
 /// The Conditional Narrative Graph runtime domain (spec 5, 19, 22).
@@ -1604,48 +1620,11 @@ impl OmenDomain {
 
     // ---------------------------------------------------------------- Persistence & Invariants (AT-39, AT-40, AT-47, §30.1)
 
+    /// The domain's semantic state in canonical form (spec 6): everything that decides what it does next and
+    /// what it answers to a state query, and nothing else. Not in it: the journal (history, carried beside the
+    /// state in a checkpoint), the selection explanations (a diagnostic, spec 24.2), the decision point (the
+    /// host's, set again after a load) and the analysis mode (the receiver's own).
     pub fn canonical_state(&self) -> Value {
-        let insts: BTreeMap<String, Value> = self
-            .instances
-            .iter()
-            .map(|(id, i)| {
-                let occs: Vec<Value> = i
-                    .occurrences
-                    .values()
-                    .map(|o| {
-                        Value::map([
-                            ("id", o.occurrence_id.as_str().into()),
-                            ("node_id", o.node_id.as_str().into()),
-                            ("status", o.status.as_str().into()),
-                            ("outcome", o.outcome_id.as_deref().map_or(Value::Null, Value::from)),
-                        ])
-                    })
-                    .collect();
-                let obs: Vec<Value> = i
-                    .obligations
-                    .values()
-                    .map(|o| {
-                        Value::map([
-                            ("id", o.obligation_id.as_str().into()),
-                            ("def", o.definition_id.as_str().into()),
-                            ("status", o.status.as_str().into()),
-                            ("disposition", o.disposition.as_deref().map_or(Value::Null, Value::from)),
-                        ])
-                    })
-                    .collect();
-                (
-                    id.clone(),
-                    Value::map([
-                        ("graph_id", i.graph_id.as_str().into()),
-                        ("status", i.status.as_str().into()),
-                        ("occurrences", Value::List(occs)),
-                        ("obligations", Value::List(obs)),
-                        ("assertions", (i.assertions.len() as i64).into()),
-                        ("disclosures", (i.disclosures.len() as i64).into()),
-                    ]),
-                )
-            })
-            .collect();
         let mut state = Value::map([
             ("domain_id", self.cfg.domain_id.as_str().into()),
             ("world_id", self.cfg.world_id.as_str().into()),
@@ -1653,13 +1632,19 @@ impl OmenDomain {
             ("tick", self.tick.into()),
             ("revision", (self.revision as i64).into()),
             ("world_cursor", (self.world_cursor as i64).into()),
-            ("instances", Value::Map(insts)),
+            ("instances", Value::Map(self.instances.iter().map(|(id, i)| (id.clone(), i.to_value())).collect())),
+            ("outbox", Value::Map(self.outbox.iter().map(|(id, r)| (id.clone(), r.to_value())).collect())),
             ("reservations", Value::Map(self.reservations.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("input_receipts", Value::Map(self.input_receipts.iter().map(|(id, r)| (id.clone(), r.to_value())).collect())),
+            ("next_id", (self.next_id as i64).into()),
+            ("next_event_seq", (self.next_event_seq as i64).into()),
         ]);
         // World holds asked for on behalf of roles; written only when there are any.
-        if let (false, Value::Map(m)) = (self.holds.is_empty(), &mut state) {
+        if !self.holds.is_empty() {
             let holds = self.holds.iter().map(|(id, (i, r, e))| (id.clone(), Value::map([("instance", i.as_str().into()), ("role", r.as_str().into()), ("entity", e.as_str().into())]))).collect();
-            m.insert("holds".into(), Value::Map(holds));
+            if let Value::Map(m) = &mut state {
+                m.insert("holds".into(), Value::Map(holds));
+            }
         }
         state
     }
@@ -1668,37 +1653,128 @@ impl OmenDomain {
         json::hash(&self.canonical_state())
     }
 
-    /// Exports a checksummed checkpoint envelope (spec 27.1, AT-39).
+    /// Exports a checksummed checkpoint envelope (spec 27.1, AT-39) in the form [`CHECKPOINT_FORMAT_VERSION`]:
+    /// the body names the format, the domain, the world and the content it was made from, and holds the canonical
+    /// state with its hash and the journal; the checksum is over the body.
     pub fn export_checkpoint(&self) -> Value {
         let body = Value::map([
-            ("format_version", 1.into()),
+            ("format_version", CHECKPOINT_FORMAT_VERSION.into()),
             ("domain_id", self.cfg.domain_id.as_str().into()),
             ("world_id", self.cfg.world_id.as_str().into()),
             ("content_hash", self.content.manifest_hash().as_str().into()),
             ("state", self.canonical_state()),
             ("state_hash", self.state_hash().as_str().into()),
+            ("journal", Value::List(self.journal.iter().map(NarrativeEvent::to_value).collect())),
         ]);
         let checksum = json::hash(&body);
         Value::map([("body", body), ("checksum", checksum.as_str().into())])
     }
 
-    /// Validates checkpoint compatibility (checksum, world_id, content_hash, and provider cursor continuity; AT-40, AT-47).
-    pub fn validate_checkpoint_compatibility(&self, cp: &Value, world: &dyn WorldView) -> Result<()> {
-        let body = nexus::message::req(cp, "body")?;
-        let checksum = nexus::message::req_str(cp, "checksum")?;
-        if json::hash(body) != checksum {
+    /// The checkpoint's body, once its checksum is verified (spec 27.1, 27.3 step 1).
+    fn checkpoint_body(cp: &Value) -> Result<&Value> {
+        let body = req(cp, "body")?;
+        if json::hash(body) != req_str(cp, "checksum")? {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "omen checkpoint checksum mismatch"));
         }
-        if nexus::message::req_str(body, "content_hash")? != self.content.manifest_hash() {
-            return Err(NexusError::new(ErrorCode::IncompatibleVersion, "content manifest mismatch"));
+        Ok(body)
+    }
+
+    /// Whether the body is a checkpoint this domain could restore: its format, its domain, its world and its
+    /// content (spec 27.3 step 1: versions, world identity, content). The provider's history is the world's to
+    /// check, in [`Self::validate_checkpoint_compatibility`].
+    fn check_envelope(&self, body: &Value) -> Result<()> {
+        let incompatible = |m: String| NexusError::new(ErrorCode::IncompatibleVersion, m);
+        let version = req_int(body, "format_version")?;
+        if version != CHECKPOINT_FORMAT_VERSION {
+            return Err(incompatible(format!("unsupported omen checkpoint format {version}")));
         }
-        if nexus::message::req_str(body, "world_id")? != world.world_id() {
+        let domain_id = req_str(body, "domain_id")?;
+        if domain_id != self.cfg.domain_id {
+            return Err(incompatible(format!("the checkpoint is of domain {domain_id}, not {}", self.cfg.domain_id)));
+        }
+        let world_id = req_str(body, "world_id")?;
+        if world_id != self.cfg.world_id {
+            return Err(incompatible(format!("the checkpoint is of world {world_id}, not {}", self.cfg.world_id)));
+        }
+        let content_hash = req_str(body, "content_hash")?;
+        if content_hash != self.content.manifest_hash() {
+            return Err(incompatible(format!("the checkpoint was made from other content ({content_hash}); this domain runs {}", self.content.manifest_hash())));
+        }
+        Ok(())
+    }
+
+    /// Validates checkpoint compatibility against a world (checksum, format, domain, world, content, and provider
+    /// cursor continuity; AT-40, AT-47): what a host with the world in hand asks before a restore.
+    pub fn validate_checkpoint_compatibility(&self, cp: &Value, world: &dyn WorldView) -> Result<()> {
+        let body = Self::checkpoint_body(cp)?;
+        self.check_envelope(body)?;
+        if req_str(body, "world_id")? != world.world_id() {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "world_id mismatch"));
         }
-        let saved_cursor = nexus::message::req_int(nexus::message::req(body, "state")?, "world_cursor")? as u64;
+        let saved_cursor = req_int(req(body, "state")?, "world_cursor")? as u64;
         if world.cursor() < saved_cursor {
             return Err(NexusError::new(ErrorCode::HistoryGap, "provider history is behind saved narrative cursor"));
         }
+        Ok(())
+    }
+
+    /// Restores the domain from a checkpoint of the form [`Self::export_checkpoint`] writes (spec 27.3, AT-39,
+    /// AT-40): the state and the journal as they were saved, the state verified against the saved hash and the
+    /// invariants. Refused, with the domain as it was: a body that does not match its checksum or a state that is
+    /// not the one hashed (`InvalidSchema`), and a checkpoint of another format, domain, world or content
+    /// (`IncompatibleVersion`: a checkpoint is locked to the pack it was made from). The provider's history is not
+    /// checked here (the trait has no world): a host asks [`Self::validate_checkpoint_compatibility`] (AT-47).
+    /// Nothing is evaluated and no node is activated: the next epoch is the host's call. The configuration, the
+    /// content, the analysis mode and the decision point are the receiver's; the selection explanations of the
+    /// occurrences selected before the save are not kept.
+    pub fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
+        let body = Self::checkpoint_body(checkpoint)?;
+        self.check_envelope(body)?;
+        let state = req(body, "state")?;
+        let saved_hash = req_str(body, "state_hash")?;
+        if json::hash(state) != saved_hash {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "omen checkpoint state does not match its state hash"));
+        }
+        let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, m);
+        let mut restored = OmenDomain {
+            cfg: self.cfg.clone(),
+            content: self.content.clone(),
+            tick: req_int(state, "tick")?,
+            revision: u64::try_from(req_int(state, "revision")?).map_err(|_| bad("revision out of range".into()))?,
+            world_cursor: u64::try_from(req_int(state, "world_cursor")?).map_err(|_| bad("world_cursor out of range".into()))?,
+            instances: crate::state::record_map(state, "instances", GraphInstance::from_value)?,
+            outbox: crate::state::record_map(state, "outbox", ExternalRequest::from_value)?,
+            reservations: crate::state::record_map(state, "reservations", |x| x.as_str().map(str::to_string).ok_or_else(|| bad("a reservation must name its occurrence".into())))?,
+            holds: match state.get("holds") {
+                None => BTreeMap::new(),
+                Some(Value::Map(m)) => m.iter().map(|(id, h)| Ok((id.clone(), (req_str(h, "instance")?, req_str(h, "role")?, req_str(h, "entity")?)))).collect::<Result<BTreeMap<_, _>>>()?,
+                Some(_) => return Err(bad("field \"holds\" must be a map".into())),
+            },
+            journal: req(body, "journal")?
+                .as_list()
+                .ok_or_else(|| bad("field \"journal\" must be a list".into()))?
+                .iter()
+                .map(NarrativeEvent::from_value)
+                .collect::<Result<Vec<_>>>()?,
+            input_receipts: crate::state::record_map(state, "input_receipts", StoredInputReceipt::from_value)?,
+            selection_traces: BTreeMap::new(),
+            next_id: u64::try_from(req_int(state, "next_id")?).map_err(|_| bad("next_id out of range".into()))?,
+            next_event_seq: u64::try_from(req_int(state, "next_event_seq")?).map_err(|_| bad("next_event_seq out of range".into()))?,
+            analysis_mode: self.analysis_mode,
+            decision_point: None,
+        };
+        // Spec 27.3 steps 4-5: the records read back are the ones written (the state hashes to the saved hash),
+        // the journal cursor is the journal's head, and the invariants hold.
+        let hash = restored.state_hash();
+        if hash != saved_hash {
+            return Err(bad(format!("restored state hashes to {hash}, not the saved {saved_hash}")));
+        }
+        if restored.next_event_seq != restored.journal.len() as u64 + 1 {
+            return Err(bad("the journal cursor is not the journal's head".into()));
+        }
+        restored.check_invariants()?;
+        restored.decision_point = self.decision_point.take();
+        *self = restored;
         Ok(())
     }
 
@@ -1758,6 +1834,22 @@ impl OmenDomain {
     }
 }
 
+/// `checkpoint.export` and `checkpoint.restore` (NEXUS §8, §18): the same export, state hash and restore the
+/// domain's own methods give, through the contract a composition sees.
+impl nexus::Checkpoint for OmenDomain {
+    fn state_hash(&self) -> String {
+        OmenDomain::state_hash(self)
+    }
+
+    fn export_checkpoint(&self) -> Result<Value> {
+        Ok(OmenDomain::export_checkpoint(self))
+    }
+
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
+        OmenDomain::restore_checkpoint(self, checkpoint)
+    }
+}
+
 impl nexus::Provider for OmenDomain {
     fn describe(&self) -> nexus::ServiceDescriptor {
         let id = format!("omen:{}", self.cfg.domain_id);
@@ -1773,13 +1865,14 @@ impl nexus::Provider for OmenDomain {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        // Advertised only when something is behind it: the domain exports a checkpoint and has no restore.
+        // Advertised only when something is behind it: the domain speaks `nexus::Checkpoint`, export and restore.
         d.capabilities = [
             nexus::cap::STATE_QUERY,
             nexus::cap::HISTORY_READ,
             nexus::cap::ACTION_SUBMIT,
             nexus::cap::ACTION_STATUS,
             nexus::cap::CHECKPOINT_EXPORT,
+            nexus::cap::CHECKPOINT_RESTORE,
             nexus::cap::BRANCH_CLONE,
             nexus::cap::NARRATIVE_EPOCH,
             nexus::cap::PRESENTATION_DISCLOSE,

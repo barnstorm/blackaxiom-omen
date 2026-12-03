@@ -1,6 +1,9 @@
 //! Mutable runtime records for OMEN graph instances, occurrences, bindings, requests,
 //! obligations, assertions, disclosures, and narrative journal events (spec 7.2, 11-12, 16-18, 23).
+//! Each record writes itself as a `Value` and reads itself back (spec 6, 27.1), so a checkpoint keeps every
+//! field and a restored record is the record that was saved.
 
+use nexus::message::{req, req_int, req_str};
 use nexus::{ErrorCode, NexusError, Result, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,6 +32,18 @@ impl InstanceStatus {
     pub fn is_terminal(self) -> bool {
         matches!(self, InstanceStatus::Resolved | InstanceStatus::Failed | InstanceStatus::Cancelled)
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "created" => InstanceStatus::Created,
+            "running" => InstanceStatus::Running,
+            "suspended" => InstanceStatus::Suspended,
+            "resolved" => InstanceStatus::Resolved,
+            "failed" => InstanceStatus::Failed,
+            "cancelled" => InstanceStatus::Cancelled,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +70,20 @@ impl OccurrenceStatus {
             OccurrenceStatus::Expired => "expired",
             OccurrenceStatus::Cancelled => "cancelled",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "selected" => OccurrenceStatus::Selected,
+            "active" => OccurrenceStatus::Active,
+            "suspended" => OccurrenceStatus::Suspended,
+            "resolved" => OccurrenceStatus::Resolved,
+            "failed" => OccurrenceStatus::Failed,
+            "invalidated" => OccurrenceStatus::Invalidated,
+            "expired" => OccurrenceStatus::Expired,
+            "cancelled" => OccurrenceStatus::Cancelled,
+            _ => return None,
+        })
     }
 
     pub fn is_terminal(self) -> bool {
@@ -106,6 +135,20 @@ impl RequestStatus {
         }
     }
 
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => RequestStatus::Pending,
+            "dispatched" => RequestStatus::Dispatched,
+            "acknowledged" => RequestStatus::Acknowledged,
+            "completed" => RequestStatus::Completed,
+            "failed" => RequestStatus::Failed,
+            "cancel_requested" => RequestStatus::CancelRequested,
+            "cancelled" => RequestStatus::Cancelled,
+            "expired" => RequestStatus::Expired,
+            _ => return None,
+        })
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, RequestStatus::Completed | RequestStatus::Failed | RequestStatus::Cancelled | RequestStatus::Expired)
     }
@@ -131,6 +174,18 @@ impl ObligationStatus {
             ObligationStatus::Waived => "waived",
             ObligationStatus::Invalidated => "invalidated",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "open" => ObligationStatus::Open,
+            "suspended" => ObligationStatus::Suspended,
+            "fulfilled" => ObligationStatus::Fulfilled,
+            "broken" => ObligationStatus::Broken,
+            "waived" => ObligationStatus::Waived,
+            "invalidated" => ObligationStatus::Invalidated,
+            _ => return None,
+        })
     }
 
     pub fn is_terminal(self) -> bool {
@@ -305,5 +360,364 @@ impl GraphInstance {
             processed_edge_keys: BTreeSet::new(),
             terminal_outcome: None,
         }
+    }
+}
+
+// --------------------------------------------------------------------------------- Canonical record forms (spec 6, 27.1)
+
+fn bad(what: &str) -> NexusError {
+    NexusError::new(ErrorCode::InvalidSchema, format!("omen record: {what}"))
+}
+
+fn strs<I: IntoIterator<Item = String>>(items: I) -> Value {
+    Value::List(items.into_iter().map(Value::from).collect())
+}
+
+fn str_list(v: &Value) -> Result<Vec<String>> {
+    match v {
+        Value::List(l) => l.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad("expected a list of strings"))).collect(),
+        _ => Err(bad("expected a list of strings")),
+    }
+}
+
+fn str_set(v: &Value) -> Result<BTreeSet<String>> {
+    str_list(v).map(|l| l.into_iter().collect())
+}
+
+fn str_lists(v: &Value) -> Result<BTreeMap<String, Vec<String>>> {
+    match v {
+        Value::Map(m) => m.iter().map(|(k, x)| Ok((k.clone(), str_list(x)?))).collect(),
+        _ => Err(bad("expected a map of lists of strings")),
+    }
+}
+
+/// A map of integers, each widened to `i64` on the way out and checked for range on the way back.
+fn ints<T: Into<i64> + Copy>(m: &BTreeMap<String, T>) -> Value {
+    Value::Map(m.iter().map(|(k, v)| (k.clone(), (*v).into().into())).collect())
+}
+
+fn ints_back<T: TryFrom<i64>>(v: &Value) -> Result<BTreeMap<String, T>> {
+    match v {
+        Value::Map(m) => m.iter().map(|(k, x)| {
+            let i = x.as_int().ok_or_else(|| bad("expected a map of integers"))?;
+            let t = T::try_from(i).map_err(|_| bad("integer out of range"))?;
+            Ok((k.clone(), t))
+        }).collect(),
+        _ => Err(bad("expected a map of integers")),
+    }
+}
+
+fn req_u64(v: &Value, key: &str) -> Result<u64> {
+    u64::try_from(req_int(v, key)?).map_err(|_| bad(&format!("field {key:?} out of range")))
+}
+
+fn req_bool(v: &Value, key: &str) -> Result<bool> {
+    req(v, key)?.as_bool().ok_or_else(|| bad(&format!("field {key:?} must be a boolean")))
+}
+
+/// An optional field is written as `null` and read back as `None`; it is never absent.
+fn opt_str(v: &Value, key: &str) -> Result<Option<String>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(bad(&format!("field {key:?} must be a string or null"))),
+    }
+}
+
+fn opt_int(v: &Value, key: &str) -> Result<Option<i64>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Int(i)) => Ok(Some(*i)),
+        Some(_) => Err(bad(&format!("field {key:?} must be an integer or null"))),
+    }
+}
+
+/// A list of records, each under `key` of `v`.
+fn records<T>(v: &Value, key: &str, read: impl Fn(&Value) -> Result<T>) -> Result<Vec<T>> {
+    req(v, key)?.as_list().ok_or_else(|| bad(&format!("field {key:?} must be a list")))?.iter().map(read).collect()
+}
+
+/// A map of records keyed by id, each read with `read`.
+pub(crate) fn record_map<T>(v: &Value, key: &str, read: impl Fn(&Value) -> Result<T>) -> Result<BTreeMap<String, T>> {
+    match v.get(key) {
+        None => Err(bad(&format!("missing field {key:?}"))),
+        Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), read(x)?))).collect(),
+        Some(_) => Err(bad(&format!("field {key:?} must be a map"))),
+    }
+}
+
+fn status<T>(v: &Value, key: &str, parse: impl Fn(&str) -> Option<T>, what: &str) -> Result<T> {
+    let s = req_str(v, key)?;
+    parse(&s).ok_or_else(|| bad(&format!("unknown {what} {s:?}")))
+}
+
+impl BindingRecord {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("role_id", self.role_id.as_str().into()),
+            ("entities", strs(self.entities.iter().cloned())),
+            (
+                "replacement_history",
+                Value::List(self.replacement_history.iter().map(|(old, new, cause, tick)| {
+                    Value::map([("old", strs(old.iter().cloned())), ("new", strs(new.iter().cloned())), ("cause", cause.as_str().into()), ("tick", (*tick).into())])
+                }).collect()),
+            ),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let history = records(v, "replacement_history", |h| {
+            Ok((str_list(req(h, "old")?)?, str_list(req(h, "new")?)?, req_str(h, "cause")?, req_int(h, "tick")?))
+        })?;
+        Ok(BindingRecord { role_id: req_str(v, "role_id")?, entities: str_list(req(v, "entities")?)?, replacement_history: history })
+    }
+}
+
+impl Occurrence {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.occurrence_id.as_str().into()),
+            ("instance_id", self.instance_id.as_str().into()),
+            ("node_id", self.node_id.as_str().into()),
+            ("status", self.status.as_str().into()),
+            ("outcome", self.outcome_id.as_deref().map_or(Value::Null, Value::from)),
+            ("bindings", Value::Map(self.bindings.iter().map(|(r, e)| (r.clone(), strs(e.iter().cloned()))).collect())),
+            ("selected_tick", self.selected_tick.into()),
+            ("deadline_tick", self.deadline_tick.map_or(Value::Null, |t| t.into())),
+            ("exclusion_keys", strs(self.exclusion_keys.iter().cloned())),
+            ("request_ids", strs(self.request_ids.iter().cloned())),
+            ("suspension_tokens", strs(self.suspension_tokens.iter().cloned())),
+            ("visibility_policy", self.visibility_policy.as_str().into()),
+            ("repeat_key", self.repeat_key.as_str().into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(Occurrence {
+            occurrence_id: req_str(v, "id")?,
+            instance_id: req_str(v, "instance_id")?,
+            node_id: req_str(v, "node_id")?,
+            status: status(v, "status", OccurrenceStatus::parse, "occurrence status")?,
+            outcome_id: opt_str(v, "outcome")?,
+            bindings: str_lists(req(v, "bindings")?)?,
+            selected_tick: req_int(v, "selected_tick")?,
+            deadline_tick: opt_int(v, "deadline_tick")?,
+            exclusion_keys: str_list(req(v, "exclusion_keys")?)?,
+            request_ids: str_list(req(v, "request_ids")?)?,
+            suspension_tokens: str_set(req(v, "suspension_tokens")?)?,
+            visibility_policy: req_str(v, "visibility_policy")?,
+            repeat_key: req_str(v, "repeat_key")?,
+        })
+    }
+}
+
+impl ExternalRequest {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("request_id", self.request_id.as_str().into()),
+            ("instance_id", self.instance_id.as_str().into()),
+            ("occurrence_id", self.occurrence_id.as_str().into()),
+            ("target_adapter", self.target_adapter.as_str().into()),
+            ("action_type", self.action_type.as_str().into()),
+            ("parameters", self.parameters.clone()),
+            ("payload_hash", self.payload_hash.as_str().into()),
+            ("created_tick", self.created_tick.into()),
+            ("deadline_tick", self.deadline_tick.map_or(Value::Null, |t| t.into())),
+            ("correlation_id", self.correlation_id.as_str().into()),
+            ("status", self.status.as_str().into()),
+            ("result_payload", self.result_payload.clone()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(ExternalRequest {
+            request_id: req_str(v, "request_id")?,
+            instance_id: req_str(v, "instance_id")?,
+            occurrence_id: req_str(v, "occurrence_id")?,
+            target_adapter: req_str(v, "target_adapter")?,
+            action_type: req_str(v, "action_type")?,
+            parameters: req(v, "parameters")?.clone(),
+            payload_hash: req_str(v, "payload_hash")?,
+            created_tick: req_int(v, "created_tick")?,
+            deadline_tick: opt_int(v, "deadline_tick")?,
+            correlation_id: req_str(v, "correlation_id")?,
+            status: status(v, "status", RequestStatus::parse, "request status")?,
+            result_payload: req(v, "result_payload")?.clone(),
+        })
+    }
+}
+
+impl ObligationRecord {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.obligation_id.as_str().into()),
+            ("definition_id", self.definition_id.as_str().into()),
+            ("instance_id", self.instance_id.as_str().into()),
+            ("opening_occurrence_id", self.opening_occurrence_id.as_str().into()),
+            ("status", self.status.as_str().into()),
+            ("disposition", self.disposition.as_deref().map_or(Value::Null, Value::from)),
+            ("created_tick", self.created_tick.into()),
+            ("deadline_tick", self.deadline_tick.into()),
+            ("closure_required", self.closure_required.into()),
+            ("applied_escalations", strs(self.applied_escalations.iter().cloned())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(ObligationRecord {
+            obligation_id: req_str(v, "id")?,
+            definition_id: req_str(v, "definition_id")?,
+            instance_id: req_str(v, "instance_id")?,
+            opening_occurrence_id: req_str(v, "opening_occurrence_id")?,
+            status: status(v, "status", ObligationStatus::parse, "obligation status")?,
+            disposition: opt_str(v, "disposition")?,
+            created_tick: req_int(v, "created_tick")?,
+            deadline_tick: req_int(v, "deadline_tick")?,
+            closure_required: req_bool(v, "closure_required")?,
+            applied_escalations: str_set(req(v, "applied_escalations")?)?,
+        })
+    }
+}
+
+impl AssertionRecord {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.assertion_id.as_str().into()),
+            ("proposition", self.proposition.as_str().into()),
+            ("perspective", self.perspective.as_str().into()),
+            ("active", self.active.into()),
+            ("created_tick", self.created_tick.into()),
+            ("supersedes", self.supersedes.as_deref().map_or(Value::Null, Value::from)),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(AssertionRecord {
+            assertion_id: req_str(v, "id")?,
+            proposition: req_str(v, "proposition")?,
+            perspective: req_str(v, "perspective")?,
+            active: req_bool(v, "active")?,
+            created_tick: req_int(v, "created_tick")?,
+            supersedes: opt_str(v, "supersedes")?,
+        })
+    }
+}
+
+impl DisclosureRecord {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.disclosure_id.as_str().into()),
+            ("audience_id", self.audience_id.as_str().into()),
+            ("content_ref", self.content_ref.as_str().into()),
+            ("request_id", self.request_id.as_str().into()),
+            ("acknowledged", self.acknowledged.into()),
+            ("ack_tick", self.ack_tick.into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(DisclosureRecord {
+            disclosure_id: req_str(v, "id")?,
+            audience_id: req_str(v, "audience_id")?,
+            content_ref: req_str(v, "content_ref")?,
+            request_id: req_str(v, "request_id")?,
+            acknowledged: req_bool(v, "acknowledged")?,
+            ack_tick: req_int(v, "ack_tick")?,
+        })
+    }
+}
+
+impl NarrativeEvent {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("event_id", self.event_id.as_str().into()),
+            ("sequence", (self.sequence as i64).into()),
+            ("tick", self.tick.into()),
+            ("event_type", self.event_type.as_str().into()),
+            ("instance_id", self.instance_id.as_str().into()),
+            ("node_id", self.node_id.as_deref().map_or(Value::Null, Value::from)),
+            ("occurrence_id", self.occurrence_id.as_deref().map_or(Value::Null, Value::from)),
+            ("payload", self.payload.clone()),
+            ("cause_event_refs", strs(self.cause_event_refs.iter().cloned())),
+            ("visibility", self.visibility.as_str().into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(NarrativeEvent {
+            event_id: req_str(v, "event_id")?,
+            sequence: req_u64(v, "sequence")?,
+            tick: req_int(v, "tick")?,
+            event_type: req_str(v, "event_type")?,
+            instance_id: req_str(v, "instance_id")?,
+            node_id: opt_str(v, "node_id")?,
+            occurrence_id: opt_str(v, "occurrence_id")?,
+            payload: req(v, "payload")?.clone(),
+            cause_event_refs: str_list(req(v, "cause_event_refs")?)?,
+            visibility: req_str(v, "visibility")?,
+        })
+    }
+}
+
+impl GraphInstance {
+    /// The instance with every field: what a checkpoint keeps (spec 7.2, 27.1) and what the canonical state is
+    /// made of.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.instance_id.as_str().into()),
+            ("graph_id", self.graph_id.as_str().into()),
+            ("status", self.status.as_str().into()),
+            ("context", Value::Map(self.context.clone())),
+            ("bindings", Value::Map(self.bindings.iter().map(|(r, b)| (r.clone(), b.to_value())).collect())),
+            ("occurrences", Value::List(self.occurrences.values().map(Occurrence::to_value).collect())),
+            ("obligations", Value::List(self.obligations.values().map(ObligationRecord::to_value).collect())),
+            ("assertions", Value::List(self.assertions.values().map(AssertionRecord::to_value).collect())),
+            ("disclosures", Value::List(self.disclosures.iter().map(DisclosureRecord::to_value).collect())),
+            ("active_gates", strs(self.active_gates.iter().cloned())),
+            ("urgency_adjustments", ints(&self.urgency_adjustments)),
+            ("node_selected_counts", ints(&self.node_selected_counts)),
+            ("node_terminal_counts", ints(&self.node_terminal_counts)),
+            ("node_last_tick", ints(&self.node_last_tick)),
+            ("repeat_selected_counts", ints(&self.repeat_selected_counts)),
+            ("repeat_terminal_counts", ints(&self.repeat_terminal_counts)),
+            ("repeat_last_tick", ints(&self.repeat_last_tick)),
+            ("seen_event_types", strs(self.seen_event_types.iter().cloned())),
+            ("event_last_tick", ints(&self.event_last_tick)),
+            ("processed_edge_keys", strs(self.processed_edge_keys.iter().cloned())),
+            ("terminal_outcome", self.terminal_outcome.as_deref().map_or(Value::Null, Value::from)),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let context = match req(v, "context")? {
+            Value::Map(m) => m.clone(),
+            _ => return Err(bad("field \"context\" must be a map")),
+        };
+        let occurrences = records(v, "occurrences", Occurrence::from_value)?;
+        let obligations = records(v, "obligations", ObligationRecord::from_value)?;
+        let assertions = records(v, "assertions", AssertionRecord::from_value)?;
+        Ok(GraphInstance {
+            instance_id: req_str(v, "id")?,
+            graph_id: req_str(v, "graph_id")?,
+            status: status(v, "status", InstanceStatus::parse, "instance status")?,
+            context,
+            bindings: record_map(v, "bindings", BindingRecord::from_value)?,
+            occurrences: occurrences.into_iter().map(|o| (o.occurrence_id.clone(), o)).collect(),
+            obligations: obligations.into_iter().map(|o| (o.obligation_id.clone(), o)).collect(),
+            assertions: assertions.into_iter().map(|a| (a.assertion_id.clone(), a)).collect(),
+            disclosures: records(v, "disclosures", DisclosureRecord::from_value)?,
+            active_gates: str_set(req(v, "active_gates")?)?,
+            urgency_adjustments: ints_back(req(v, "urgency_adjustments")?)?,
+            node_selected_counts: ints_back(req(v, "node_selected_counts")?)?,
+            node_terminal_counts: ints_back(req(v, "node_terminal_counts")?)?,
+            node_last_tick: ints_back(req(v, "node_last_tick")?)?,
+            repeat_selected_counts: ints_back(req(v, "repeat_selected_counts")?)?,
+            repeat_terminal_counts: ints_back(req(v, "repeat_terminal_counts")?)?,
+            repeat_last_tick: ints_back(req(v, "repeat_last_tick")?)?,
+            seen_event_types: str_set(req(v, "seen_event_types")?)?,
+            event_last_tick: ints_back(req(v, "event_last_tick")?)?,
+            processed_edge_keys: str_set(req(v, "processed_edge_keys")?)?,
+            terminal_outcome: opt_str(v, "terminal_outcome")?,
+        })
     }
 }

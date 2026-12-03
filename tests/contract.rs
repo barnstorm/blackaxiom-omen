@@ -3,7 +3,7 @@
 
 use nexus::ownership::family;
 use nexus::provider::ProjectionPage;
-use nexus::{cap, Advance, Composition, Cursor, Event, Frontier, Intent, NarrativeRunner, Observer, Provider, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
+use nexus::{cap, Advance, Checkpoint, Composition, Cursor, Event, Frontier, Intent, NarrativeRunner, Observer, Provider, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
 use omen::domain::{DomainConfig, OmenDomain};
 use omen::nexus_world::ProviderView;
 use omen::{scenario, WorldView};
@@ -95,8 +95,12 @@ fn a_domain_reads_any_nexus_provider_and_declares_family_scopes_without_unbacked
         assert!(desc.authority_scopes.contains(&s.to_string()), "{s} missing from {:?}", desc.authority_scopes);
     }
     assert!(desc.authority_scopes.iter().all(|s| !s.starts_with("omen:")));
+    // Advertised because something is behind it: the domain speaks `nexus::Checkpoint`, export and restore
+    // (`tests/restore.rs`).
     assert!(desc.has(cap::CHECKPOINT_EXPORT));
-    assert!(!desc.has(cap::CHECKPOINT_RESTORE), "nothing is behind restore, so it is not advertised");
+    assert!(desc.has(cap::CHECKPOINT_RESTORE), "the domain restores what it exports, so restore is advertised");
+    assert_eq!(Checkpoint::export_checkpoint(&dom).unwrap(), dom.export_checkpoint());
+    assert_eq!(Checkpoint::state_hash(&dom), dom.state_hash());
 }
 
 #[test]
