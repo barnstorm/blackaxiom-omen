@@ -3,7 +3,7 @@
 
 use nexus::{ErrorCode, Intent, Observer, Value};
 use omen::logic::{is_statically_contradictory, CondExpr, TriBool};
-use omen::provider::{ProviderWorldEvent, ReferenceNarrativeWorld, WorldView};
+use omen::provider::{ReferenceNarrativeWorld, WorldView};
 use omen::scenario;
 use omen::{
     CandidateStatus, ConstraintDef, ContentPack, ControlPolicy, DomainConfig,

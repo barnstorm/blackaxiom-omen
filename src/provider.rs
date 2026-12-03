@@ -1,15 +1,8 @@
 //! Read-only world view contract and standalone `ReferenceNarrativeWorld` (spec 3, 20, AT-44).
 
-use nexus::{Tick, Value};
+use nexus::provider::PUBLIC_POLICY;
+use nexus::{Event, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderWorldEvent {
-    pub sequence: u64,
-    pub tick: Tick,
-    pub event_type: String,
-    pub payload: Value,
-}
 
 /// Read-only world provider view consumed by OMEN predicates and role resolution (spec 20, AT-41).
 ///
@@ -33,7 +26,8 @@ pub trait WorldView {
     fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64>;
     fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool>;
     fn fact(&self, key: &str) -> Option<Value>;
-    fn events_since(&self, after_cursor: u64) -> Vec<ProviderWorldEvent>;
+    /// The world's committed events after `after_cursor`, as NEXUS events: one type for every part (rule 2).
+    fn events_since(&self, after_cursor: u64) -> Vec<Event>;
 }
 
 #[derive(Clone, Debug)]
@@ -56,7 +50,7 @@ pub struct ReferenceNarrativeWorld {
     pub relationships: BTreeMap<(String, String, String), i64>,
     pub beliefs: BTreeMap<(String, String), bool>,
     pub facts: BTreeMap<String, Value>,
-    pub events: Vec<ProviderWorldEvent>,
+    pub events: Vec<Event>,
     next_seq: u64,
     /// Optional fault injection: skip this sequence to test AT-33 history gap detection.
     pub inject_gap_at: Option<u64>,
@@ -129,7 +123,20 @@ impl ReferenceNarrativeWorld {
         }
         self.next_seq = seq + 1;
         self.revision += 1;
-        self.events.push(ProviderWorldEvent { sequence: seq, tick: self.tick, event_type: event_type.into(), payload });
+        self.events.push(Event {
+            event_id: format!("{}:event:{seq}", self.world_id),
+            source: self.world_id.clone(),
+            sequence: seq,
+            tick: self.tick,
+            event_type: event_type.into(),
+            actor_id: None,
+            subject_ids: Vec::new(),
+            payload,
+            cause_event_ids: Vec::new(),
+            correlation_id: None,
+            visibility: PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
         seq
     }
 
@@ -172,7 +179,7 @@ impl WorldView for ReferenceNarrativeWorld {
     fn fact(&self, key: &str) -> Option<Value> {
         self.facts.get(key).cloned()
     }
-    fn events_since(&self, after_cursor: u64) -> Vec<ProviderWorldEvent> {
+    fn events_since(&self, after_cursor: u64) -> Vec<Event> {
         self.events.iter().filter(|e| e.sequence > after_cursor).cloned().collect()
     }
 }

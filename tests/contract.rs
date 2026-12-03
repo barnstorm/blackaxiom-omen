@@ -9,6 +9,10 @@ use omen::nexus_world::ProviderView;
 use omen::{scenario, WorldView};
 use std::collections::BTreeSet;
 
+fn s(x: &str) -> Value {
+    x.into()
+}
+
 struct TinyWorld {
     tick: Tick,
     rev: u64,
@@ -137,3 +141,28 @@ fn a_submitted_intent_is_an_input_the_domain_accepts() {
     assert_eq!(Provider::submit(&mut dom, &bad).unwrap_err().code, nexus::ErrorCode::UnknownReference);
     assert_eq!(NarrativeRunner::submit_narrative_input(&mut dom, "op:3", "core:resume_instance", Value::map([("instance_id", inst.into())])).unwrap().status, Status::Completed);
 }
+
+#[test]
+fn one_event_type_the_domain_reads_the_worlds_nexus_events_unchanged() {
+    // Rule 2: OMEN had its own ProviderWorldEvent and copied each NEXUS event into it with injected keys. The
+    // domain now reads nexus::Event as the world gives it; the reference world emits nexus::Events with their
+    // identity (event id, source journal, sequence) as NEXUS 10 asks.
+    let mut w = TinyWorld::new();
+    w.emit("example:report_found", "individual:1");
+    let view = ProviderView::new(&w, Observer::unrestricted("test"));
+    let evs = view.events_since(0);
+    assert_eq!(evs, vec![w.events[0].clone()], "passed through, nothing added");
+    assert!(view.events_since(1).is_empty());
+
+    let mut r = omen::provider::ReferenceNarrativeWorld::new("ref:world");
+    let seq = r.emit_event("example:review_requested", Value::map([("place", s("place:square"))]));
+    let ev = &r.events[0];
+    assert_eq!((ev.sequence, seq), (1, 1));
+    assert_eq!(ev.event_id, "ref:world:event:1");
+    assert_eq!(ev.source, "ref:world");
+    assert_eq!(ev.event_type, "example:review_requested");
+    assert_eq!(ev.visibility, nexus::provider::PUBLIC_POLICY);
+    assert_eq!(ev.payload.get("place").and_then(Value::as_str), Some("place:square"));
+    assert_eq!(WorldView::events_since(&r, 0), vec![ev.clone()]);
+}
+

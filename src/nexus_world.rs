@@ -4,7 +4,7 @@
 //! given to a domain through `ProviderView`, which answers the domain's `WorldView` questions with the
 //! shared query shapes (`nexus::SharedQuery`). This module links only NEXUS.
 
-use crate::provider::{ProviderWorldEvent, WorldView};
+use crate::provider::WorldView;
 use nexus::{json, Observer, Provider, Receipt, Result, SharedQuery, Tick, Value};
 use std::collections::BTreeSet;
 
@@ -82,18 +82,9 @@ impl WorldView for ProviderView<'_> {
         self.one(SharedQuery::WorldFact { predicate: key.into(), subject: None })?.get("value").cloned()
     }
 
-    fn events_since(&self, after_cursor: u64) -> Vec<ProviderWorldEvent> {
-        let Ok(page) = self.provider.read_events(after_cursor, 4096, &self.observer) else { return Vec::new() };
-        page.events
-            .iter()
-            .map(|e| {
-                let mut payload = e.payload.as_map().cloned().unwrap_or_default();
-                payload.insert("subjects".into(), Value::List(e.subject_ids.iter().map(|s| s.as_str().into()).collect()));
-                payload.insert("actor".into(), e.actor_id.as_deref().map_or(Value::Null, Value::from));
-                payload.insert("event_id".into(), e.event_id.as_str().into());
-                ProviderWorldEvent { sequence: e.sequence, tick: e.tick, event_type: e.event_type.clone(), payload: Value::Map(payload) }
-            })
-            .collect()
+    fn events_since(&self, after_cursor: u64) -> Vec<nexus::Event> {
+        // The world's events as the observer may read them, unchanged: one event type (rule 2).
+        self.provider.read_events(after_cursor, 4096, &self.observer).map(|page| page.events).unwrap_or_default()
     }
 }
 
