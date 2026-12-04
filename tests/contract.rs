@@ -64,8 +64,9 @@ impl Provider for TinyWorld {
         };
         Ok(ProjectionPage { frontier: self.frontier(), items })
     }
-    fn read_events(&self, after: Cursor, limit: usize, o: &Observer) -> Result<nexus::provider::EventPage> {
-        let events = self.events.iter().filter(|e| e.sequence > after).take(limit).filter(|e| o.may_read(&e.visibility)).cloned().collect();
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
+        let events = self.events.iter().filter(|e| e.sequence > after && through.map_or(true, |t| e.sequence <= t)).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e)).cloned().collect();
         Ok(nexus::provider::EventPage { events, next_cursor: self.events.len() as u64, frontier: self.frontier() })
     }
 }
@@ -132,7 +133,7 @@ fn narrative_runner_runs_an_epoch_over_the_contract_without_advancing_world_time
 fn a_submitted_intent_is_an_input_the_domain_accepts() {
     let mut dom = OmenDomain::create_domain(DomainConfig::new("d3", "tiny:world", 1), scenario::inquiry_pack(), &caps()).unwrap();
     let inst = dom.instantiate_graph("example:inquiry", Default::default(), "cmd:1").unwrap();
-    let suspend = Intent { operation_id: "op:1".into(), issuer_id: "host".into(), actor_ref: None, action_type: "core:suspend_instance".into(), schema_version: 1, effective_tick: None, expected_revision: None, execution_epoch: None, parameters: Value::map([("instance_id", inst.clone().into())]) };
+    let suspend = Intent { operation_id: "op:1".into(), issuer_id: "host".into(), actor_ref: None, action_type: "core:suspend_instance".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::map([("instance_id", inst.clone().into())]) };
     let r = Provider::submit(&mut dom, &suspend).unwrap();
     assert_eq!(r.operation_id, "op:1");
     assert!(matches!(r.status, Status::Completed | Status::Accepted), "the input was applied, not dropped: {r:?}");

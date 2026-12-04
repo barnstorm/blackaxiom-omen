@@ -51,7 +51,7 @@ fn the_same_input_reaches_the_domain_through_an_intent_and_through_the_narrative
         action_type: INSTANTIATE.into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::map([("graph_id", "example:inquiry".into()), ("context", Value::map([("reviewer_id", "person:reviewer".into())]))]),
     };

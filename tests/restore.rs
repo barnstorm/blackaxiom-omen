@@ -72,8 +72,11 @@ fn a_restored_domain_is_the_saved_one_and_its_next_epoch_is_the_originals() {
     assert_eq!(Provider::get_frontier(&b, "omen").unwrap(), Provider::get_frontier(&a, "omen").unwrap());
     let host = Observer::unrestricted("host");
     assert_eq!(b.read_history(0, 1000, &host).unwrap(), a.read_history(0, 1000, &host).unwrap());
-    assert_eq!(Provider::read_events(&b, head - 2, 10, &host).unwrap(), Provider::read_events(&a, head - 2, 10, &host).unwrap());
-    assert_eq!(Provider::read_events(&b, head, 10, &host).unwrap().events.len(), 0, "reading from the saved head is an empty page, not a panic");
+    assert_eq!(
+        Provider::read_events(&b, nexus::journal::NARRATIVE, head - 2, None, &nexus::EventFilter::any(), &host, 10).unwrap(),
+        Provider::read_events(&a, nexus::journal::NARRATIVE, head - 2, None, &nexus::EventFilter::any(), &host, 10).unwrap()
+    );
+    assert_eq!(Provider::read_events(&b, nexus::journal::NARRATIVE, head, None, &nexus::EventFilter::any(), &host, 10).unwrap().events.len(), 0, "reading from the saved head is an empty page, not a panic");
     assert!(b.has_decision_point(), "the receiver's decision point is its own: a host sets it again after a load");
 
     // The next epoch: the same inputs and the same world, and the restored domain does what the original does, to

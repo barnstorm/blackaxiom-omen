@@ -1901,14 +1901,19 @@ impl nexus::Provider for OmenDomain {
         Ok(nexus::provider::ProjectionPage { frontier: f, items: vec![self.canonical_state()] })
     }
 
-    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &Observer) -> Result<nexus::provider::EventPage> {
-        let head = self.next_event_seq - 1;
-        if after > head {
-            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} beyond head {head}")));
+    /// The narrative journal (NEXUS §10), read through the contract (NEXUS §8).
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        if scope != nexus::journal::NARRATIVE {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("the domain keeps the {} journal, not {scope}", nexus::journal::NARRATIVE)));
         }
-        let slice = &self.journal[after as usize..];
-        let slice = &slice[..slice.len().min(limit)];
-        let next_cursor = after + slice.len() as u64;
+        let head = self.next_event_seq - 1;
+        let through = through.unwrap_or(head);
+        if after > head || through > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
+        }
+        let end = through.min(after.saturating_add(limit as u64));
+        let slice = &self.journal[after as usize..end as usize];
+        let next_cursor = end;
         let source = format!("omen:{}", self.cfg.domain_id);
         let events = slice
             .iter()
@@ -1927,6 +1932,7 @@ impl nexus::Provider for OmenDomain {
                 visibility: e.visibility.clone(),
                 schema_version: 1,
             })
+            .filter(|e| filter.matches(e))
             .collect();
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("omen")? })
     }

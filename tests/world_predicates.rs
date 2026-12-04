@@ -55,8 +55,9 @@ impl Provider for Registry {
         };
         Ok(ProjectionPage { frontier: self.frontier(), items })
     }
-    fn read_events(&self, after: nexus::Cursor, _limit: usize, _o: &Observer) -> nexus::Result<nexus::provider::EventPage> {
-        Ok(nexus::provider::EventPage { events: Vec::new(), next_cursor: after, frontier: self.frontier() })
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, _filter: &nexus::EventFilter, _o: &Observer, _limit: usize) -> nexus::Result<nexus::provider::EventPage> {
+        assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
+        Ok(nexus::provider::EventPage { events: Vec::new(), next_cursor: through.unwrap_or(after), frontier: self.frontier() })
     }
 }
 

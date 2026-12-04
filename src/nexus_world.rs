@@ -84,7 +84,8 @@ impl WorldView for ProviderView<'_> {
 
     fn events_since(&self, after_cursor: u64) -> Vec<nexus::Event> {
         // The world's events as the observer may read them, unchanged: one event type (rule 2).
-        self.provider.read_events(after_cursor, 4096, &self.observer).map(|page| page.events).unwrap_or_default()
+        // The world's journal through the contract (NEXUS §8): the whole range after the cursor that one page may hold.
+        self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, 4096).map(|page| page.events).unwrap_or_default()
     }
 }
 
