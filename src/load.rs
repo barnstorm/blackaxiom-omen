@@ -43,6 +43,19 @@ pub fn content_pack_checked(v: &Value, vocabulary: &nexus::Vocabulary) -> Result
 
 /// Parses a declarative JSON graph document into an `omen::GraphDef` (S-02, S-09, S-11).
 pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
+    // A graph keeps its parts by id, so a second part with the same id would silently replace the first (a node
+    // bound to the wrong entity, say). Refuse it here, while both are still visible (found in the sme main-tree
+    // review, 2026-12-05).
+    for part in ["roles", "nodes", "edges", "constraints", "obligations"] {
+        let mut seen = std::collections::BTreeSet::new();
+        for x in v.get(part).and_then(Value::as_list).into_iter().flatten() {
+            if let Some(id) = x.get("id").and_then(Value::as_str) {
+                if !seen.insert(id) {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: two {part} have the id {id}")));
+                }
+            }
+        }
+    }
     let ver = v.get("version").and_then(Value::as_int).unwrap_or(1) as u32;
     let mut g = GraphDef::new(graph_id, ver);
     if let Some(arcs) = v.get("arcs").and_then(Value::as_list) {

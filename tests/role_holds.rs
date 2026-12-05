@@ -118,3 +118,24 @@ fn a_hold_is_content_and_a_hold_that_refuses_nothing_is_not_accepted() {
     let none = omen::load::parse_graph_def("example:g", &role("null")).unwrap();
     assert_eq!(none.roles["example:r"].hold, None);
 }
+
+// A graph keeps its parts by id, and the add_* are map inserts: a second part with an existing id would
+// silently replace the first (a node bound to the wrong entity, say). The loader refuses the duplicate while
+// both are still visible (found in the sme main-tree review, 2026-12-05; vision had no check).
+#[test]
+fn a_graph_refuses_two_parts_with_the_same_id() {
+    let two_nodes = r#"{"nodes":[{"id":"example:n"},{"id":"example:n"}]}"#;
+    let e = omen::load::parse_graph_def("example:g", &json::parse(two_nodes).unwrap()).unwrap_err();
+    assert_eq!(e.code, nexus::ErrorCode::InvalidSchema);
+    assert!(e.message.contains("example:g") && e.message.contains("two nodes") && e.message.contains("example:n"), "{}", e.message);
+    let dup_role = r#"{"roles":[{"id":"example:w","entity":"individual"},{"id":"example:w","entity":"individual"}]}"#;
+    let e = omen::load::parse_graph_def("example:g", &json::parse(dup_role).unwrap()).unwrap_err();
+    assert_eq!(e.code, nexus::ErrorCode::InvalidSchema);
+    assert!(e.message.contains("two roles"), "{}", e.message);
+    let distinct = r#"{"nodes":[{"id":"example:n"},{"id":"example:m"}],"edges":[{"id":"example:e1","source":"example:n","target":"example:m","kind":"requires"}]}"#;
+    assert!(omen::load::parse_graph_def("example:g", &json::parse(distinct).unwrap()).is_ok(), "distinct ids load");
+    let dup_edge = r#"{"nodes":[{"id":"example:n"},{"id":"example:m"}],"edges":[{"id":"example:e","source":"example:n","target":"example:m","kind":"requires"},{"id":"example:e","source":"example:m","target":"example:n","kind":"requires"}]}"#;
+    let e = omen::load::parse_graph_def("example:g", &json::parse(dup_edge).unwrap()).unwrap_err();
+    assert_eq!(e.code, nexus::ErrorCode::InvalidSchema);
+    assert!(e.message.contains("two edges"), "{}", e.message);
+}
