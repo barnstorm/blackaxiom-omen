@@ -23,7 +23,7 @@ pub use domain::{
     ValidationReport,
 };
 pub use decision::{DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
-pub use logic::{CondExpr, EvalResult, TriBool};
+pub use logic::{CondExpr, EvalResult, EventScope, TriBool};
 pub use nexus_world::ProviderView;
 pub use provider::{ReferenceNarrativeWorld, WorldView};
 pub use schema::{
@@ -33,7 +33,7 @@ pub use schema::{
 };
 pub use state::{
     AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
-    InstanceStatus, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
+    InstanceStatus, MatchedEvent, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
     OccurrenceStatus, RequestStatus,
 };
 pub use vocabulary::{builtin_vocabulary, InputType, JournalEventType};

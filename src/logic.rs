@@ -58,6 +58,18 @@ impl TriBool {
     }
 }
 
+/// Consumption/matching scope for contextual event conditions (spec 9.3, OM-03.T1–T2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EventScope {
+    /// Any matching event in the world stream.
+    #[default]
+    Global,
+    /// Only events whose subject/actor/payload matches this instance's bound context entities or instance id.
+    Instance,
+    /// Only events whose subject/actor/payload matches the entity bound to `role_id` in this instance.
+    Role,
+}
+
 /// Typed condition expression tree. Arbitrary text is never executed as code (spec 9.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CondExpr {
@@ -71,6 +83,13 @@ pub enum CondExpr {
     ObserverKnows { observer_role: String, fact_id: String },
     WorldFactEquals { key: String, value: Value },
     EventOccurred { event_type: String },
+    /// Contextual event predicate with global, instance, or role scope and optional payload equality checks (spec 9.3, OM-03.T1).
+    EventMatched {
+        event_type: String,
+        scope: EventScope,
+        role_id: Option<String>,
+        payload_equals: BTreeMap<String, Value>,
+    },
     /// A world event of this type was seen within the last `ticks` ticks (0: at the current world tick). The
     /// time-window predicate a recurring node needs: "a hanging this week", not "a hanging ever" (spec 9.2, 10).
     EventWithin { event_type: String, ticks: Tick },
@@ -191,6 +210,72 @@ fn eval_rec(
         CondExpr::EventOccurred { event_type } => {
             let v = if inst.seen_event_types.contains(event_type) { TriBool::True } else { TriBool::False };
             leaves.push(LeafTrace { predicate: format!("event({event_type})"), value: v, reason: format!("event seen = {}", v.as_str()) });
+            v
+        }
+        CondExpr::EventMatched { event_type, scope, role_id, payload_equals } => {
+            let payload_ok = |ev: &crate::state::MatchedEvent| -> bool {
+                payload_equals.iter().all(|(k, expected)| ev.payload.get(k) == Some(expected))
+            };
+            let mentions = |ev: &crate::state::MatchedEvent, entity: &str| -> bool {
+                ev.actor_id.as_deref() == Some(entity)
+                    || ev.subject_ids.iter().any(|s| s == entity)
+                    || ["subject", "actor", "target", "entity"]
+                        .iter()
+                        .any(|k| ev.payload.get(k).and_then(Value::as_str) == Some(entity))
+            };
+            let v = match scope {
+                EventScope::Global => {
+                    let hit = inst
+                        .matched_events
+                        .iter()
+                        .any(|ev| ev.event_type == *event_type && payload_ok(ev))
+                        || (payload_equals.is_empty() && inst.seen_event_types.contains(event_type));
+                    if hit { TriBool::True } else { TriBool::False }
+                }
+                EventScope::Instance => {
+                    let mut targets: Vec<&str> = vec![inst.instance_id.as_str()];
+                    for cv in inst.context.values() {
+                        if let Some(s) = cv.as_str() {
+                            targets.push(s);
+                        }
+                    }
+                    let hit = inst.matched_events.iter().any(|ev| {
+                        ev.event_type == *event_type
+                            && payload_ok(ev)
+                            && targets.iter().any(|t| mentions(ev, t))
+                    });
+                    if hit { TriBool::True } else { TriBool::False }
+                }
+                EventScope::Role => {
+                    let ents: Option<Vec<&str>> = role_id.as_deref().and_then(|rid| {
+                        bindings
+                            .get(rid)
+                            .map(|v| v.iter().map(String::as_str).collect::<Vec<_>>())
+                            .or_else(|| {
+                                inst.bindings
+                                    .get(rid)
+                                    .map(|b| b.entities.iter().map(String::as_str).collect::<Vec<_>>())
+                            })
+                    });
+                    match ents {
+                        None => TriBool::Unknown,
+                        Some(list) if list.is_empty() => TriBool::Unknown,
+                        Some(list) => {
+                            let hit = inst.matched_events.iter().any(|ev| {
+                                ev.event_type == *event_type
+                                    && payload_ok(ev)
+                                    && list.iter().any(|e| mentions(ev, e))
+                            });
+                            if hit { TriBool::True } else { TriBool::False }
+                        }
+                    }
+                }
+            };
+            leaves.push(LeafTrace {
+                predicate: format!("event_matched({event_type},{scope:?},{role_id:?})"),
+                value: v,
+                reason: format!("contextual event match = {}", v.as_str()),
+            });
             v
         }
         CondExpr::NodeOutcomeIs { node_id, outcome_id } => {

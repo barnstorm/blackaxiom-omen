@@ -10,7 +10,7 @@ use crate::schema::{
 };
 use crate::state::{
     AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
-    InstanceStatus, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
+    InstanceStatus, MatchedEvent, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
     OccurrenceStatus, RequestStatus,
 };
 use crate::vocabulary::{InputType, JournalEventType, DISCLOSE, PLACE_HOLD, PUBLIC_POLICY, RELEASE_HOLD};
@@ -765,6 +765,16 @@ impl OmenDomain {
             for ev in &world_events {
                 inst.seen_event_types.insert(ev.event_type.clone());
                 inst.event_last_tick.insert(ev.event_type.clone(), ev.tick);
+                if !inst.status.is_terminal() && !inst.matched_events.iter().any(|m| m.event_id == ev.event_id) {
+                    inst.matched_events.push(MatchedEvent {
+                        event_id: ev.event_id.clone(),
+                        event_type: ev.event_type.clone(),
+                        tick: ev.tick,
+                        actor_id: ev.actor_id.clone(),
+                        subject_ids: ev.subject_ids.clone(),
+                        payload: ev.payload.clone(),
+                    });
+                }
             }
         }
 

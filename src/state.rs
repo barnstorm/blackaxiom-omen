@@ -291,6 +291,17 @@ pub struct DisclosureRecord {
     pub ack_tick: Tick,
 }
 
+/// Recorded committed world event matched/delivered to an instance, persisted across checkpoints (spec 9.3, OM-03.T1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchedEvent {
+    pub event_id: String,
+    pub event_type: String,
+    pub tick: Tick,
+    pub actor_id: Option<String>,
+    pub subject_ids: Vec<String>,
+    pub payload: Value,
+}
+
 /// Monotonically sequenced narrative journal event with causal references (spec 23).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NarrativeEvent {
@@ -331,6 +342,8 @@ pub struct GraphInstance {
     pub seen_event_types: BTreeSet<String>,
     /// The latest tick each world event type was seen at, for time-windowed conditions (`EventWithin`).
     pub event_last_tick: BTreeMap<String, Tick>,
+    /// Contextual matched world event records delivered to this instance (spec 9.3, OM-03.T1).
+    pub matched_events: Vec<MatchedEvent>,
     pub processed_edge_keys: BTreeSet<String>,
     pub terminal_outcome: Option<String>,
 }
@@ -357,6 +370,7 @@ impl GraphInstance {
             repeat_last_tick: BTreeMap::new(),
             seen_event_types: BTreeSet::new(),
             event_last_tick: BTreeMap::new(),
+            matched_events: Vec::new(),
             processed_edge_keys: BTreeSet::new(),
             terminal_outcome: None,
         }
@@ -627,6 +641,30 @@ impl DisclosureRecord {
     }
 }
 
+impl MatchedEvent {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("event_id", self.event_id.as_str().into()),
+            ("event_type", self.event_type.as_str().into()),
+            ("tick", self.tick.into()),
+            ("actor_id", self.actor_id.as_deref().map_or(Value::Null, Value::from)),
+            ("subject_ids", strs(self.subject_ids.iter().cloned())),
+            ("payload", self.payload.clone()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(MatchedEvent {
+            event_id: req_str(v, "event_id")?,
+            event_type: req_str(v, "event_type")?,
+            tick: req_int(v, "tick")?,
+            actor_id: opt_str(v, "actor_id")?,
+            subject_ids: str_list(req(v, "subject_ids")?)?,
+            payload: req(v, "payload")?.clone(),
+        })
+    }
+}
+
 impl NarrativeEvent {
     pub fn to_value(&self) -> Value {
         Value::map([
@@ -663,7 +701,7 @@ impl GraphInstance {
     /// The instance with every field: what a checkpoint keeps (spec 7.2, 27.1) and what the canonical state is
     /// made of.
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut val = Value::map([
             ("id", self.instance_id.as_str().into()),
             ("graph_id", self.graph_id.as_str().into()),
             ("status", self.status.as_str().into()),
@@ -685,7 +723,13 @@ impl GraphInstance {
             ("event_last_tick", ints(&self.event_last_tick)),
             ("processed_edge_keys", strs(self.processed_edge_keys.iter().cloned())),
             ("terminal_outcome", self.terminal_outcome.as_deref().map_or(Value::Null, Value::from)),
-        ])
+        ]);
+        if !self.matched_events.is_empty() {
+            if let Value::Map(m) = &mut val {
+                m.insert("matched_events".into(), Value::List(self.matched_events.iter().map(MatchedEvent::to_value).collect()));
+            }
+        }
+        val
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -716,6 +760,10 @@ impl GraphInstance {
             repeat_last_tick: ints_back(req(v, "repeat_last_tick")?)?,
             seen_event_types: str_set(req(v, "seen_event_types")?)?,
             event_last_tick: ints_back(req(v, "event_last_tick")?)?,
+            matched_events: match v.get("matched_events") {
+                None => Vec::new(),
+                Some(_) => records(v, "matched_events", MatchedEvent::from_value)?,
+            },
             processed_edge_keys: str_set(req(v, "processed_edge_keys")?)?,
             terminal_outcome: opt_str(v, "terminal_outcome")?,
         })

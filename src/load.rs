@@ -1,7 +1,7 @@
 //! Loading OMEN content from declarative data: a graph document (the authoring tool's JSON form) into a `GraphDef`,
 //! and a whole content pack, so a host can run graphs without the authoring tool (spec 6, S-02, S-09, S-11).
 
-use crate::logic::{CondExpr, TriBool};
+use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
     ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, GraphTrigger,
     NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
@@ -338,7 +338,18 @@ pub fn parse_cond(v: &Value) -> Result<CondExpr> {
             min_value: nexus::message::req_int(v, "value")?,
         }),
         "fact_equals" => Ok(CondExpr::WorldFactEquals { key: nexus::message::req_str(v, "key")?, value: nexus::message::req(v, "value")?.clone() }),
-        "event_occurred" => Ok(CondExpr::EventOccurred { event_type: nexus::message::req_str(v, "event_type")? }),
+        "event_occurred" => {
+            let event_type = nexus::message::req_str(v, "event_type")?;
+            if v.get("scope").is_some() || v.get("role_id").is_some() || v.get("payload_equals").is_some() {
+                parse_event_matched(v, event_type)
+            } else {
+                Ok(CondExpr::EventOccurred { event_type })
+            }
+        }
+        "event_matched" | "event_about_role" => {
+            let event_type = nexus::message::req_str(v, "event_type")?;
+            parse_event_matched(v, event_type)
+        }
         "event_within" => Ok(CondExpr::EventWithin { event_type: nexus::message::req_str(v, "event_type")?, ticks: nexus::message::req_int(v, "ticks")? }),
         "attr_equals" => Ok(CondExpr::EntityAttrEquals { role: nexus::message::req_str(v, "role")?, key: nexus::message::req_str(v, "key")?, value: nexus::message::req(v, "value")?.clone() }),
         "outcome_is" => Ok(CondExpr::NodeOutcomeIs { node_id: nexus::message::req_str(v, "node")?, outcome_id: nexus::message::req_str(v, "outcome")? }),
@@ -352,6 +363,27 @@ pub fn parse_cond(v: &Value) -> Result<CondExpr> {
         "request_result_is" => Ok(CondExpr::RequestResultIs { expected: nexus::message::req_str(v, "value")? }),
         other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown condition op {other:?}"))),
     }
+}
+
+fn parse_event_matched(v: &Value, event_type: String) -> Result<CondExpr> {
+    let role_id = v
+        .get("role_id")
+        .or_else(|| v.get("role"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let default_scope = if role_id.is_some() { "role" } else { "global" };
+    let scope = match v.get("scope").and_then(Value::as_str).unwrap_or(default_scope) {
+        "global" => EventScope::Global,
+        "instance" => EventScope::Instance,
+        "role" => EventScope::Role,
+        other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown event scope {other:?}"))),
+    };
+    let payload_equals = v
+        .get("payload_equals")
+        .and_then(Value::as_map)
+        .cloned()
+        .unwrap_or_default();
+    Ok(CondExpr::EventMatched { event_type, scope, role_id, payload_equals })
 }
 
 fn obligation_status(v: &Value) -> Result<ObligationStatus> {

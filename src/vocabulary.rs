@@ -313,7 +313,9 @@ impl Uses {
             CondExpr::RelationshipAtLeast { dimension, .. } => self.name(SymbolKind::Relationship, dimension),
             CondExpr::ObserverKnows { fact_id, .. } => self.name(SymbolKind::Predicate, fact_id),
             CondExpr::WorldFactEquals { key, .. } => self.name(SymbolKind::Predicate, key),
-            CondExpr::EventOccurred { event_type } | CondExpr::EventWithin { event_type, .. } => self.name(SymbolKind::Event, event_type),
+            CondExpr::EventOccurred { event_type }
+            | CondExpr::EventMatched { event_type, .. }
+            | CondExpr::EventWithin { event_type, .. } => self.name(SymbolKind::Event, event_type),
             CondExpr::Lit(_)
             | CondExpr::EntityAvailable { .. }
             | CondExpr::NodeOutcomeIs { .. }
