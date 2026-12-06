@@ -152,6 +152,16 @@ impl ReferenceNarrativeWorld {
     }
 
     pub fn emit_event(&mut self, event_type: &str, payload: Value) -> u64 {
+        self.emit_event_with(event_type, None, Vec::new(), payload)
+    }
+
+    pub fn emit_event_with(
+        &mut self,
+        event_type: &str,
+        actor_id: Option<&str>,
+        subject_ids: Vec<String>,
+        payload: Value,
+    ) -> u64 {
         let mut seq = self.next_seq;
         if self.inject_gap_at == Some(seq) {
             seq += 1;
@@ -165,8 +175,8 @@ impl ReferenceNarrativeWorld {
             sequence: seq,
             tick: self.tick,
             event_type: event_type.into(),
-            actor_id: None,
-            subject_ids: Vec::new(),
+            actor_id: actor_id.map(str::to_string),
+            subject_ids,
             payload,
             cause_event_ids: Vec::new(),
             correlation_id: None,

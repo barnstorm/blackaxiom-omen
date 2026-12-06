@@ -410,6 +410,16 @@ impl GraphDef {
             uses.condition(&c.condition);
             out.append(&mut uses.found);
         }
+        for t in &self.activation_triggers {
+            let mut uses = Uses::at(format!("{graph}/activation_triggers/{}", t.id));
+            if let Some(et) = &t.event_type {
+                uses.name(SymbolKind::Event, et);
+            }
+            if let Some(cond) = &t.condition {
+                uses.condition(cond);
+            }
+            out.append(&mut uses.found);
+        }
         out
     }
 }

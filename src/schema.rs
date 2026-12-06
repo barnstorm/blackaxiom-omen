@@ -258,6 +258,23 @@ pub struct OutcomeGroupDef {
     pub member_outcomes: Vec<(String, String)>, // (node_id, outcome_id)
 }
 
+/// Declarative graph-level activation trigger (OM-01.T1–T3; spec 7.2, 9.3, 12.1).
+/// Evaluates committed world events or conditions to instantiate a graph with extracted context bindings,
+/// subject to eligibility, role constraints, deduplication, repeat policy, cooldown, priority, and budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphTrigger {
+    pub id: String,
+    pub event_type: Option<String>,
+    pub condition: Option<CondExpr>,
+    /// Context key -> source in the triggering event: `"$subject"`, `"$actor"`, `"$event_id"`, or a payload field name.
+    pub context_map: BTreeMap<String, String>,
+    pub max_instances: Option<u32>,
+    pub cooldown_ticks: Tick,
+    /// Context keys forming the deduplication / repeat / cooldown key.
+    pub dedup_key: Vec<String>,
+    pub priority: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct GraphDef {
     pub id: String,
@@ -271,6 +288,7 @@ pub struct GraphDef {
     pub outcome_groups: Vec<OutcomeGroupDef>,
     pub default_policy: ControlPolicy,
     pub completion_condition: CondExpr,
+    pub activation_triggers: Vec<GraphTrigger>,
 }
 
 impl GraphDef {
@@ -287,6 +305,7 @@ impl GraphDef {
             outcome_groups: Vec::new(),
             default_policy: ControlPolicy::Hybrid,
             completion_condition: CondExpr::AllObligationsDisposed,
+            activation_triggers: Vec::new(),
         }
     }
 
@@ -340,12 +359,18 @@ impl ContentPack {
         for (gid, g) in &self.graphs {
             let nodes: Vec<Value> = g.nodes.keys().map(|k| k.as_str().into()).collect();
             let edges: Vec<Value> = g.edges.iter().map(|e| e.id.as_str().into()).collect();
-            g_list.push(Value::map([
-                ("id", gid.as_str().into()),
-                ("version", (g.version as i64).into()),
-                ("nodes", Value::List(nodes)),
-                ("edges", Value::List(edges)),
-            ]));
+            let mut gm = BTreeMap::new();
+            gm.insert("id".into(), gid.as_str().into());
+            gm.insert("version".into(), (g.version as i64).into());
+            gm.insert("nodes".into(), Value::List(nodes));
+            gm.insert("edges".into(), Value::List(edges));
+            if !g.activation_triggers.is_empty() {
+                gm.insert(
+                    "activation_triggers".into(),
+                    Value::List(g.activation_triggers.iter().map(|t| t.id.as_str().into()).collect()),
+                );
+            }
+            g_list.push(Value::Map(gm));
         }
         let v = Value::map([
             ("pack_id", self.pack_id.as_str().into()),

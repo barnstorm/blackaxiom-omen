@@ -18,8 +18,8 @@ pub mod state;
 pub mod vocabulary;
 
 pub use domain::{
-    CandidateExplanation, CandidateStatus, DomainConfig, EpochResult, OmenDomain,
-    ReachabilityClass, ReachabilityReport, SelectionExplanation, ValidationDiagnostic,
+    ActivationDecision, CandidateExplanation, CandidateStatus, DomainConfig, EpochResult,
+    OmenDomain, ReachabilityClass, ReachabilityReport, SelectionExplanation, ValidationDiagnostic,
     ValidationReport,
 };
 pub use decision::{DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
@@ -28,8 +28,8 @@ pub use nexus_world::ProviderView;
 pub use provider::{ReferenceNarrativeWorld, WorldView};
 pub use schema::{
     ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef,
-    NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
-    RoleDef, RoleMode,
+    GraphTrigger, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef,
+    RepeatPolicy, RepeatScope, RoleDef, RoleMode,
 };
 pub use state::{
     AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,

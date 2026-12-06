@@ -3,8 +3,9 @@
 
 use crate::logic::{CondExpr, TriBool};
 use crate::schema::{
-    ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, NarrativeEffect, NodeDef,
-    NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, RoleDef, RoleMode,
+    ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, GraphTrigger,
+    NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
+    RoleDef, RoleMode,
 };
 use crate::state::ObligationStatus;
 use nexus::{ErrorCode, NexusError, Result, Value};
@@ -46,7 +47,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     // A graph keeps its parts by id, so a second part with the same id would silently replace the first (a node
     // bound to the wrong entity, say). Refuse it here, while both are still visible (found in the sme main-tree
     // review, 2026-12-05).
-    for part in ["roles", "nodes", "edges", "constraints", "obligations"] {
+    for part in ["roles", "nodes", "edges", "constraints", "obligations", "activation_triggers"] {
         let mut seen = std::collections::BTreeSet::new();
         for x in v.get(part).and_then(Value::as_list).into_iter().flatten() {
             if let Some(id) = x.get("id").and_then(Value::as_str) {
@@ -63,6 +64,47 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     }
     if let Some(comp) = v.get("completion_condition") {
         g.completion_condition = parse_cond(comp)?;
+    }
+    if let Some(triggers) = v.get("activation_triggers").and_then(Value::as_list) {
+        for (idx, t) in triggers.iter().enumerate() {
+            let id = t
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{graph_id}:trigger:{idx}"));
+            let event_type = t.get("event_type").and_then(Value::as_str).map(str::to_string);
+            let condition = match t.get("condition").filter(|c| **c != Value::Null) {
+                Some(c) => Some(parse_cond(c)?),
+                None => None,
+            };
+            let context_map = t
+                .get("context_map")
+                .and_then(Value::as_map)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let max_instances = t.get("max_instances").and_then(Value::as_int).map(|n| n.max(0) as u32);
+            let cooldown_ticks = t.get("cooldown_ticks").and_then(Value::as_int).unwrap_or(0);
+            let dedup_key = t
+                .get("dedup_key")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let priority = t.get("priority").and_then(Value::as_int).unwrap_or(0);
+            g.activation_triggers.push(GraphTrigger {
+                id,
+                event_type,
+                condition,
+                context_map,
+                max_instances,
+                cooldown_ticks,
+                dedup_key,
+                priority,
+            });
+        }
     }
     if let Some(roles) = v.get("roles").and_then(Value::as_list) {
         for r in roles {
