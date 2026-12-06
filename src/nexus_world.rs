@@ -131,15 +131,22 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
         ]))
     }
 
-    /// The outbox's open requests (B6), as data any host can read.
+    /// The outbox's open requests (B6), as data any host can read. `actor_id` and `graph_id` are at the top
+    /// level: the composition reads them there to put a request that names an actor to that actor's decision
+    /// authority, and to the world only on its acceptance (NEXUS §14; AUTH-003, AUTH-004). The actor is the one the
+    /// node's role bound, kept in the parameters as before; a request naming no actor says `Null`.
     fn pending_requests(&self) -> Vec<Value> {
         self.read_pending_requests(None)
             .iter()
             .map(|r| {
+                let actor_id = r.parameters.get("actor_id").and_then(Value::as_str).map_or(Value::Null, Value::from);
+                let graph_id = self.instances.get(&r.instance_id).map_or(Value::Null, |i| i.graph_id.as_str().into());
                 Value::map([
                     ("request_id", r.request_id.as_str().into()),
                     ("instance_id", r.instance_id.as_str().into()),
+                    ("graph_id", graph_id),
                     ("occurrence_id", r.occurrence_id.as_str().into()),
+                    ("actor_id", actor_id),
                     ("target_adapter", r.target_adapter.as_str().into()),
                     ("action_type", r.action_type.as_str().into()),
                     ("parameters", r.parameters.clone()),

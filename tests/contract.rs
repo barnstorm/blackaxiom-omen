@@ -5,8 +5,10 @@ use nexus::ownership::family;
 use nexus::provider::ProjectionPage;
 use nexus::{cap, Advance, Checkpoint, Composition, Cursor, Event, Frontier, Intent, NarrativeRunner, Observer, Provider, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value};
 use omen::domain::{DomainConfig, OmenDomain};
+use omen::logic::{CondExpr, TriBool};
 use omen::nexus_world::ProviderView;
-use omen::{scenario, WorldView};
+use omen::schema::{ContentPack, GraphDef, NarrativeEffect, NodeDef, NodeKind, OutcomeDef, RoleDef};
+use omen::{scenario, ReferenceNarrativeWorld, WorldView};
 use std::collections::BTreeSet;
 
 fn s(x: &str) -> Value {
@@ -155,7 +157,7 @@ fn one_event_type_the_domain_reads_the_worlds_nexus_events_unchanged() {
     assert_eq!(evs, vec![w.events[0].clone()], "passed through, nothing added");
     assert!(view.events_since(1).is_empty());
 
-    let mut r = omen::provider::ReferenceNarrativeWorld::new("ref:world");
+    let mut r = ReferenceNarrativeWorld::new("ref:world");
     let seq = r.emit_event("example:review_requested", Value::map([("place", s("place:square"))]));
     let ev = &r.events[0];
     assert_eq!((ev.sequence, seq), (1, 1));
@@ -165,5 +167,45 @@ fn one_event_type_the_domain_reads_the_worlds_nexus_events_unchanged() {
     assert_eq!(ev.visibility, nexus::provider::PUBLIC_POLICY);
     assert_eq!(ev.payload.get("place").and_then(Value::as_str), Some("place:square"));
     assert_eq!(WorldView::events_since(&r, 0), vec![ev.clone()]);
+}
+/// NEXUS §14 (AUTH-003, AUTH-004): the composition reads `actor_id` and `graph_id` from the top level of a
+/// narrative request, to put a request that names an actor to that actor's decision authority and to the world only
+/// on its acceptance. The actor a request names is whoever fills the node's `actor_role`, kept in the request's
+/// parameters; the graph is the instance's. Both are at the top level, and the parameters are as they were.
+#[test]
+fn pending_requests_name_the_actor_and_the_graph_at_the_top_level() {
+    let mut g = GraphDef::new("example:trial", 1);
+    g.completion_condition = CondExpr::Lit(TriBool::False);
+    g.add_role(RoleDef::dynamic("example:witness", "individual"));
+    let mut n = NodeDef::new("example:hearing", "arc", NodeKind::WorldAction);
+    n.roles = vec!["example:witness".into()];
+    n.start_effects = vec![
+        NarrativeEffect::RequestWorldAction { action_type: "example:testify".into(), actor_role: Some("example:witness".into()), parameters: Value::map([("under_oath", true.into())]) },
+        NarrativeEffect::RequestWorldAction { action_type: "example:record".into(), actor_role: None, parameters: Value::map([]) },
+    ];
+    n.outcomes = vec![OutcomeDef { id: "done".into(), when: CondExpr::RequestResultIs { expected: "completed".into() }, order: Some(1), effects: vec![] }];
+    g.add_node(n);
+    let mut pack = ContentPack::new("example:pack", "1");
+    pack.add_graph(g);
+
+    let mut w = ReferenceNarrativeWorld::new("ref:world");
+    w.add_entity("person:a", "individual", true);
+    w.add_entity("person:b", "individual", true);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "ref:world", 1), pack, &w.capabilities()).unwrap();
+    dom.instantiate_graph("example:trial", Default::default(), "start:1").unwrap();
+    dom.process_epoch(&w, 100).unwrap();
+
+    let pending = NarrativeRunner::pending_requests(&dom);
+    let request = |action: &str| pending.iter().find(|r| r.get("action_type").and_then(Value::as_str) == Some(action)).unwrap_or_else(|| panic!("{action} not in {pending:?}"));
+    let testify = request("example:testify");
+    assert_eq!(testify.get("graph_id"), Some(&s("example:trial")), "the graph is at the top level");
+    assert_eq!(testify.get("actor_id"), Some(&s("person:a")), "the actor is at the top level: whoever fills example:witness, the first in id order");
+    assert_eq!(testify.get("parameters"), Some(&Value::map([("under_oath", true.into()), ("actor_id", s("person:a"))])), "the parameters are as they were");
+    let record = request("example:record");
+    assert_eq!(record.get("graph_id"), Some(&s("example:trial")));
+    assert_eq!(record.get("actor_id"), Some(&Value::Null), "a request that names no actor says so: an opportunity, not a motivation request");
+    for key in ["request_id", "instance_id", "occurrence_id", "target_adapter", "action_type", "created_tick", "deadline_tick", "correlation_id", "status"] {
+        assert!(testify.get(key).is_some(), "{key} missing: {testify:?}");
+    }
 }
 
