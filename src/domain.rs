@@ -690,11 +690,11 @@ impl OmenDomain {
         }
         self.tick = world.tick();
 
-        // Step 1-3: Read committed world events and detect history gaps (AT-33).
-        let world_events = world.events_since(self.world_cursor);
-        let mut expected_seq = self.world_cursor + 1;
-        for ev in &world_events {
-            if ev.sequence > expected_seq {
+        // Step 1-3: read the committed inputs after the cursor; a gap in them stops the epoch here, the cursor
+        // where it was and nothing else done (spec 19.1 step 2, 20; AT-33). The cursor is the view's: a page may
+        // advance past events the observer may not read, which is not a gap (NEXUS §10, I-16).
+        let (world_events, next_cursor) = match world.events_page_since(self.world_cursor) {
+            Err(e) if e.code == ErrorCode::HistoryGap => {
                 return Ok(EpochResult {
                     tick: self.tick,
                     revision: self.revision,
@@ -706,16 +706,14 @@ impl OmenDomain {
                     deferred: Vec::new(),
                 });
             }
-            expected_seq = ev.sequence + 1;
-        }
+            other => other?,
+        };
+        self.world_cursor = next_cursor;
         let events_processed = world_events.len();
-        if let Some(last) = world_events.last() {
-            self.world_cursor = last.sequence;
-            for inst in self.instances.values_mut() {
-                for ev in &world_events {
-                    inst.seen_event_types.insert(ev.event_type.clone());
-                    inst.event_last_tick.insert(ev.event_type.clone(), ev.tick);
-                }
+        for inst in self.instances.values_mut() {
+            for ev in &world_events {
+                inst.seen_event_types.insert(ev.event_type.clone());
+                inst.event_last_tick.insert(ev.event_type.clone(), ev.tick);
             }
         }
 

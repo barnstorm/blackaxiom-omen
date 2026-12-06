@@ -1,7 +1,7 @@
 //! Read-only world view contract and standalone `ReferenceNarrativeWorld` (spec 3, 20, AT-44).
 
 use nexus::provider::PUBLIC_POLICY;
-use nexus::{Event, Tick, Value};
+use nexus::{ErrorCode, Event, NexusError, Result, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Read-only world provider view consumed by OMEN predicates and role resolution (spec 20, AT-41).
@@ -28,6 +28,42 @@ pub trait WorldView {
     fn fact(&self, key: &str) -> Option<Value>;
     /// The world's committed events after `after_cursor`, as NEXUS events: one type for every part (rule 2).
     fn events_since(&self, after_cursor: u64) -> Vec<Event>;
+
+    /// The committed events after `after_cursor` and the cursor the next read starts from (spec 19.1 steps 1 to 3,
+    /// 20). The default is a journal that shows everything it has: the sequences must follow the cursor without a
+    /// gap, and one that does not is `HISTORY_GAP` (spec 22.2; AT-33); the cursor is the last event's. A view over a
+    /// provider that withholds what an observer may not read answers the page's own cursor, which advances past the
+    /// events withheld (NEXUS §10, I-16).
+    fn events_page_since(&self, after_cursor: u64) -> Result<(Vec<Event>, u64)> {
+        let events = self.events_since(after_cursor);
+        if let Some((expected, got)) = skipped_sequence(after_cursor, &events) {
+            return Err(history_gap(after_cursor, expected, got));
+        }
+        let next_cursor = events.last().map_or(after_cursor, |e| e.sequence);
+        Ok((events, next_cursor))
+    }
+}
+
+/// The first sequence a read from `after_cursor` skips: the one expected and the one found after it.
+pub(crate) fn skipped_sequence(after_cursor: u64, events: &[Event]) -> Option<(u64, u64)> {
+    let mut expected = after_cursor + 1;
+    for ev in events {
+        if ev.sequence > expected {
+            return Some((expected, ev.sequence));
+        }
+        expected = ev.sequence + 1;
+    }
+    None
+}
+
+/// The error a view answers when its journal has lost an event (`HISTORY_GAP`, spec 22.2), naming the cursor the
+/// read started from and the sequence that follows the gap.
+pub(crate) fn history_gap(after_cursor: u64, expected: u64, got: u64) -> NexusError {
+    NexusError::new(ErrorCode::HistoryGap, format!("world event {got} follows cursor {after_cursor}: event {expected} is missing")).with_details(Value::map([
+        ("cursor", (after_cursor as i64).into()),
+        ("expected_sequence", (expected as i64).into()),
+        ("next_sequence", (got as i64).into()),
+    ]))
 }
 
 #[derive(Clone, Debug)]

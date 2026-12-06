@@ -87,6 +87,25 @@ impl WorldView for ProviderView<'_> {
         // The world's journal through the contract (NEXUS §8): the whole range after the cursor that one page may hold.
         self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, 4096).map(|page| page.events).unwrap_or_default()
     }
+
+    fn events_page_since(&self, after_cursor: u64) -> Result<(Vec<nexus::Event>, u64)> {
+        // The world's journal through the contract (NEXUS §8): the whole range after the cursor that one page may
+        // hold, as the observer may read it, and the page's own cursor, which advances past what the observer may not
+        // read (NEXUS §10, I-16). A read that fails reads as no events, as before.
+        let (events, next_cursor) = match self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, 4096) {
+            Ok(page) => (page.events, page.next_cursor),
+            Err(_) => (Vec::new(), after_cursor),
+        };
+        // Continuity (spec 19.1 step 2) is checked on what was shown: an unrestricted observer is shown everything the
+        // page examined, so a sequence the page skips is a gap (AT-33). A scoped observer may have had events withheld,
+        // and the page's cursor stands for them.
+        if self.observer.unrestricted {
+            if let Some((expected, got)) = crate::provider::skipped_sequence(after_cursor, &events) {
+                return Err(crate::provider::history_gap(after_cursor, expected, got));
+            }
+        }
+        Ok((events, next_cursor))
+    }
 }
 
 impl nexus::NarrativeRunner for crate::domain::OmenDomain {
