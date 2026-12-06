@@ -1,7 +1,7 @@
 //! OMEN acceptance test suite covering AT-01 through AT-48, all 10 invariants (§30.1),
 //! the 3-path standalone `example:inquiry` scenario (AT-44), and EDICT/PWSE adapter integration (AT-43).
 
-use nexus::{ErrorCode, Intent, Observer, Value};
+use nexus::{ErrorCode, Observer, Value};
 use omen::logic::{is_statically_contradictory, CondExpr, TriBool};
 use omen::provider::{ReferenceNarrativeWorld, WorldView};
 use omen::scenario;

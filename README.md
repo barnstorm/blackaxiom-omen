@@ -110,8 +110,9 @@ operation when a world resource must remain available". A role can now ask for t
 - Each is asked once. The world's answer is recorded as a `hold.result` event and resolves no occurrence.
 - `OmenDomain::holds` lists the holds the domain has asked for; they are in `canonical_state` when there are any.
 
-The domain only asks. The world provider decides and enforces (EDICT's entity holds). Tests: `tests/role_holds.rs`;
-with a real world, `blackaxiom-link/tests/narrative.rs`.
+The domain only asks. The world provider decides and enforces (EDICT's entity holds). Tests: `tests/role_holds.rs`,
+against the reference world. No test in this tree puts an OMEN hold to EDICT: the one that did was
+`blackaxiom-link/tests/narrative.rs`, and link is deleted on `vision`.
 
 ## The shared vocabulary
 
