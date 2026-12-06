@@ -5,7 +5,7 @@
 //! shared query shapes (`nexus::SharedQuery`). This module links only NEXUS.
 
 use crate::provider::WorldView;
-use nexus::{json, Observer, Provider, Receipt, Result, SharedQuery, Tick, Value};
+use nexus::{json, ErrorCode, Observer, Provider, Receipt, Result, SharedQuery, Tick, Value};
 use std::collections::BTreeSet;
 
 /// A `nexus::Provider` as the domain reads it. The domain's `world_id` must be the provider's instance id.
@@ -109,7 +109,9 @@ impl WorldView for ProviderView<'_> {
 }
 
 impl nexus::NarrativeRunner for crate::domain::OmenDomain {
-    /// One narrative epoch against the committed world frontier (B5). Never advances world time (I-10).
+    /// One narrative epoch against the committed world frontier (B5). Never advances world time (I-10). A gap in the
+    /// world's event stream is `history_gap`, and `code` names it `HISTORY_GAP` as the specification's result does
+    /// (spec 22.2); what a caller does on it is the caller's (NEXUS §10).
     fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
         let view = ProviderView::new(world, observer.clone());
         let r = self.process_epoch(&view, budget)?;
@@ -121,6 +123,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
             ("requests_created", (r.requests_created as i64).into()),
             ("work_limit_reached", r.work_limit_reached.into()),
             ("history_gap", r.history_gap.into()),
+            ("code", if r.history_gap { ErrorCode::HistoryGap.as_str().into() } else { Value::Null }),
             (
                 "deferred",
                 Value::List(r.deferred.iter().map(|(i, n, why)| Value::map([("instance_id", i.as_str().into()), ("node_id", n.as_str().into()), ("reason", why.as_str().into())])).collect()),

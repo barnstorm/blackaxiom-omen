@@ -9,6 +9,7 @@ use omen::domain::{DomainConfig, OmenDomain};
 use omen::logic::{CondExpr, TriBool};
 use omen::nexus_world::ProviderView;
 use omen::schema::{ContentPack, GraphDef, NodeDef, NodeKind, OutcomeDef};
+use nexus::NarrativeRunner;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A world behind NEXUS's contract whose journal is kept by sequence. A sequence can be committed after the one
@@ -144,4 +145,43 @@ fn an_event_the_observer_may_not_read_is_not_a_gap() {
     // The same journal, read without restriction, shows all three: the mock withheld event 2, it did not drop it.
     let all = omen::WorldView::events_since(&ProviderView::new(&world, nexus::Observer::unrestricted("omen:all")), 0);
     assert_eq!(all.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2, 3]);
+}
+
+/// A journal that has lost an event is a gap (spec 20; AT-33): the epoch stops on it, the cursor stays where it was
+/// and nothing is selected; the runner's result keeps the flag and names the code the specification requires,
+/// `HISTORY_GAP` (spec 22.2). When the world supplies the event, the next epoch reads the whole batch from the
+/// cursor that did not move, in the journal's order.
+#[test]
+fn a_gap_stops_the_epoch_and_resumes_when_the_missing_event_arrives() {
+    let mut world = JournalWorld::new("j:world");
+    world.commit(1, "example:first", 1, PUBLIC_POLICY, &[]);
+    // Sequence 2 is never committed: event 3 follows 1. The missing event is of the same type as event 1, at a
+    // later tick, so that which of the two was applied last can be seen.
+    world.commit(3, "example:third", 3, PUBLIC_POLICY, &[]);
+    let (mut dom, inst) = domain("j:world");
+    let observer = nexus::Observer::unrestricted("omen:all");
+
+    let epoch = NarrativeRunner::run_epoch(&mut dom, &world, &observer, 100).unwrap();
+    assert_eq!(epoch.get("history_gap"), Some(&true.into()), "the gap is the flag it was");
+    assert_eq!(epoch.get("code"), Some(&nexus::Value::from("HISTORY_GAP")), "and it is named as the code the specification requires (22.2)");
+    for key in ["events_processed", "occurrences_selected", "requests_created"] {
+        assert_eq!(epoch.get(key), Some(&nexus::Value::from(0i64)), "{key}: the epoch's work was suspended on the gap");
+    }
+    assert_eq!(dom.world_cursor, 0, "the cursor did not move past the gap");
+    assert!(selected_nodes(&dom, &inst).is_empty(), "nothing was selected while the gap was open: {:?}", selected_nodes(&dom, &inst));
+
+    // The world supplies the missing event.
+    world.commit(2, "example:first", 2, PUBLIC_POLICY, &[]);
+    let r = dom.process_epoch(&ProviderView::new(&world, observer.clone()), 100).unwrap();
+    assert!(!r.history_gap);
+    assert_eq!(r.events_processed, 3, "the whole batch, from the cursor that had not moved");
+    assert_eq!(dom.world_cursor, 3);
+    let state = &dom.instances[&inst];
+    assert_eq!(state.event_last_tick.get("example:first"), Some(&2), "event 2 was applied after event 1, as the journal orders them");
+    assert!(state.seen_event_types.contains("example:third"));
+    assert_eq!(selected_nodes(&dom, &inst), vec!["example:on_first".to_string(), "example:on_third".to_string()], "the nodes whose events arrived are selected, and only they");
+
+    // Nothing is left to read, and a clean epoch carries no code.
+    let again = NarrativeRunner::run_epoch(&mut dom, &world, &observer, 100).unwrap();
+    assert_eq!((again.get("events_processed"), again.get("history_gap"), again.get("code")), (Some(&nexus::Value::from(0i64)), Some(&false.into()), Some(&nexus::Value::Null)));
 }
