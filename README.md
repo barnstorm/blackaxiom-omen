@@ -154,7 +154,10 @@ A suspended instance and one that has ended have no candidates and are not liste
 exactly when a candidate was left as `WORK_LIMIT_REACHED` (spec 19.2: "When a limit is reached, return
 `WORK_LIMIT_REACHED` and preserve pending work"): it is selected in a later epoch with no new event. When the limit
 stops an epoch, the candidates its last selection may have changed are evaluated once more without being selected,
-so the reasons are those of this frontier; no role choice is put to the host for them. Tests: `tests/deferral.rs`.
+so the reasons are those of this frontier; no role choice is put to the host for them. The narrative runner's
+result (`nexus::NarrativeRunner::run_epoch`) carries the list as `deferred` and `code: "WORK_LIMIT_REACHED"` when
+the limit was reached, as it carries `code: "HISTORY_GAP"` for a gap in the world's events. Tests:
+`tests/deferral.rs`, `tests/contract.rs`.
 
 ## What an obligation's deadline does
 

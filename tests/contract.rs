@@ -209,3 +209,51 @@ fn pending_requests_name_the_actor_and_the_graph_at_the_top_level() {
     }
 }
 
+
+/// Spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED` and preserve pending work." The runner's
+/// result names it in `code`, as it names `HISTORY_GAP` (spec 22.2), with the candidates left and why; the work is
+/// done by a later epoch.
+#[test]
+fn the_narrative_runner_names_a_reached_work_limit_in_its_code_and_the_pending_work_is_preserved() {
+    let mut g = GraphDef::new("example:three", 1);
+    for id in ["example:a", "example:b", "example:c"] {
+        let mut n = NodeDef::new(id, "arc", NodeKind::Observe);
+        n.outcomes.push(OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] });
+        g.add_node(n);
+    }
+    g.completion_condition = CondExpr::Lit(TriBool::False);
+    let mut pack = ContentPack::new("example:limit", "1");
+    pack.add_graph(g);
+    let mut world = TinyWorld::new();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d6", "tiny:world", 1), pack, &caps()).unwrap();
+    let inst = dom.instantiate_graph("example:three", Default::default(), "inst:1").unwrap();
+    let obs = Observer::unrestricted("coord");
+    let left = |epoch: &Value| -> Vec<(String, String)> {
+        let text = |d: &Value, key: &str| d.get(key).and_then(Value::as_str).unwrap().to_string();
+        epoch.get("deferred").and_then(Value::as_list).unwrap().iter().map(|d| (text(d, "node_id"), text(d, "reason"))).collect()
+    };
+    let pair = |node: &str, reason: &str| (node.to_string(), reason.to_string());
+
+    // The runner, called as B5 calls it, with a budget of one occurrence.
+    let epoch = NarrativeRunner::run_epoch(&mut dom, &world, &obs, 1).unwrap();
+    assert_eq!(epoch.get("occurrences_selected").and_then(Value::as_int), Some(1));
+    assert_eq!(epoch.get("work_limit_reached"), Some(&true.into()));
+    assert_eq!(epoch.get("code"), Some(&s("WORK_LIMIT_REACHED")));
+    assert_eq!(epoch.get("code"), Some(&s(nexus::ErrorCode::WorkLimitReached.as_str())), "the shared error code, by its one name");
+    assert_eq!(left(&epoch), vec![pair("example:a", "REPEAT_EXHAUSTED"), pair("example:b", "WORK_LIMIT_REACHED"), pair("example:c", "WORK_LIMIT_REACHED")]);
+
+    // Through the composition's tick: the same result, and the tick goes on (a work limit is not a gap).
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), narrative: Some("omen:d6".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:limit", &slots, &[&world]).unwrap();
+    let rep = comp.step_tick(&mut world, None, Some(&mut dom), &obs, 1, 1).unwrap();
+    let epoch = rep.narrative_epoch.unwrap();
+    assert_eq!((epoch.get("occurrences_selected").and_then(Value::as_int), epoch.get("code")), (Some(1), Some(&s("WORK_LIMIT_REACHED"))));
+    assert_eq!(left(&epoch), vec![pair("example:a", "REPEAT_EXHAUSTED"), pair("example:b", "REPEAT_EXHAUSTED"), pair("example:c", "WORK_LIMIT_REACHED")]);
+
+    // A budget that is enough: the pending node is selected with no new event, and no code is returned.
+    let rep = comp.step_tick(&mut world, None, Some(&mut dom), &obs, 2, 100).unwrap();
+    let epoch = rep.narrative_epoch.unwrap();
+    assert_eq!(epoch.get("occurrences_selected").and_then(Value::as_int), Some(1));
+    assert_eq!((epoch.get("work_limit_reached"), epoch.get("code")), (Some(&false.into()), Some(&Value::Null)));
+    assert_eq!(dom.instances[&inst].occurrences.len(), 3);
+}
