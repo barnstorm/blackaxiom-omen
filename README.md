@@ -115,6 +115,39 @@ The domain only asks. The world provider decides and enforces (EDICT's entity ho
 against the reference world. No test in this tree puts an OMEN hold to EDICT: the one that did was
 `blackaxiom-link/tests/narrative.rs`, and link is deleted on `vision`.
 
+## Templates the world starts
+
+A graph definition can declare what starts an instance of it (spec 7.2, 9.3, 12.1). No controller written for the
+template takes part: the domain evaluates the declarations in every epoch, before it puts the epoch's events to
+the instances.
+
+```json
+"activation_triggers": [
+  {"id": "example:on_theft", "event_type": "example:theft_committed",
+   "condition": {"op": "fact_equals", "key": "example:peace_broken", "value": true},
+   "context_map": {"suspect": "$subject", "accuser": "$actor", "place": "location", "report": "$event_id"},
+   "dedup_key": ["suspect"], "max_instances": 5, "cooldown_ticks": 0, "priority": 3}
+]
+```
+
+- `event_type`: a committed world event of this type fires the trigger. With no `event_type` the trigger is on its
+  `condition` alone, and what fires it is the condition becoming true: once, not again in every epoch it stays
+  true, and again when it has been false and is true once more.
+- `context_map` fills the new instance's context from the event: `$subject` (its first subject), `$actor`,
+  `$event_id`, or a payload field by name. Context roles are bound from it.
+- A firing is refused, in this order, when: the event already started an instance for this trigger
+  (`DUPLICATE_EVENT`); the `condition` is not true (`ELIGIBILITY_FALSE`, `ELIGIBILITY_UNKNOWN`); a context role
+  has no entity in the context, or its entity is unavailable, lacks the role's required fact or is not distinct
+  from another role's (`ROLE_CONSTRAINT: ..`); the trigger has started `max_instances` for this `dedup_key`
+  (`TRIGGER_REPEAT_EXHAUSTED`); its last start for the key was less than `cooldown_ticks` ago
+  (`TRIGGER_COOLDOWN`); or the epoch's budget is spent (`BUDGET_EXHAUSTED`).
+- Firings are taken by descending `priority`, then graph, trigger and event order. One the budget refuses is kept
+  and made by a later epoch (the epoch says `work_limit_reached`); it is in the checkpoint.
+- `OmenDomain::activation_trace()` and `explain_activation(graph)` give each decision once: the tick, the trigger,
+  the event, the context, the key, and `ACTIVATED` with the instance or the reason for the refusal.
+
+Tests: `tests/graph_triggers.rs`, `tests/contract.rs`.
+
 ## Which instances an event reaches
 
 Spec 9.3: "Index predicates by dependencies. On a committed event, mark affected expressions dirty." A domain puts

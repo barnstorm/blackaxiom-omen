@@ -254,6 +254,13 @@ pub struct OmenDomain {
     trigger_dedup_events: BTreeSet<String>,
     trigger_counts: BTreeMap<String, u32>,
     trigger_last_tick: BTreeMap<String, Tick>,
+    /// `graph|trigger` -> the last decision made for a trigger on a world condition alone. The state change such
+    /// a trigger answers is its condition becoming true: while the last decision was made on a true condition, the
+    /// condition staying true is no new change.
+    trigger_condition_last: BTreeMap<String, String>,
+    /// The activations an epoch's budget refused, as `(graph, trigger, event)`: made by a later epoch (spec 19.2:
+    /// "preserve pending work").
+    trigger_backlog: Vec<(String, String, nexus::Event)>,
     /// Derived from the content and the instances; see `crate::routing`.
     event_index: EventIndex,
     last_epoch_work: EpochWork,
@@ -285,6 +292,8 @@ impl Clone for OmenDomain {
             trigger_dedup_events: self.trigger_dedup_events.clone(),
             trigger_counts: self.trigger_counts.clone(),
             trigger_last_tick: self.trigger_last_tick.clone(),
+            trigger_condition_last: self.trigger_condition_last.clone(),
+            trigger_backlog: self.trigger_backlog.clone(),
             event_index: self.event_index.clone(),
             last_epoch_work: self.last_epoch_work,
             next_id: self.next_id,
@@ -454,6 +463,8 @@ impl OmenDomain {
             trigger_dedup_events: BTreeSet::new(),
             trigger_counts: BTreeMap::new(),
             trigger_last_tick: BTreeMap::new(),
+            trigger_condition_last: BTreeMap::new(),
+            trigger_backlog: Vec::new(),
             event_index,
             last_epoch_work: EpochWork::default(),
             next_id: 1,
@@ -870,7 +881,7 @@ impl OmenDomain {
         let max_sel = work_budget.min(self.cfg.max_occurrences_per_epoch);
 
         // Step 4a: Evaluate declared graph-level activation triggers (OM-01.T1–T3).
-        self.evaluate_graph_triggers(world, &world_events, max_sel)?;
+        let activations_pending = self.evaluate_graph_triggers(world, &world_events, max_sel)?;
 
         // Step 4b: put the committed events, in their order, to the instances (spec 9.3). An instance a trigger
         // has just started receives the batch that started it.
@@ -975,7 +986,7 @@ impl OmenDomain {
         // Step 6-8: Candidate evaluation, deterministic ranking, arbitration, selection & activation.
         let mut selected_count = 0usize;
         let mut requests_created = 0usize;
-        let mut work_limit_reached = false;
+        let mut work_limit_reached = activations_pending;
         // Whether something a candidate depends on has changed since the candidates were last evaluated: true until
         // the first round evaluates, and again after every selection.
         let mut stale = true;
@@ -1848,24 +1859,32 @@ impl OmenDomain {
         self.activation_trace.iter().filter(|d| d.graph_id == graph_id).collect()
     }
 
+    /// Evaluates the declared graph triggers against this epoch's committed events, the activations an earlier
+    /// epoch's budget refused, and the world conditions (spec 7.2, 9.3, 12.1). Returns whether activations are
+    /// left pending for want of budget.
     fn evaluate_graph_triggers(
         &mut self,
         world: &dyn WorldView,
         world_events: &[nexus::Event],
         max_activations: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Collect candidate trigger firings across all graphs in deterministic order:
-        // descending priority, then graph_id, trigger_id, event sequence.
-        let mut candidates: Vec<(i64, String, String, u64, Option<nexus::Event>)> = Vec::new();
+        // descending priority, then graph_id, trigger_id, event sequence. The last element says the firing was
+        // refused for budget before and has its decision in the trace.
+        let mut candidates: Vec<(i64, String, String, u64, Option<nexus::Event>, bool)> = Vec::new();
+        for (gid, tid, ev) in std::mem::take(&mut self.trigger_backlog) {
+            let priority = self.content.graphs.get(&gid).and_then(|g| g.activation_triggers.iter().find(|t| t.id == tid)).map_or(0, |t| t.priority);
+            candidates.push((priority, gid, tid, ev.sequence, Some(ev), true));
+        }
         if self.cfg.indexed_routing {
             // The triggers on each event's type, from the index; the order below does not depend on how they were found.
             for ev in world_events {
                 for (priority, gid, tid) in self.event_index.triggers_by_type.get(&ev.event_type).into_iter().flatten() {
-                    candidates.push((*priority, gid.clone(), tid.clone(), ev.sequence, Some(ev.clone())));
+                    candidates.push((*priority, gid.clone(), tid.clone(), ev.sequence, Some(ev.clone()), false));
                 }
             }
             for (priority, gid, tid) in &self.event_index.condition_triggers {
-                candidates.push((*priority, gid.clone(), tid.clone(), 0, None));
+                candidates.push((*priority, gid.clone(), tid.clone(), 0, None, false));
             }
         } else {
             for (gid, g) in &self.content.graphs {
@@ -1874,29 +1893,34 @@ impl OmenDomain {
                         Some(et) => {
                             for ev in world_events {
                                 if ev.event_type == *et {
-                                    candidates.push((trig.priority, gid.clone(), trig.id.clone(), ev.sequence, Some(ev.clone())));
+                                    candidates.push((trig.priority, gid.clone(), trig.id.clone(), ev.sequence, Some(ev.clone()), false));
                                 }
                             }
                         }
                         None => {
-                            candidates.push((trig.priority, gid.clone(), trig.id.clone(), 0, None));
+                            candidates.push((trig.priority, gid.clone(), trig.id.clone(), 0, None, false));
                         }
                     }
                 }
             }
         }
         if candidates.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
 
         let mut activated_this_epoch = 0usize;
-        for (_, gid, tid, _, ev_opt) in candidates {
+        let mut pending = false;
+        for (_, gid, tid, _, ev_opt, refused_before) in candidates {
             let graph = self.content.graphs[&gid].clone();
             let Some(trig) = graph.activation_triggers.iter().find(|t| t.id == tid).cloned() else {
                 continue;
             };
             let ev_id = ev_opt.as_ref().map(|e| e.event_id.clone());
+            // The decisions of this firing are recorded through `decide`. A trigger on a world condition alone is
+            // looked at in every epoch: its decision is recorded when it differs from its last one, and a decision
+            // made on a true condition stands for as long as the condition stays true.
+            let condition_key = ev_opt.is_none().then(|| format!("{gid}|{tid}"));
 
             // Extract context bindings from the triggering event.
             let mut context: BTreeMap<String, Value> = BTreeMap::new();
@@ -1928,146 +1952,131 @@ impl OmenDomain {
                 .join("|");
             let repeat_key = format!("{gid}|{tid}|{dedup_suffix}");
 
-            // 1. Event-id deduplication.
+            // The gates, in order; the first that refuses gives the reason.
+            let mut refusal: Option<String> = None;
+
+            // 1. Event-id deduplication: an event that started an instance for this trigger starts no other.
             if let Some(eid) = &ev_id {
-                let dedup_ev_key = format!("{gid}|{tid}|{eid}");
-                if self.trigger_dedup_events.contains(&dedup_ev_key) {
-                    self.activation_trace.push(ActivationDecision {
-                        tick: self.tick,
-                        graph_id: gid,
-                        trigger_id: tid,
-                        event_id: ev_id,
-                        dedup_key: repeat_key,
-                        context,
-                        activated: false,
-                        instance_id: None,
-                        reason: "DUPLICATE_EVENT".into(),
-                    });
-                    continue;
+                if self.trigger_dedup_events.contains(&format!("{gid}|{tid}|{eid}")) {
+                    refusal = Some("DUPLICATE_EVENT".into());
                 }
             }
 
             // 2. Eligibility condition.
-            if let Some(cond) = &trig.condition {
-                let provisional_inst = GraphInstance::new("__trigger__", &gid, context.clone());
-                let mut provisional_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                for (rid, rdef) in &graph.roles {
-                    if let RoleMode::Context(ckey) = &rdef.mode {
-                        if let Some(ent) = context.get(ckey).and_then(Value::as_str) {
-                            provisional_bindings.insert(rid.clone(), vec![ent.to_string()]);
+            if refusal.is_none() {
+                if let Some(cond) = &trig.condition {
+                    let provisional_inst = GraphInstance::new("__trigger__", &gid, context.clone());
+                    let mut provisional_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for (rid, rdef) in &graph.roles {
+                        if let RoleMode::Context(ckey) = &rdef.mode {
+                            if let Some(ent) = context.get(ckey).and_then(Value::as_str) {
+                                provisional_bindings.insert(rid.clone(), vec![ent.to_string()]);
+                            }
                         }
                     }
+                    let eval = evaluate_cond(cond, world, &provisional_inst, &provisional_bindings, None);
+                    if eval.value != TriBool::True {
+                        refusal = Some(format!("ELIGIBILITY_{}", eval.value.as_str().to_uppercase()));
+                    }
                 }
-                let eval = evaluate_cond(cond, world, &provisional_inst, &provisional_bindings, None);
-                if eval.value != TriBool::True {
-                    self.activation_trace.push(ActivationDecision {
-                        tick: self.tick,
-                        graph_id: gid,
-                        trigger_id: tid,
-                        event_id: ev_id,
-                        dedup_key: repeat_key,
-                        context,
-                        activated: false,
-                        instance_id: None,
-                        reason: format!("ELIGIBILITY_{}", eval.value.as_str().to_uppercase()),
-                    });
+            }
+            // A trigger on a condition alone, whose condition is true and whose last decision was made on its being
+            // true: the condition has not changed, and there is nothing to decide.
+            if let Some(key) = &condition_key {
+                let acted = self.trigger_condition_last.get(key).map_or(false, |last| !last.starts_with("ELIGIBILITY_") && last != "BUDGET_EXHAUSTED");
+                if refusal.is_none() && acted {
                     continue;
                 }
             }
 
             // 3. Context role constraints (availability, required_fact, distinct_from).
-            let mut role_err: Option<String> = None;
-            let mut ctx_bound: BTreeMap<String, String> = BTreeMap::new();
-            for (rid, rdef) in &graph.roles {
-                if let RoleMode::Context(ckey) = &rdef.mode {
-                    let Some(ent) = context.get(ckey).and_then(Value::as_str) else {
-                        role_err = Some(format!("ROLE_CONSTRAINT: missing context key {ckey} for role {rid}"));
-                        break;
-                    };
-                    if rdef.require_available && world.entity_available(ent) != Some(true) {
-                        role_err = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} unavailable"));
-                        break;
-                    }
-                    if let Some(fact) = &rdef.required_fact {
-                        if world.observer_knows(ent, fact) != Some(true) {
-                            role_err = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} lacks fact {fact}"));
+            if refusal.is_none() {
+                let mut ctx_bound: BTreeMap<String, String> = BTreeMap::new();
+                for (rid, rdef) in &graph.roles {
+                    if let RoleMode::Context(ckey) = &rdef.mode {
+                        let Some(ent) = context.get(ckey).and_then(Value::as_str) else {
+                            refusal = Some(format!("ROLE_CONSTRAINT: missing context key {ckey} for role {rid}"));
+                            break;
+                        };
+                        if rdef.require_available && world.entity_available(ent) != Some(true) {
+                            refusal = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} unavailable"));
                             break;
                         }
-                    }
-                    ctx_bound.insert(rid.clone(), ent.to_string());
-                }
-            }
-            if role_err.is_none() {
-                for (rid, rdef) in &graph.roles {
-                    if let Some(ent) = ctx_bound.get(rid) {
-                        for other in &rdef.distinct_from {
-                            if ctx_bound.get(other).map(String::as_str) == Some(ent.as_str()) {
-                                role_err = Some(format!("ROLE_CONSTRAINT: role {rid} must be distinct from {other}"));
+                        if let Some(fact) = &rdef.required_fact {
+                            if world.observer_knows(ent, fact) != Some(true) {
+                                refusal = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} lacks fact {fact}"));
                                 break;
                             }
                         }
+                        ctx_bound.insert(rid.clone(), ent.to_string());
                     }
-                    if role_err.is_some() {
-                        break;
+                }
+                if refusal.is_none() {
+                    'distinct: for (rid, rdef) in &graph.roles {
+                        if let Some(ent) = ctx_bound.get(rid) {
+                            for other in &rdef.distinct_from {
+                                if ctx_bound.get(other).map(String::as_str) == Some(ent.as_str()) {
+                                    refusal = Some(format!("ROLE_CONSTRAINT: role {rid} must be distinct from {other}"));
+                                    break 'distinct;
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if let Some(why) = role_err {
-                self.activation_trace.push(ActivationDecision {
-                    tick: self.tick,
-                    graph_id: gid,
-                    trigger_id: tid,
-                    event_id: ev_id,
-                    dedup_key: repeat_key,
-                    context,
-                    activated: false,
-                    instance_id: None,
-                    reason: why,
-                });
-                continue;
-            }
 
             // 4. Repeat policy (max_instances).
-            let count = self.trigger_counts.get(&repeat_key).copied().unwrap_or(0);
-            if let Some(max_i) = trig.max_instances {
-                if count >= max_i {
-                    self.activation_trace.push(ActivationDecision {
-                        tick: self.tick,
-                        graph_id: gid,
-                        trigger_id: tid,
-                        event_id: ev_id,
-                        dedup_key: repeat_key,
-                        context,
-                        activated: false,
-                        instance_id: None,
-                        reason: "TRIGGER_REPEAT_EXHAUSTED".into(),
-                    });
-                    continue;
+            if refusal.is_none() {
+                let count = self.trigger_counts.get(&repeat_key).copied().unwrap_or(0);
+                if trig.max_instances.map_or(false, |max_i| count >= max_i) {
+                    refusal = Some("TRIGGER_REPEAT_EXHAUSTED".into());
                 }
             }
 
             // 5. Cooldown policy.
-            if trig.cooldown_ticks > 0 {
+            if refusal.is_none() && trig.cooldown_ticks > 0 {
                 if let Some(&last) = self.trigger_last_tick.get(&repeat_key) {
                     if self.tick - last < trig.cooldown_ticks {
-                        self.activation_trace.push(ActivationDecision {
-                            tick: self.tick,
-                            graph_id: gid,
-                            trigger_id: tid,
-                            event_id: ev_id,
-                            dedup_key: repeat_key,
-                            context,
-                            activated: false,
-                            instance_id: None,
-                            reason: "TRIGGER_COOLDOWN".into(),
-                        });
-                        continue;
+                        refusal = Some("TRIGGER_COOLDOWN".into());
                     }
                 }
             }
 
-            // 6. Epoch budget.
-            if activated_this_epoch >= max_activations {
+            // 6. Epoch budget. An activation it refuses is pending work (spec 19.2): the firing of an event is
+            // kept for a later epoch; a condition is looked at again in the next.
+            if refusal.is_none() && activated_this_epoch >= max_activations {
+                refusal = Some("BUDGET_EXHAUSTED".into());
+                pending = true;
+                if let Some(ev) = &ev_opt {
+                    self.trigger_backlog.push((gid.clone(), tid.clone(), ev.clone()));
+                }
+            }
+
+            let (instance_id, reason) = match refusal {
+                Some(reason) => (None, reason),
+                None => {
+                    // Instantiate graph with extracted context.
+                    let inst_id = self.start_instance(&gid, context.clone())?;
+                    if let Some(eid) = &ev_id {
+                        self.trigger_dedup_events.insert(format!("{gid}|{tid}|{eid}"));
+                    }
+                    *self.trigger_counts.entry(repeat_key.clone()).or_insert(0) += 1;
+                    self.trigger_last_tick.insert(repeat_key.clone(), self.tick);
+                    activated_this_epoch += 1;
+                    (Some(inst_id), "ACTIVATED".to_string())
+                }
+            };
+            // The trace has each decision once: a firing still refused for budget has its decision already, and so
+            // has a condition whose decision is the one it had.
+            let recorded = match &condition_key {
+                Some(key) => {
+                    let changed = self.trigger_condition_last.get(key) != Some(&reason);
+                    self.trigger_condition_last.insert(key.clone(), reason.clone());
+                    changed || instance_id.is_some()
+                }
+                None => !(refused_before && reason == "BUDGET_EXHAUSTED"),
+            };
+            if recorded {
                 self.activation_trace.push(ActivationDecision {
                     tick: self.tick,
                     graph_id: gid,
@@ -2075,34 +2084,13 @@ impl OmenDomain {
                     event_id: ev_id,
                     dedup_key: repeat_key,
                     context,
-                    activated: false,
-                    instance_id: None,
-                    reason: "BUDGET_EXHAUSTED".into(),
+                    activated: instance_id.is_some(),
+                    instance_id,
+                    reason,
                 });
-                continue;
             }
-
-            // Instantiate graph with extracted context.
-            let inst_id = self.start_instance(&gid, context.clone())?;
-            if let Some(eid) = &ev_id {
-                self.trigger_dedup_events.insert(format!("{gid}|{tid}|{eid}"));
-            }
-            *self.trigger_counts.entry(repeat_key.clone()).or_insert(0) += 1;
-            self.trigger_last_tick.insert(repeat_key.clone(), self.tick);
-            activated_this_epoch += 1;
-            self.activation_trace.push(ActivationDecision {
-                tick: self.tick,
-                graph_id: gid,
-                trigger_id: tid,
-                event_id: ev_id,
-                dedup_key: repeat_key,
-                context,
-                activated: true,
-                instance_id: Some(inst_id),
-                reason: "ACTIVATED".into(),
-            });
         }
-        Ok(())
+        Ok(pending)
     }
 
     /// Bounded structural reachability analysis (spec 25.2, AT-36).
@@ -2225,6 +2213,17 @@ impl OmenDomain {
                     "trigger_last_tick".into(),
                     Value::Map(self.trigger_last_tick.iter().map(|(k, v)| (k.clone(), (*v).into())).collect()),
                 );
+            }
+        }
+        if !self.trigger_condition_last.is_empty() {
+            if let Value::Map(m) = &mut state {
+                m.insert("trigger_condition_last".into(), Value::Map(self.trigger_condition_last.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()));
+            }
+        }
+        if !self.trigger_backlog.is_empty() {
+            if let Value::Map(m) = &mut state {
+                let pending = self.trigger_backlog.iter().map(|(gid, tid, ev)| Value::map([("graph", gid.as_str().into()), ("trigger", tid.as_str().into()), ("event", ev.to_value())]));
+                m.insert("trigger_backlog".into(), Value::List(pending.collect()));
             }
         }
         state
@@ -2369,6 +2368,26 @@ impl OmenDomain {
                     })
                     .collect::<Result<BTreeMap<_, _>>>()?,
                 Some(_) => return Err(bad("field \"trigger_last_tick\" must be a map".into())),
+            },
+            trigger_condition_last: match state.get("trigger_condition_last") {
+                None => BTreeMap::new(),
+                Some(Value::Map(m)) => m
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), v.as_str().ok_or_else(|| bad("trigger_condition_last must be strings".into()))?.to_string())))
+                    .collect::<Result<BTreeMap<_, _>>>()?,
+                Some(_) => return Err(bad("field \"trigger_condition_last\" must be a map".into())),
+            },
+            trigger_backlog: match state.get("trigger_backlog") {
+                None => Vec::new(),
+                Some(Value::List(l)) => l
+                    .iter()
+                    .map(|x| {
+                        let text = |key: &str| x.get(key).and_then(Value::as_str).map(str::to_string).ok_or_else(|| bad(format!("trigger_backlog entry needs {key}")));
+                        let event = nexus::Event::from_value(x.get("event").ok_or_else(|| bad("trigger_backlog entry needs event".into()))?)?;
+                        Ok((text("graph")?, text("trigger")?, event))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some(_) => return Err(bad("field \"trigger_backlog\" must be a list".into())),
             },
             next_id: u64::try_from(req_int(state, "next_id")?).map_err(|_| bad("next_id out of range".into()))?,
             next_event_seq: u64::try_from(req_int(state, "next_event_seq")?).map_err(|_| bad("next_event_seq out of range".into()))?,

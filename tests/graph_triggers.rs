@@ -344,3 +344,256 @@ fn activation_respects_repeat_cooldown_role_constraints_budget_and_is_explainabl
         .iter()
         .any(|d| !d.activated && d.reason == "TRIGGER_REPEAT_EXHAUSTED"));
 }
+
+// ------------------------------------------------------------------------------------------------------------------
+// The same criteria, case by case: content loaded from data, a true duplicate, a trigger on a world condition, an
+// activation the budget refuses, and each role constraint.
+
+/// A pack as an authoring tool writes it. One template, started by a reported theft when the peace is broken.
+const THEFT_PACK: &str = r#"{
+  "pack_id": "example:from_data", "version": "1",
+  "graphs": {
+    "example:theft_inquiry": {
+      "roles": [
+        {"id": "example:suspect", "entity_type": "person", "mode": "context", "context_key": "suspect"},
+        {"id": "example:accuser", "entity_type": "person", "mode": "context", "context_key": "accuser"}
+      ],
+      "nodes": [
+        {"id": "example:open_case", "kind": "narrative", "roles": ["example:suspect", "example:accuser"],
+         "outcomes": [{"id": "opened", "order": 1}]}
+      ],
+      "completion_condition": {"op": "lit", "value": "false"},
+      "activation_triggers": [
+        {"id": "example:on_theft", "event_type": "example:theft_committed",
+         "condition": {"op": "fact_equals", "key": "example:peace_broken", "value": true},
+         "context_map": {"suspect": "$subject", "accuser": "$actor", "place": "location", "report": "$event_id"},
+         "dedup_key": ["suspect"], "max_instances": 5, "priority": 3}
+      ]
+    }
+  }
+}"#;
+
+fn theft_domain(world: &ReferenceNarrativeWorld) -> OmenDomain {
+    let pack = omen::load::content_pack(&nexus::json::parse(THEFT_PACK).unwrap()).unwrap();
+    OmenDomain::create_domain(DomainConfig::new("dom:data", "world:data", 1), pack, &world.capabilities).unwrap()
+}
+
+fn theft_world() -> ReferenceNarrativeWorld {
+    let mut world = ReferenceNarrativeWorld::new("world:data");
+    for person in ["person:alice", "person:guard"] {
+        world.add_entity(person, "person", true);
+    }
+    world.set_fact("example:peace_broken", Value::Bool(true));
+    world
+}
+
+/// OM-01.T1, through the loader: the trigger, its condition and its context map are data. The context comes from
+/// the event's subject, its actor, a payload field and its id; the roles are bound from the context; the trace
+/// says what was decided, for which event, with which context.
+#[test]
+fn a_template_loaded_from_data_is_started_by_the_event_it_declares_with_its_context_from_the_event() {
+    let mut world = theft_world();
+    let mut dom = theft_domain(&world);
+    world.advance_tick(1);
+    world.emit_event_with("example:unrelated", Some("person:guard"), vec!["person:alice".into()], Value::map([]));
+    world.emit_event_with("example:theft_committed", Some("person:guard"), vec!["person:alice".into()], Value::map([("location", "loc:market".into())]));
+    let theft = world.events.last().unwrap().event_id.clone();
+    let r = dom.process_epoch(&world, 16).unwrap();
+    assert_eq!((dom.instances.len(), r.occurrences_selected), (1, 1));
+    let inst = dom.instances.values().next().unwrap();
+    let expected_context = BTreeMap::from([
+        ("accuser".to_string(), Value::from("person:guard")),
+        ("place".to_string(), Value::from("loc:market")),
+        ("report".to_string(), Value::from(theft.as_str())),
+        ("suspect".to_string(), Value::from("person:alice")),
+    ]);
+    assert_eq!((inst.graph_id.as_str(), &inst.context), ("example:theft_inquiry", &expected_context));
+    assert_eq!((inst.bindings["example:suspect"].entities.clone(), inst.bindings["example:accuser"].entities.clone()), (vec!["person:alice".to_string()], vec!["person:guard".to_string()]));
+
+    let trace = dom.activation_trace();
+    assert_eq!(trace.len(), 1, "one decision: the unrelated event is no trigger's");
+    let d = &trace[0];
+    assert_eq!((d.tick, d.graph_id.as_str(), d.trigger_id.as_str(), d.event_id.as_deref()), (1, "example:theft_inquiry", "example:on_theft", Some(theft.as_str())));
+    assert_eq!((d.activated, d.reason.as_str(), d.instance_id.as_deref()), (true, "ACTIVATED", Some(inst.instance_id.as_str())));
+    assert_eq!((d.dedup_key.as_str(), &d.context), ("example:theft_inquiry|example:on_theft|suspect=person:alice", &expected_context));
+    assert!(dom.journal.iter().any(|e| e.event_type == "graph.instantiated" && e.instance_id == inst.instance_id));
+}
+
+/// OM-01.T2: "A duplicate event does not create a duplicate instance." The provider publishes the theft again,
+/// under the id it had: nothing starts, though the trigger's repeat policy would allow four more, and the trace
+/// says why. A different theft by the same suspect is another event, and starts another.
+#[test]
+fn an_event_published_again_under_its_id_starts_nothing() {
+    let mut world = theft_world();
+    let mut dom = theft_domain(&world);
+    let report_theft = |world: &mut ReferenceNarrativeWorld| {
+        world.advance_tick(1);
+        world.emit_event_with("example:theft_committed", Some("person:guard"), vec!["person:alice".into()], Value::map([("location", "loc:market".into())]));
+        world.events.last().unwrap().event_id.clone()
+    };
+    let first = report_theft(&mut world);
+    dom.process_epoch(&world, 16).unwrap();
+    assert_eq!(dom.instances.len(), 1);
+
+    // Again, in a later batch, and twice in one batch; before and after a restore.
+    for restore in [false, true] {
+        if restore {
+            let checkpoint = dom.export_checkpoint();
+            dom = theft_domain(&world);
+            dom.restore_checkpoint(&checkpoint).unwrap();
+        }
+        for _ in 0..2 {
+            report_theft(&mut world);
+            world.events.last_mut().unwrap().event_id = first.clone();
+        }
+        let r = dom.process_epoch(&world, 16).unwrap();
+        assert_eq!((r.events_processed, dom.instances.len()), (2, 1), "restored: {restore}");
+        let decisions: Vec<(Option<&str>, bool, &str)> = dom.activation_trace().iter().rev().take(2).map(|d| (d.event_id.as_deref(), d.activated, d.reason.as_str())).collect();
+        assert_eq!(decisions, vec![(Some(first.as_str()), false, "DUPLICATE_EVENT"); 2], "restored: {restore}");
+    }
+
+    let second = report_theft(&mut world);
+    assert_ne!(second, first);
+    dom.process_epoch(&world, 16).unwrap();
+    assert_eq!(dom.instances.len(), 2, "another theft is another event");
+}
+
+/// A trigger on a world condition alone (no event type). The state change is the condition becoming true: the
+/// template starts then, once, and not again in every epoch the condition stays true. When the condition has been
+/// false and is true again, that is another change. The trace records a decision when there is one to make.
+#[test]
+fn a_world_condition_starts_a_template_when_it_becomes_true_and_not_again_while_it_stays_true() {
+    let pack = || {
+        let json = r#"{
+          "pack_id": "example:conditions", "version": "1",
+          "graphs": {"example:famine_relief": {
+            "nodes": [{"id": "example:appeal", "kind": "narrative", "outcomes": [{"id": "ok", "order": 1}]}],
+            "completion_condition": {"op": "lit", "value": "false"},
+            "activation_triggers": [{"id": "example:on_famine", "condition": {"op": "fact_equals", "key": "example:famine", "value": true}}]
+          }}
+        }"#;
+        omen::load::content_pack(&nexus::json::parse(json).unwrap()).unwrap()
+    };
+    let mut world = ReferenceNarrativeWorld::new("world:conditions");
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:conditions", "world:conditions", 1), pack(), &world.capabilities).unwrap();
+    let epoch = |world: &mut ReferenceNarrativeWorld, dom: &mut OmenDomain| {
+        world.advance_tick(1);
+        dom.process_epoch(world, 16).unwrap();
+        (dom.instances.len(), dom.activation_trace().len())
+    };
+    assert_eq!(epoch(&mut world, &mut dom), (0, 1), "tick 1: no famine; the decision not to start is recorded");
+    assert_eq!(dom.activation_trace()[0].reason, "ELIGIBILITY_UNKNOWN", "the world has not said");
+    assert_eq!(epoch(&mut world, &mut dom), (0, 1), "tick 2: nothing changed, nothing more is recorded");
+    world.set_fact("example:famine", Value::Bool(true));
+    assert_eq!(epoch(&mut world, &mut dom), (1, 2), "tick 3: the famine begins and relief starts");
+    let started = dom.activation_trace()[1].clone();
+    assert_eq!((started.activated, started.reason.as_str(), started.event_id.clone(), started.tick), (true, "ACTIVATED", None, 3));
+    for tick in 4..=6 {
+        assert_eq!(epoch(&mut world, &mut dom), (1, 2), "tick {tick}: the famine goes on; it is the same famine");
+    }
+    // The fact that the condition has been acted on is state: a restored domain does not start relief again.
+    let checkpoint = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("dom:conditions", "world:conditions", 1), pack(), &world.capabilities).unwrap();
+    restored.restore_checkpoint(&checkpoint).unwrap();
+    assert_eq!(restored.state_hash(), dom.state_hash());
+    world.advance_tick(1);
+    restored.process_epoch(&world, 16).unwrap();
+    dom.process_epoch(&world, 16).unwrap();
+    assert_eq!((restored.instances.len(), dom.instances.len()), (1, 1), "tick 7");
+    assert_eq!(restored.state_hash(), dom.state_hash());
+
+    world.set_fact("example:famine", Value::Bool(false));
+    assert_eq!(epoch(&mut world, &mut dom), (1, 3), "tick 8: the famine ends");
+    assert_eq!(dom.activation_trace()[2].reason, "ELIGIBILITY_FALSE");
+    world.set_fact("example:famine", Value::Bool(true));
+    assert_eq!(epoch(&mut world, &mut dom), (2, 4), "tick 9: another famine, another relief");
+    assert_eq!(epoch(&mut world, &mut dom), (2, 4), "tick 10");
+}
+
+/// OM-01.T3, the budget: an activation the epoch's budget refuses is not lost with the event that asked for it
+/// (spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED` and preserve pending work"). It is made in a
+/// later epoch, in the order it would have had, also by a domain restored in between.
+#[test]
+fn an_activation_the_budget_refused_is_made_in_a_later_epoch() {
+    let mut world = theft_world();
+    for person in ["person:b", "person:c", "person:d"] {
+        world.add_entity(person, "person", true);
+    }
+    let mut dom = theft_domain(&world);
+    world.advance_tick(1);
+    for suspect in ["person:b", "person:c", "person:d"] {
+        world.emit_event_with("example:theft_committed", Some("person:guard"), vec![suspect.into()], Value::map([("location", "loc:market".into())]));
+    }
+    let suspects = |dom: &OmenDomain| dom.instances.values().map(|i| i.context["suspect"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let r = dom.process_epoch(&world, 1).unwrap();
+    assert_eq!(suspects(&dom), vec!["person:b"], "a budget of one: the first theft, in event order");
+    assert!(r.work_limit_reached, "two activations are pending");
+    let refused: Vec<&str> = dom.activation_trace().iter().filter(|d| d.reason == "BUDGET_EXHAUSTED").map(|d| d.context["suspect"].as_str().unwrap()).collect();
+    assert_eq!(refused, vec!["person:c", "person:d"]);
+
+    // The pending activations are state.
+    let checkpoint = dom.export_checkpoint();
+    let mut restored = theft_domain(&world);
+    restored.restore_checkpoint(&checkpoint).unwrap();
+    assert_eq!(restored.state_hash(), dom.state_hash());
+
+    world.advance_tick(1);
+    for d in [&mut dom, &mut restored] {
+        let r = d.process_epoch(&world, 1).unwrap();
+        assert_eq!((r.events_processed, suspects(d)), (0, vec!["person:b".to_string(), "person:c".to_string()]), "no new event: the pending activation is made");
+        assert!(r.work_limit_reached, "one is still pending");
+    }
+    world.advance_tick(1);
+    let r = dom.process_epoch(&world, 16).unwrap();
+    assert_eq!(suspects(&dom), vec!["person:b", "person:c", "person:d"]);
+    assert!(!r.work_limit_reached);
+    world.advance_tick(1);
+    dom.process_epoch(&world, 16).unwrap();
+    assert_eq!(dom.instances.len(), 3, "each was made once");
+    assert_eq!(dom.activation_trace().iter().filter(|d| d.activated).count(), 3);
+}
+
+/// OM-01.T3, the role constraints: each one refuses the activation and the trace says which.
+#[test]
+fn each_role_constraint_refuses_an_activation_and_the_trace_says_which() {
+    let mut context_map = BTreeMap::new();
+    context_map.insert("suspect".to_string(), "$subject".to_string());
+    context_map.insert("place".to_string(), "location".to_string());
+    context_map.insert("accuser".to_string(), "$actor".to_string());
+    let trigger = GraphTrigger { id: "trigger:theft".into(), event_type: Some("example:theft_committed".into()), condition: None, context_map, max_instances: None, cooldown_ticks: 0, dedup_key: vec!["suspect".into()], priority: 0 };
+    let mut g = inquiry_template_with_trigger(trigger);
+    // The accuser must know of the theft and must not be the suspect.
+    let mut accuser = RoleDef::dynamic("example:accuser", "person");
+    accuser.mode = RoleMode::Context("accuser".into());
+    accuser.required_fact = Some("example:saw_the_theft".into());
+    accuser.distinct_from = vec!["example:suspect".into()];
+    g.add_role(accuser);
+    let mut pack = ContentPack::new("example:constraints", "1");
+    pack.add_graph(g);
+    let mut world = ReferenceNarrativeWorld::new("world:constraints");
+    for (person, available) in [("person:alice", true), ("person:guard", true), ("person:gone", false), ("person:bystander", true)] {
+        world.add_entity(person, "person", available);
+    }
+    world.add_entity("loc:market", "location", true);
+    world.set_belief("person:guard", "example:saw_the_theft", true);
+    world.set_belief("person:alice", "example:saw_the_theft", true);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:constraints", "world:constraints", 1), pack, &world.capabilities).unwrap();
+
+    let cases: [(Option<&str>, &str, Option<&str>, &str); 6] = [
+        (None, "person:alice", Some("loc:market"), "ROLE_CONSTRAINT: missing context key accuser for role example:accuser"),
+        (Some("person:guard"), "person:alice", None, "ROLE_CONSTRAINT: missing context key place for role example:place"),
+        (Some("person:guard"), "person:gone", Some("loc:market"), "ROLE_CONSTRAINT: context role example:suspect entity person:gone unavailable"),
+        (Some("person:bystander"), "person:alice", Some("loc:market"), "ROLE_CONSTRAINT: context role example:accuser entity person:bystander lacks fact example:saw_the_theft"),
+        (Some("person:alice"), "person:alice", Some("loc:market"), "ROLE_CONSTRAINT: role example:accuser must be distinct from example:suspect"),
+        (Some("person:guard"), "person:alice", Some("loc:market"), "ACTIVATED"),
+    ];
+    for (accuser, suspect, place, reason) in cases {
+        world.advance_tick(1);
+        let payload = place.map_or(Value::map([]), |p| Value::map([("location", p.into())]));
+        world.emit_event_with("example:theft_committed", accuser, vec![suspect.into()], payload);
+        dom.process_epoch(&world, 16).unwrap();
+        let decision = dom.activation_trace().last().unwrap();
+        assert_eq!(decision.reason, reason, "accuser {accuser:?}, suspect {suspect}, place {place:?}");
+        assert_eq!((decision.activated, dom.instances.len()), (reason == "ACTIVATED", usize::from(reason == "ACTIVATED")), "{reason}");
+    }
+}

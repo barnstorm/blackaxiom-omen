@@ -257,3 +257,47 @@ fn the_narrative_runner_names_a_reached_work_limit_in_its_code_and_the_pending_w
     assert_eq!((epoch.get("work_limit_reached"), epoch.get("code")), (Some(&false.into()), Some(&Value::Null)));
     assert_eq!(dom.instances[&inst].occurrences.len(), 3);
 }
+
+/// OM-01.T1 over the contract: "A permitted state change activates an applicable template and binds valid
+/// contextual roles without a template-specific controller." The world commits an event; the composition's tick
+/// runs the narrative epoch (B5); the template the content declares for that event is started with its role bound
+/// from the event. Nothing in the host names the template.
+#[test]
+fn a_committed_world_event_starts_the_template_declared_for_it_through_the_composition_tick() {
+    let json = r#"{
+      "pack_id": "example:declared", "version": "1",
+      "graphs": {"example:review": {
+        "roles": [{"id": "example:reviewer", "entity_type": "individual", "mode": "context", "context_key": "reviewer"}],
+        "nodes": [{"id": "example:open_review", "kind": "narrative", "roles": ["example:reviewer"], "outcomes": [{"id": "opened", "order": 1}]}],
+        "completion_condition": {"op": "outcome_is", "node": "example:open_review", "outcome": "opened"},
+        "activation_triggers": [{"id": "example:on_request", "event_type": "example:review_requested", "context_map": {"reviewer": "$subject"}, "dedup_key": ["reviewer"]}]
+      }}
+    }"#;
+    let pack = omen::load::content_pack(&nexus::json::parse(json).unwrap()).unwrap();
+    let mut world = TinyWorld::new();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d7", "tiny:world", 1), pack, &caps()).unwrap();
+    let obs = Observer::unrestricted("coord");
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), narrative: Some("omen:d7".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:declared", &slots, &[&world]).unwrap();
+
+    let rep = comp.step_tick(&mut world, None, Some(&mut dom), &obs, 1, 100).unwrap();
+    assert!(dom.instances.is_empty(), "no event, no instance");
+    assert_eq!(rep.narrative_epoch.unwrap().get("occurrences_selected").and_then(Value::as_int), Some(0));
+
+    world.emit("example:something_else", "individual:7");
+    world.emit("example:review_requested", "individual:7");
+    let rep = comp.step_tick(&mut world, None, Some(&mut dom), &obs, 2, 100).unwrap();
+    let epoch = rep.narrative_epoch.unwrap();
+    assert_eq!((epoch.get("events_processed").and_then(Value::as_int), epoch.get("occurrences_selected").and_then(Value::as_int)), (Some(2), Some(1)));
+    assert_eq!(dom.instances.len(), 1);
+    let inst = dom.instances.values().next().unwrap();
+    assert_eq!((inst.graph_id.as_str(), inst.context.get("reviewer")), ("example:review", Some(&s("individual:7"))));
+    assert_eq!(inst.bindings["example:reviewer"].entities, vec!["individual:7".to_string()]);
+    assert_eq!(inst.status, omen::InstanceStatus::Resolved, "started, its node selected and resolved, and complete, in the tick the event was committed");
+    let decision = dom.activation_trace().last().unwrap();
+    assert_eq!((decision.activated, decision.event_id.as_deref(), decision.trigger_id.as_str()), (true, Some("tiny:ev:2"), "example:on_request"));
+
+    // The next tick reads nothing new and starts nothing.
+    comp.step_tick(&mut world, None, Some(&mut dom), &obs, 3, 100).unwrap();
+    assert_eq!(dom.instances.len(), 1);
+}
