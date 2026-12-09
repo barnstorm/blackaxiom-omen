@@ -12,13 +12,14 @@ pub mod load;
 pub mod logic;
 pub mod nexus_world;
 pub mod provider;
+mod routing;
 pub mod scenario;
 pub mod schema;
 pub mod state;
 pub mod vocabulary;
 
 pub use domain::{
-    ActivationDecision, CandidateExplanation, CandidateStatus, DomainConfig, EpochResult,
+    ActivationDecision, CandidateExplanation, CandidateStatus, DomainConfig, EpochResult, EpochWork,
     OmenDomain, ReachabilityClass, ReachabilityReport, SelectionExplanation, ValidationDiagnostic,
     ValidationReport,
 };

@@ -119,6 +119,22 @@ pub struct EvalResult {
     pub leaves: Vec<LeafTrace>,
 }
 
+/// The payload fields that name an entity an event is about, beside its actor and its subjects.
+pub(crate) const MENTION_PAYLOAD_KEYS: [&str; 4] = ["subject", "actor", "target", "entity"];
+
+/// Whether an event is about `entity`: its actor, one of its subjects, or the entity one of
+/// [`MENTION_PAYLOAD_KEYS`] names. The one rule for a contextual event condition and for the routing index that
+/// brings the event to the instances it could satisfy (spec 9.3).
+pub(crate) fn event_mentions(actor_id: Option<&str>, subject_ids: &[String], payload: &Value, entity: &str) -> bool {
+    actor_id == Some(entity) || subject_ids.iter().any(|s| s == entity) || MENTION_PAYLOAD_KEYS.iter().any(|k| payload.get(k).and_then(Value::as_str) == Some(entity))
+}
+
+/// What an instance-scoped event condition of `inst` is about: the instance itself, by its id, and the entities
+/// its context names. The context is the instance's from its creation and does not change (spec 11.1 step 1).
+pub(crate) fn instance_event_targets(inst: &GraphInstance) -> impl Iterator<Item = &str> {
+    std::iter::once(inst.instance_id.as_str()).chain(inst.context.values().filter_map(Value::as_str))
+}
+
 /// Pure, deterministic, side-effect-free condition evaluator (spec 9.2, AT-41).
 pub fn evaluate_cond(
     expr: &CondExpr,
@@ -217,11 +233,7 @@ fn eval_rec(
                 payload_equals.iter().all(|(k, expected)| ev.payload.get(k) == Some(expected))
             };
             let mentions = |ev: &crate::state::MatchedEvent, entity: &str| -> bool {
-                ev.actor_id.as_deref() == Some(entity)
-                    || ev.subject_ids.iter().any(|s| s == entity)
-                    || ["subject", "actor", "target", "entity"]
-                        .iter()
-                        .any(|k| ev.payload.get(k).and_then(Value::as_str) == Some(entity))
+                event_mentions(ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload, entity)
             };
             let v = match scope {
                 EventScope::Global => {
@@ -233,16 +245,10 @@ fn eval_rec(
                     if hit { TriBool::True } else { TriBool::False }
                 }
                 EventScope::Instance => {
-                    let mut targets: Vec<&str> = vec![inst.instance_id.as_str()];
-                    for cv in inst.context.values() {
-                        if let Some(s) = cv.as_str() {
-                            targets.push(s);
-                        }
-                    }
                     let hit = inst.matched_events.iter().any(|ev| {
                         ev.event_type == *event_type
                             && payload_ok(ev)
-                            && targets.iter().any(|t| mentions(ev, t))
+                            && instance_event_targets(inst).any(|t| mentions(ev, t))
                     });
                     if hit { TriBool::True } else { TriBool::False }
                 }

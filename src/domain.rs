@@ -5,12 +5,13 @@
 use crate::decision::{reason, source, DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
 use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBool};
 use crate::provider::WorldView;
+use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
     ContentPack, ControlPolicy, EdgeKind, GraphDef, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
-    InstanceStatus, MatchedEvent, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
+    InstanceStatus, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
     OccurrenceStatus, RequestStatus,
 };
 use crate::vocabulary::{InputType, JournalEventType, DISCLOSE, PLACE_HOLD, PUBLIC_POLICY, RELEASE_HOLD};
@@ -31,6 +32,13 @@ pub struct DomainConfig {
     pub max_binding_search: usize,
     pub max_zero_time_cycles: usize,
     pub max_occurrences_per_epoch: usize,
+    /// How an epoch finds its work (spec 9.3, 28). True, the default: a committed event goes to the instances whose
+    /// conditions it can reach, through an index by event type and entity, and a round evaluates the candidates
+    /// that an event, an input or an outcome made stale, and those that depend on the world or the clock. False:
+    /// the reference full scan, every event put to every instance and every node of every running instance
+    /// evaluated in every round. Both leave the same state and select the same occurrences (AT-06,
+    /// `tests/routing_perf.rs`); the full scan is kept to verify that.
+    pub indexed_routing: bool,
 }
 
 impl DomainConfig {
@@ -42,6 +50,7 @@ impl DomainConfig {
             max_binding_search: 256,
             max_zero_time_cycles: 16,
             max_occurrences_per_epoch: 64,
+            indexed_routing: true,
         }
     }
 }
@@ -143,6 +152,18 @@ pub struct EpochResult {
     pub deferred: Vec<(String, String, String)>,
 }
 
+/// What the most recent epoch examined (spec 28: "evaluated predicate count"; "Verify that indexed evaluation
+/// reduces unnecessary evaluations relative to a full scan"). A measure, not state: it is in no checkpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EpochWork {
+    /// How many times a committed event was put to an instance.
+    pub routing_checks: usize,
+    /// How many node candidates were evaluated, over the epoch's rounds.
+    pub nodes_evaluated: usize,
+    /// How many predicate leaves those evaluations read (eligibility and constraints).
+    pub predicates_evaluated: usize,
+}
+
 #[derive(Clone, Debug)]
 struct StoredInputReceipt {
     payload_hash: String,
@@ -157,6 +178,14 @@ impl StoredInputReceipt {
     fn from_value(v: &Value) -> Result<Self> {
         Ok(StoredInputReceipt { payload_hash: req_str(v, "payload_hash")?, receipt: Receipt::from_value(req(v, "receipt")?)? })
     }
+}
+
+/// What the scheduler finds for one node of one instance at a frontier.
+enum NodeVerdict {
+    /// Eligible, with a valid provisional binding set (spec 4, "Candidate").
+    Candidate { score: i64, bindings: BTreeMap<String, Vec<String>>, roles: Vec<RoleChoice> },
+    /// Not a candidate, or one that cannot be selected now: the reason code.
+    Left(String),
 }
 
 /// The Conditional Narrative Graph runtime domain (spec 5, 19, 22).
@@ -180,6 +209,9 @@ pub struct OmenDomain {
     trigger_dedup_events: BTreeSet<String>,
     trigger_counts: BTreeMap<String, u32>,
     trigger_last_tick: BTreeMap<String, Tick>,
+    /// Derived from the content and the instances; see `crate::routing`.
+    event_index: EventIndex,
+    last_epoch_work: EpochWork,
     next_id: u64,
     next_event_seq: u64,
     /// When true, this domain is an isolated counterfactual analysis branch (AT-38).
@@ -208,6 +240,8 @@ impl Clone for OmenDomain {
             trigger_dedup_events: self.trigger_dedup_events.clone(),
             trigger_counts: self.trigger_counts.clone(),
             trigger_last_tick: self.trigger_last_tick.clone(),
+            event_index: self.event_index.clone(),
+            last_epoch_work: self.last_epoch_work,
             next_id: self.next_id,
             next_event_seq: self.next_event_seq,
             analysis_mode: self.analysis_mode,
@@ -340,6 +374,7 @@ impl OmenDomain {
                 ));
             }
         }
+        let event_index = EventIndex::from_pack(&content);
         Ok(OmenDomain {
             cfg,
             content,
@@ -357,6 +392,8 @@ impl OmenDomain {
             trigger_dedup_events: BTreeSet::new(),
             trigger_counts: BTreeMap::new(),
             trigger_last_tick: BTreeMap::new(),
+            event_index,
+            last_epoch_work: EpochWork::default(),
             next_id: 1,
             next_event_seq: 1,
             analysis_mode: false,
@@ -435,10 +472,16 @@ impl OmenDomain {
         }
         let inst_id = self.alloc_id("instance");
         let inst = GraphInstance::new(&inst_id, graph_id, context);
+        self.event_index.add_instance(&self.content, &inst);
         self.instances.insert(inst_id.clone(), inst);
         self.revision += 1;
         self.emit_event(JournalEventType::GraphInstantiated, &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], PUBLIC_POLICY);
         Ok(inst_id)
+    }
+
+    /// What the most recent `process_epoch` examined (spec 28).
+    pub fn last_epoch_work(&self) -> EpochWork {
+        self.last_epoch_work
     }
 
     /// Submits an authorized host input with idempotency, conflict detection, and expected revision check (spec 22.1, AT-20..25, AT-29, AT-30).
@@ -506,6 +549,7 @@ impl OmenDomain {
                     }
                     (req.instance_id.clone(), req.occurrence_id.clone(), was_term)
                 };
+                self.event_index.touch(&inst_id);
                 if already_terminal {
                     // AT-25: Late result recorded in journal, terminal occurrence unchanged.
                     self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into())]), vec![], PUBLIC_POLICY);
@@ -529,6 +573,7 @@ impl OmenDomain {
                         req.parameters.get("content_ref").and_then(Value::as_str).unwrap_or("").to_string(),
                     )
                 };
+                self.event_index.touch(&inst_id);
                 let did = self.alloc_id("disclosure");
                 let tick = self.tick;
                 if let Some(inst) = self.instances.get_mut(&inst_id) {
@@ -565,6 +610,7 @@ impl OmenDomain {
                 ob.status = st;
                 ob.disposition = Some(disp.clone());
                 let ob_id = ob.obligation_id.clone();
+                self.event_index.touch(&inst_id);
                 self.emit_event(JournalEventType::ObligationDisposed, &inst_id, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disp.as_str().into())]), vec![], PUBLIC_POLICY);
             }
             Some(InputType::SuspendInstance) => {
@@ -601,6 +647,7 @@ impl OmenDomain {
                 });
                 rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause, tick));
                 rec.entities = vec![new_ent.clone()];
+                self.event_index.touch(&inst_id);
                 let hold = rdef.hold.clone();
                 // The world's hold follows the role: off the one who left it, onto the one who has it now.
                 for e in old.iter().filter(|e| **e != new_ent) {
@@ -735,6 +782,8 @@ impl OmenDomain {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "world_id mismatch"));
         }
         self.tick = world.tick();
+        self.last_epoch_work = EpochWork::default();
+        let indexed = self.cfg.indexed_routing;
 
         // Step 1-3: read the committed inputs after the cursor; a gap in them stops the epoch here, the cursor
         // where it was and nothing else done (spec 19.1 step 2, 20; AT-33). The cursor is the view's: a page may
@@ -761,76 +810,59 @@ impl OmenDomain {
         // Step 4a: Evaluate declared graph-level activation triggers (OM-01.T1–T3).
         self.evaluate_graph_triggers(world, &world_events, max_sel)?;
 
-        for inst in self.instances.values_mut() {
-            for ev in &world_events {
-                inst.seen_event_types.insert(ev.event_type.clone());
-                inst.event_last_tick.insert(ev.event_type.clone(), ev.tick);
-                if !inst.status.is_terminal() && !inst.matched_events.iter().any(|m| m.event_id == ev.event_id) {
-                    inst.matched_events.push(MatchedEvent {
-                        event_id: ev.event_id.clone(),
-                        event_type: ev.event_type.clone(),
-                        tick: ev.tick,
-                        actor_id: ev.actor_id.clone(),
-                        subject_ids: ev.subject_ids.clone(),
-                        payload: ev.payload.clone(),
-                    });
-                }
-            }
-        }
+        // Step 4b: put the committed events, in their order, to the instances (spec 9.3). An instance a trigger
+        // has just started receives the batch that started it.
+        self.last_epoch_work.routing_checks = self.event_index.route(&self.content, &mut self.instances, &world_events, indexed);
 
         // Step 5: Process obligation escalations (once per threshold, AT-28) and active occurrence timeouts/invalidations.
-        let inst_ids: Vec<String> = self.instances.keys().cloned().collect();
-        for iid in &inst_ids {
-            let graph_id = self.instances[iid].graph_id.clone();
-            let graph = self.content.graphs[&graph_id].clone();
-            let tick = self.tick;
-            // Escalations
-            let mut escalations_to_apply: Vec<(String, String, i64, Option<String>, Option<String>)> = Vec::new();
-            if let Some(inst) = self.instances.get(iid) {
-                for ob in inst.obligations.values() {
-                    if ob.status != ObligationStatus::Open {
-                        continue;
-                    }
-                    if let Some(odef) = graph.obligations.get(&ob.definition_id) {
-                        for step in &odef.escalation {
-                            if tick - ob.created_tick >= step.after_ticks && !ob.applied_escalations.contains(&step.id) {
-                                escalations_to_apply.push((
-                                    ob.obligation_id.clone(),
-                                    step.id.clone(),
-                                    step.urgency_delta,
-                                    step.target_node.clone(),
-                                    step.activate_gate.clone(),
-                                ));
-                            }
+        let tick = self.tick;
+        type Escalation = (String, String, i64, Option<String>, Option<String>);
+        let mut due: Vec<(String, Vec<Escalation>, Vec<String>)> = Vec::new();
+        for (iid, inst) in &self.instances {
+            let graph = &self.content.graphs[&inst.graph_id];
+            let mut escalations: Vec<Escalation> = Vec::new();
+            for ob in inst.obligations.values() {
+                if ob.status != ObligationStatus::Open {
+                    continue;
+                }
+                if let Some(odef) = graph.obligations.get(&ob.definition_id) {
+                    for step in &odef.escalation {
+                        if tick - ob.created_tick >= step.after_ticks && !ob.applied_escalations.contains(&step.id) {
+                            escalations.push((ob.obligation_id.clone(), step.id.clone(), step.urgency_delta, step.target_node.clone(), step.activate_gate.clone()));
                         }
                     }
                 }
             }
-            for (ob_id, step_id, delta, target_node, gate) in escalations_to_apply {
-                if let Some(inst) = self.instances.get_mut(iid) {
-                    if let Some(ob) = inst.obligations.get_mut(&ob_id) {
-                        ob.applied_escalations.insert(step_id.clone());
-                    }
-                    if let Some(tn) = target_node {
-                        *inst.urgency_adjustments.entry(tn).or_insert(0) += delta;
-                    }
-                    if let Some(g) = gate {
-                        inst.active_gates.insert(g);
-                    }
-                }
-                self.emit_event(JournalEventType::ObligationEscalated, iid, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("step", step_id.as_str().into())]), vec![], PUBLIC_POLICY);
-            }
-
-            // Active occurrence timeouts
-            let expired_occs: Vec<String> = self.instances[iid]
+            let expired: Vec<String> = inst
                 .occurrences
                 .values()
                 .filter(|o| !o.status.is_terminal() && o.deadline_tick.map_or(false, |d| tick >= d))
                 .map(|o| o.occurrence_id.clone())
                 .collect();
-            for oid in expired_occs {
+            if !escalations.is_empty() || !expired.is_empty() {
+                due.push((iid.clone(), escalations, expired));
+            }
+        }
+        for (iid, escalations, expired) in &due {
+            self.event_index.touch(iid);
+            for (ob_id, step_id, delta, target_node, gate) in escalations {
+                if let Some(inst) = self.instances.get_mut(iid) {
+                    if let Some(ob) = inst.obligations.get_mut(ob_id) {
+                        ob.applied_escalations.insert(step_id.clone());
+                    }
+                    if let Some(tn) = target_node {
+                        *inst.urgency_adjustments.entry(tn.clone()).or_insert(0) += *delta;
+                    }
+                    if let Some(g) = gate {
+                        inst.active_gates.insert(g.clone());
+                    }
+                }
+                self.emit_event(JournalEventType::ObligationEscalated, iid, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("step", step_id.as_str().into())]), vec![], PUBLIC_POLICY);
+            }
+            // Active occurrence timeouts
+            for oid in expired {
                 let keys = {
-                    let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(&oid).unwrap();
+                    let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(oid).unwrap();
                     let _ = occ.transition(OccurrenceStatus::Expired);
                     occ.exclusion_keys.clone()
                 };
@@ -839,7 +871,7 @@ impl OmenDomain {
                         self.reservations.remove(&k);
                     }
                 }
-                self.emit_event(JournalEventType::NodeExpired, iid, None, Some(&oid), Value::map([("occurrence_id", oid.as_str().into())]), vec![], PUBLIC_POLICY);
+                self.emit_event(JournalEventType::NodeExpired, iid, None, Some(oid), Value::map([("occurrence_id", oid.as_str().into())]), vec![], PUBLIC_POLICY);
             }
         }
 
@@ -847,126 +879,83 @@ impl OmenDomain {
         let mut selected_count = 0usize;
         let mut requests_created = 0usize;
         let mut work_limit_reached = false;
-        let mut last_deferred: Vec<(String, String, String)> = Vec::new();
-        let mut seen_zero_time_hashes: BTreeSet<String> = BTreeSet::new();
+        let mut evaluated = false;
+        let mut seen_zero_time_revisions: BTreeSet<u64> = BTreeSet::new();
 
         for _round in 0..self.cfg.max_zero_time_cycles {
             if selected_count >= max_sel {
                 work_limit_reached = true;
                 break;
             }
-            let cur_hash = self.state_hash();
-            if !seen_zero_time_hashes.insert(cur_hash) {
-                // AT-34: Zero-time equivalent state cycle detected and suspended
+            // AT-34: a zero-time chain that returns to a state it was in is stopped. The state carries the
+            // revision, and a round goes on to the next only after a selection, which raises it: a state can repeat
+            // only where the revision does. The revision is compared, so the whole state is not hashed in every
+            // round of every epoch.
+            if !seen_zero_time_revisions.insert(self.revision) {
                 let dom_id = self.cfg.domain_id.clone();
                 self.emit_event(JournalEventType::CycleDetected, &dom_id, None, None, Value::map([("reason", "ZERO_TIME_CYCLE".into())]), vec![], PUBLIC_POLICY);
                 break;
             }
 
-            // Collect eligible candidates across all running instances
+            // Spec 15.2 step 1: "Enumerate dirty candidates and retain still-valid candidates from the current
+            // frontier." With the index, the round evaluates the candidates that are stale and those that depend on
+            // the world or the clock; without, every node of every running instance. A node that is not evaluated
+            // keeps the reason it was last left unselected for.
+            let plan = self.event_index.take_plan(&self.instances, indexed);
+            evaluated = true;
             let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>)> = Vec::new();
-            let mut deferred_reasons: Vec<(String, String)> = Vec::new();
-            let mut deferred: Vec<(String, String, String)> = Vec::new();
-
-            for iid in &inst_ids {
+            for (iid, stale_nodes) in &plan {
                 let inst = &self.instances[iid];
-                if inst.status != InstanceStatus::Running {
-                    continue;
-                }
                 let graph = &self.content.graphs[&inst.graph_id];
-                for (nid, node) in &graph.nodes {
-                    // The repeat limit, as far as it can be known before the roles are bound (a limit per binding
-                    // is checked once they are).
-                    if !self.repeat_allows(inst, node, None) {
-                        deferred_reasons.push((nid.clone(), "REPEAT_EXHAUSTED".into()));
-                        deferred.push((iid.clone(), nid.clone(), "REPEAT_EXHAUSTED".into()));
-                        continue;
-                    }
-                    // Check `Requires` edges (AT-08)
-                    let req_ok = graph.edges.iter().filter(|e| e.target_node == *nid && e.kind == EdgeKind::Requires).all(|e| {
-                        inst.occurrences.values().any(|o| {
-                            o.node_id == e.source_node
-                                && o.status == OccurrenceStatus::Resolved
-                                && e.source_outcome.as_ref().map_or(true, |so| o.outcome_id.as_deref() == Some(so.as_str()))
-                        })
-                    });
-                    if !req_ok {
-                        deferred_reasons.push((nid.clone(), "DEPENDENCY_BLOCKED".into()));
-                        deferred.push((iid.clone(), nid.clone(), "DEPENDENCY_BLOCKED".into()));
-                        continue;
-                    }
-                    // Resolve provisional bindings (AT-10, AT-12). A dynamic role is a choice: put to the decision
-                    // point when the domain has one, else taken in fixed order (spec 11; rule 3; D5).
+                let nodes: Vec<(&String, &NodeDef)> = match stale_nodes {
+                    None => graph.nodes.iter().collect(),
+                    Some(ids) => ids.iter().filter_map(|nid| graph.nodes.get_key_value(nid)).collect(),
+                };
+                for (nid, node) in nodes {
+                    self.last_epoch_work.nodes_evaluated += 1;
+                    // A dynamic role is a choice: put to the decision point when the domain has one, else taken in
+                    // fixed order (spec 11; rule 3; D5).
                     let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
-                    let (bindings, roles) = match Self::resolve_roles(&self.cfg, point, world, graph, inst, node) {
-                        Ok(resolved) => resolved,
-                        Err(e) => {
-                            deferred_reasons.push((nid.clone(), format!("BINDING_UNAVAILABLE: {}", e.message)));
-                            deferred.push((iid.clone(), nid.clone(), format!("BINDING_UNAVAILABLE: {}", e.message)));
-                            continue;
+                    match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, point, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
+                        NodeVerdict::Candidate { score, bindings, roles } => {
+                            self.event_index.clear_reason(iid, nid);
+                            candidates.push((score, iid.clone(), nid.clone(), bindings, node.exclusion_keys.clone(), roles));
                         }
-                    };
-                    if !self.repeat_allows(inst, node, Some(&bindings)) {
-                        deferred_reasons.push((nid.clone(), "REPEAT_EXHAUSTED".into()));
-                        deferred.push((iid.clone(), nid.clone(), "REPEAT_EXHAUSTED".into()));
-                        continue;
+                        // Another occurrence holds the key: the node is eligible, and is looked at again whenever
+                        // a round is, since nothing in its own instance changes when the key is released.
+                        NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => self.event_index.leave_eligible(iid, nid, EXCLUSION_RESERVED),
+                        NodeVerdict::Left(reason) => self.event_index.set_reason(iid, nid, reason),
                     }
-                    // Evaluate 3-valued eligibility (AT-03, AT-04, AT-05: only True authorizes selection)
-                    let ev = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
-                    if ev.value != TriBool::True {
-                        deferred_reasons.push((nid.clone(), format!("ELIGIBILITY_{}", ev.value.as_str().to_uppercase())));
-                        continue;
-                    }
-                    // Evaluate hard & soft constraints (AT-14)
-                    let mut hard_blocked = false;
-                    let mut soft_pen = 0i64;
-                    for c in &graph.constraints {
-                        if c.target_node.as_deref().map_or(false, |tn| tn != nid.as_str()) {
-                            continue;
-                        }
-                        if evaluate_cond(&c.condition, world, inst, &bindings, None).value == TriBool::True {
-                            if c.hard {
-                                hard_blocked = true;
-                                deferred_reasons.push((nid.clone(), c.reason_code.clone()));
-                                break;
-                            } else {
-                                soft_pen += c.soft_penalty;
-                            }
-                        }
-                    }
-                    if hard_blocked {
-                        continue;
-                    }
-                    // Check shared exclusion keys (AT-09)
-                    if node.exclusion_keys.iter().any(|k| self.reservations.contains_key(k)) {
-                        deferred_reasons.push((nid.clone(), "EXCLUSION_RESERVED".into()));
-                        continue;
-                    }
-                    // Reference 7-term score (spec 15.1, AT-13)
-                    let urgency = inst.urgency_adjustments.get(nid).copied().unwrap_or(0);
-                    let recurrence_pen = (inst.node_selected_counts.get(nid).copied().unwrap_or(0) as i64) * 10;
-                    let score = node.priority + urgency - recurrence_pen - node.cost - soft_pen;
-                    candidates.push((score, iid.clone(), nid.clone(), bindings, node.exclusion_keys.clone(), roles));
                 }
             }
 
-            last_deferred = deferred;
             if candidates.is_empty() {
                 break;
             }
             // Deterministic sort: descending score, then instance_id, node_id (spec 15.2, AT-13)
             candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
             let total_cands = candidates.len();
+            let deferred_reasons: Vec<(String, String)> = self.event_index.unselected(&self.instances).map(|(_, nid, reason)| (nid.clone(), reason.clone())).collect();
 
             let mut selected_any_this_round = false;
-            for (score, iid, nid, bindings, excl_keys, roles) in candidates {
+            let mut ranked = candidates.into_iter();
+            while let Some((score, iid, nid, bindings, excl_keys, roles)) = ranked.next() {
                 if selected_count >= max_sel {
+                    // Spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED` and preserve pending work."
+                    // This candidate and those ranked after it stay eligible for the next epoch.
                     work_limit_reached = true;
+                    self.event_index.leave_eligible(&iid, &nid, WORK_LIMIT_REACHED);
+                    for (_, i, n, _, _, _) in ranked.by_ref() {
+                        self.event_index.leave_eligible(&i, &n, WORK_LIMIT_REACHED);
+                    }
                     break;
                 }
                 if excl_keys.iter().any(|k| self.reservations.contains_key(k)) {
+                    // A candidate ranked above it took the key in this round (spec 15.2 step 6).
+                    self.event_index.leave_eligible(&iid, &nid, EXCLUSION_RESERVED);
                     continue;
                 }
+                self.event_index.touch(&iid);
                 let occ_id = self.alloc_id("occurrence");
                 let graph_id = self.instances[&iid].graph_id.clone();
                 let node = self.content.graphs[&graph_id].nodes[&nid].clone();
@@ -1072,38 +1061,49 @@ impl OmenDomain {
             }
         }
 
+        // Spec 15.2 step 8: what the last round evaluated left unselected, and why.
+        let deferred: Vec<(String, String, String)> = if evaluated {
+            self.event_index
+                .unselected(&self.instances)
+                .filter(|(_, _, reason)| matches!(reason.as_str(), "REPEAT_EXHAUSTED" | "DEPENDENCY_BLOCKED") || reason.starts_with("BINDING_UNAVAILABLE"))
+                .map(|(iid, nid, reason)| (iid.clone(), nid.clone(), reason.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // Step 9: Evaluate graph completion conditions (AT-27, AT-29: required open obligations block completion).
-        for iid in &inst_ids {
-            let graph_id = self.instances[iid].graph_id.clone();
-            let graph = self.content.graphs[&graph_id].clone();
-            if self.instances[iid].status != InstanceStatus::Running {
-                continue;
-            }
-            let has_open_required = self.instances[iid].obligations.values().any(|o| o.closure_required && !o.status.is_terminal());
-            if has_open_required {
-                continue;
-            }
-            let comp = evaluate_cond(&graph.completion_condition, world, &self.instances[iid], &BTreeMap::new(), None);
-            if comp.value == TriBool::True && !self.instances[iid].occurrences.is_empty() {
-                // Check outcome groups if configured
-                let groups_ok = graph.outcome_groups.iter().all(|grp| {
-                    let count = self.instances[iid]
-                        .occurrences
-                        .values()
-                        .filter(|o| o.outcome_id.as_ref().map_or(false, |oid| grp.member_outcomes.iter().any(|(mn, mo)| mn == &o.node_id && mo == oid)))
-                        .count();
-                    count >= grp.min_count && count <= grp.max_count
-                });
-                if groups_ok {
-                    self.instances.get_mut(iid).unwrap().status = InstanceStatus::Resolved;
-                    self.revision += 1;
-                    // The story no longer needs them: give the world's holds back.
-                    let held: Vec<(String, String)> = self.holds.values().filter(|(i, _, _)| i == iid).map(|(_, r, e)| (r.clone(), e.clone())).collect();
-                    for (r, e) in held {
-                        self.release_hold(iid, &r, &e);
-                    }
-                    self.emit_event(JournalEventType::GraphResolved, iid, None, None, Value::map([("graph_id", graph_id.as_str().into())]), vec![], PUBLIC_POLICY);
+        // With the index, of the instances something happened to and of those whose completion the world or the
+        // clock decides; without, of every running instance.
+        for iid in self.event_index.take_completions(&self.instances, indexed) {
+            let resolves = {
+                let inst = &self.instances[&iid];
+                let graph = &self.content.graphs[&inst.graph_id];
+                let has_open_required = inst.obligations.values().any(|o| o.closure_required && !o.status.is_terminal());
+                !has_open_required
+                    && !inst.occurrences.is_empty()
+                    && evaluate_cond(&graph.completion_condition, world, inst, &BTreeMap::new(), None).value == TriBool::True
+                    // Check outcome groups if configured
+                    && graph.outcome_groups.iter().all(|grp| {
+                        let count = inst
+                            .occurrences
+                            .values()
+                            .filter(|o| o.outcome_id.as_ref().map_or(false, |oid| grp.member_outcomes.iter().any(|(mn, mo)| mn == &o.node_id && mo == oid)))
+                            .count();
+                        count >= grp.min_count && count <= grp.max_count
+                    })
+            };
+            if resolves {
+                let graph_id = self.instances[&iid].graph_id.clone();
+                self.instances.get_mut(&iid).unwrap().status = InstanceStatus::Resolved;
+                self.revision += 1;
+                self.event_index.drop_instance(&self.content, &self.instances[&iid]);
+                // The story no longer needs them: give the world's holds back.
+                let held: Vec<(String, String)> = self.holds.values().filter(|(i, _, _)| *i == iid).map(|(_, r, e)| (r.clone(), e.clone())).collect();
+                for (r, e) in held {
+                    self.release_hold(&iid, &r, &e);
                 }
+                self.emit_event(JournalEventType::GraphResolved, &iid, None, None, Value::map([("graph_id", graph_id.as_str().into())]), vec![], PUBLIC_POLICY);
             }
         }
 
@@ -1115,8 +1115,80 @@ impl OmenDomain {
             requests_created,
             work_limit_reached,
             history_gap: false,
-            deferred: last_deferred,
+            deferred,
         })
+    }
+
+    /// One node of one running instance at the current frontier (spec 15.2 steps 2 to 4): a candidate with its
+    /// score and provisional bindings, or the first reason it is not one. Adds the predicate leaves it read to
+    /// `predicates`.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_node(
+        cfg: &DomainConfig,
+        tick: Tick,
+        reservations: &BTreeMap<String, String>,
+        point: Option<&mut dyn DecisionPoint>,
+        world: &dyn WorldView,
+        graph: &GraphDef,
+        inst: &GraphInstance,
+        node: &NodeDef,
+        predicates: &mut usize,
+    ) -> NodeVerdict {
+        let nid = &node.id;
+        // The repeat limit, as far as it can be known before the roles are bound (a limit per binding is checked
+        // once they are).
+        if !Self::repeat_allows_at(tick, inst, node, None) {
+            return NodeVerdict::Left("REPEAT_EXHAUSTED".into());
+        }
+        // Check `Requires` edges (AT-08)
+        let req_ok = graph.edges.iter().filter(|e| e.target_node == *nid && e.kind == EdgeKind::Requires).all(|e| {
+            inst.occurrences.values().any(|o| {
+                o.node_id == e.source_node
+                    && o.status == OccurrenceStatus::Resolved
+                    && e.source_outcome.as_ref().map_or(true, |so| o.outcome_id.as_deref() == Some(so.as_str()))
+            })
+        });
+        if !req_ok {
+            return NodeVerdict::Left("DEPENDENCY_BLOCKED".into());
+        }
+        // Resolve provisional bindings (AT-10, AT-12).
+        let (bindings, roles) = match Self::resolve_roles(cfg, point, world, graph, inst, node) {
+            Ok(resolved) => resolved,
+            Err(e) => return NodeVerdict::Left(format!("BINDING_UNAVAILABLE: {}", e.message)),
+        };
+        if !Self::repeat_allows_at(tick, inst, node, Some(&bindings)) {
+            return NodeVerdict::Left("REPEAT_EXHAUSTED".into());
+        }
+        // Evaluate 3-valued eligibility (AT-03, AT-04, AT-05: only True authorizes selection)
+        let ev = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
+        *predicates += ev.leaves.len();
+        if ev.value != TriBool::True {
+            return NodeVerdict::Left(format!("ELIGIBILITY_{}", ev.value.as_str().to_uppercase()));
+        }
+        // Evaluate hard & soft constraints (AT-14)
+        let mut soft_pen = 0i64;
+        for c in &graph.constraints {
+            if c.target_node.as_deref().map_or(false, |tn| tn != nid.as_str()) {
+                continue;
+            }
+            let held = evaluate_cond(&c.condition, world, inst, &bindings, None);
+            *predicates += held.leaves.len();
+            if held.value == TriBool::True {
+                if c.hard {
+                    return NodeVerdict::Left(c.reason_code.clone());
+                }
+                soft_pen += c.soft_penalty;
+            }
+        }
+        // Check shared exclusion keys (AT-09)
+        if node.exclusion_keys.iter().any(|k| reservations.contains_key(k)) {
+            return NodeVerdict::Left(EXCLUSION_RESERVED.into());
+        }
+        // Reference 7-term score (spec 15.1, AT-13)
+        let urgency = inst.urgency_adjustments.get(nid).copied().unwrap_or(0);
+        let recurrence_pen = (inst.node_selected_counts.get(nid).copied().unwrap_or(0) as i64) * 10;
+        let score = node.priority + urgency - recurrence_pen - node.cost - soft_pen;
+        NodeVerdict::Candidate { score, bindings, roles }
     }
 
     fn evaluate_immediate_outcomes(
@@ -1362,6 +1434,10 @@ impl OmenDomain {
     /// uses, as many occurrences as `max_count` may not be in flight for one key at once ("a once-only node shall
     /// not produce multiple concurrent occurrences for the same repeat key").
     fn repeat_allows(&self, inst: &GraphInstance, node: &NodeDef, bindings: Option<&BTreeMap<String, Vec<String>>>) -> bool {
+        Self::repeat_allows_at(self.tick, inst, node, bindings)
+    }
+
+    fn repeat_allows_at(tick: Tick, inst: &GraphInstance, node: &NodeDef, bindings: Option<&BTreeMap<String, Vec<String>>>) -> bool {
         let Some(key) = node.repeat.scope.key(&node.id, bindings) else { return true };
         let count = if node.repeat.count_on_select {
             inst.repeat_selected_counts.get(&key).copied().unwrap_or(0)
@@ -1378,7 +1454,7 @@ impl OmenDomain {
         // AT-17: Cooldown checks tick difference; repeated calls at the same tick do not replenish capacity
         if node.repeat.cooldown_ticks > 0 {
             if let Some(&last) = inst.repeat_last_tick.get(&key) {
-                if self.tick - last < node.repeat.cooldown_ticks {
+                if tick - last < node.repeat.cooldown_ticks {
                     return false;
                 }
             }
@@ -1623,18 +1699,30 @@ impl OmenDomain {
         // Collect candidate trigger firings across all graphs in deterministic order:
         // descending priority, then graph_id, trigger_id, event sequence.
         let mut candidates: Vec<(i64, String, String, u64, Option<nexus::Event>)> = Vec::new();
-        for (gid, g) in &self.content.graphs {
-            for trig in &g.activation_triggers {
-                match &trig.event_type {
-                    Some(et) => {
-                        for ev in world_events {
-                            if ev.event_type == *et {
-                                candidates.push((trig.priority, gid.clone(), trig.id.clone(), ev.sequence, Some(ev.clone())));
+        if self.cfg.indexed_routing {
+            // The triggers on each event's type, from the index; the order below does not depend on how they were found.
+            for ev in world_events {
+                for (priority, gid, tid) in self.event_index.triggers_by_type.get(&ev.event_type).into_iter().flatten() {
+                    candidates.push((*priority, gid.clone(), tid.clone(), ev.sequence, Some(ev.clone())));
+                }
+            }
+            for (priority, gid, tid) in &self.event_index.condition_triggers {
+                candidates.push((*priority, gid.clone(), tid.clone(), 0, None));
+            }
+        } else {
+            for (gid, g) in &self.content.graphs {
+                for trig in &g.activation_triggers {
+                    match &trig.event_type {
+                        Some(et) => {
+                            for ev in world_events {
+                                if ev.event_type == *et {
+                                    candidates.push((trig.priority, gid.clone(), trig.id.clone(), ev.sequence, Some(ev.clone())));
+                                }
                             }
                         }
-                    }
-                    None => {
-                        candidates.push((trig.priority, gid.clone(), trig.id.clone(), 0, None));
+                        None => {
+                            candidates.push((trig.priority, gid.clone(), trig.id.clone(), 0, None));
+                        }
                     }
                 }
             }
@@ -2128,7 +2216,12 @@ impl OmenDomain {
             next_event_seq: u64::try_from(req_int(state, "next_event_seq")?).map_err(|_| bad("next_event_seq out of range".into()))?,
             analysis_mode: self.analysis_mode,
             decision_point: None,
+            event_index: EventIndex::from_pack(&self.content),
+            last_epoch_work: EpochWork::default(),
         };
+        for inst in restored.instances.values() {
+            restored.event_index.add_instance(&restored.content, inst);
+        }
         // Spec 27.3 steps 4-5: the records read back are the ones written (the state hashes to the saved hash),
         // the journal cursor is the journal's head, and the invariants hold.
         let hash = restored.state_hash();

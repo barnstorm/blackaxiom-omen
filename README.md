@@ -114,6 +114,25 @@ The domain only asks. The world provider decides and enforces (EDICT's entity ho
 against the reference world. No test in this tree puts an OMEN hold to EDICT: the one that did was
 `blackaxiom-link/tests/narrative.rs`, and link is deleted on `vision`.
 
+## Which instances an event reaches
+
+Spec 9.3: "Index predicates by dependencies. On a committed event, mark affected expressions dirty." A domain puts
+a committed world event to the instances whose conditions it can reach and evaluates again only the candidates that
+are stale: those an event reached, those of an instance whose own state changed, those left eligible and unselected,
+and those that read the world, the clock or a choice (evaluated every round, since a provider gives no dependency
+information for them). `DomainConfig::indexed_routing = false` takes the reference full scan instead: every event
+to every instance, every node of every running instance in every round. Both leave the same state, journal and
+selections (AT-06). The index is derived: it is in no checkpoint and no state hash, and a restore builds it again.
+
+What an event leaves in an instance: its type, always (`seen_event_types`); its tick, for a type a condition names
+without a context (`event_last_tick`); a record (`matched_events`), when an `event_matched` condition of the graph
+could ever be satisfied by it. An instance-scoped condition keeps events about the instance (its id, or an entity its
+context names). A role-scoped one keeps every event of its type, unless the role is fixed or from the context and
+forbids replacement, when only events about its one entity are kept. An event published again under its id is kept
+once. `OmenDomain::last_epoch_work()` says what the last epoch examined. Tests: `tests/routing_cases.rs`,
+`tests/routing_perf.rs`, `tests/event_context.rs`; the section 28 measurement and its budget are in
+`audit/ba-car-001/BUDGETS.md` ("OM-03.T3").
+
 ## The shared vocabulary
 
 NEXUS specification 15: "Cross-reference validation shall use exported schemas, not engine-private records." OMEN
