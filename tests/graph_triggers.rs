@@ -597,3 +597,43 @@ fn each_role_constraint_refuses_an_activation_and_the_trace_says_which() {
         assert_eq!((decision.activated, dom.instances.len()), (reason == "ACTIVATED", usize::from(reason == "ACTIVATED")), "{reason}");
     }
 }
+
+/// An instance a trigger starts receives the event that started it (a node of it may wait for that very event).
+/// That holds for an instance started in a later epoch because the budget refused it in the event's own, on the
+/// index and on the full scan.
+#[test]
+fn an_instance_started_late_for_budget_has_the_event_that_started_it() {
+    let json = r#"{
+      "pack_id": "example:late", "version": "1",
+      "graphs": {"example:pursuit": {
+        "roles": [{"id": "example:suspect", "entity_type": "person", "mode": "context", "context_key": "suspect"}],
+        "nodes": [{"id": "example:pursue", "kind": "observe", "roles": ["example:suspect"],
+                   "eligibility": {"op": "event_matched", "event_type": "example:theft_committed", "scope": "role", "role": "example:suspect"},
+                   "outcomes": [{"id": "ok", "order": 1}]}],
+        "completion_condition": {"op": "lit", "value": "false"},
+        "activation_triggers": [{"id": "example:on_theft", "event_type": "example:theft_committed", "context_map": {"suspect": "$subject"}, "dedup_key": ["suspect"]}]
+      }}
+    }"#;
+    for indexed in [true, false] {
+        let mut world = ReferenceNarrativeWorld::new("world:late");
+        for person in ["person:b", "person:c"] {
+            world.add_entity(person, "person", true);
+        }
+        let mut cfg = DomainConfig::new("dom:late", "world:late", 1);
+        cfg.indexed_routing = indexed;
+        let mut dom = OmenDomain::create_domain(cfg, omen::load::content_pack(&nexus::json::parse(json).unwrap()).unwrap(), &world.capabilities).unwrap();
+        world.advance_tick(1);
+        world.emit_event_with("example:theft_committed", None, vec!["person:b".into()], Value::map([]));
+        world.emit_event_with("example:theft_committed", None, vec!["person:c".into()], Value::map([]));
+        let theft_by_c = world.events[1].event_id.clone();
+        dom.process_epoch(&world, 1).unwrap();
+        assert_eq!(dom.instances.len(), 1, "indexed: {indexed}");
+        world.advance_tick(1);
+        let r = dom.process_epoch(&world, 1).unwrap();
+        assert_eq!((dom.instances.len(), r.occurrences_selected), (2, 1), "indexed: {indexed}: the pursuit of c starts, and c is pursued for the theft that started it");
+        let late = dom.instances.values().find(|i| i.context["suspect"].as_str() == Some("person:c")).unwrap();
+        assert_eq!(late.matched_events.iter().map(|m| m.event_id.clone()).collect::<Vec<_>>(), vec![theft_by_c], "indexed: {indexed}");
+        assert!(late.seen_event_types.contains("example:theft_committed") && late.occurrences.len() == 1, "indexed: {indexed}");
+        dom.check_invariants().unwrap();
+    }
+}

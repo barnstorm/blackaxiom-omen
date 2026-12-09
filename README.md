@@ -142,7 +142,8 @@ the instances.
   (`TRIGGER_REPEAT_EXHAUSTED`); its last start for the key was less than `cooldown_ticks` ago
   (`TRIGGER_COOLDOWN`); or the epoch's budget is spent (`BUDGET_EXHAUSTED`).
 - Firings are taken by descending `priority`, then graph, trigger and event order. One the budget refuses is kept
-  and made by a later epoch (the epoch says `work_limit_reached`); it is in the checkpoint.
+  and made by a later epoch (the epoch says `work_limit_reached`); it is in the checkpoint. An instance receives
+  the event that started it, whichever epoch starts it.
 - `OmenDomain::activation_trace()` and `explain_activation(graph)` give each decision once: the tick, the trigger,
   the event, the context, the key, and `ACTIVATED` with the instance or the reason for the refusal.
 

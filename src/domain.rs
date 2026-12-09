@@ -2060,6 +2060,15 @@ impl OmenDomain {
                     if let Some(eid) = &ev_id {
                         self.trigger_dedup_events.insert(format!("{gid}|{tid}|{eid}"));
                     }
+                    // An instance receives the batch that starts it. The event of a firing kept from an earlier
+                    // epoch was put to the instances of that epoch: the one it starts now is given it here.
+                    if refused_before {
+                        if let (Some(ev), Some(inst)) = (&ev_opt, self.instances.remove(&inst_id)) {
+                            let mut alone = BTreeMap::from([(inst_id.clone(), inst)]);
+                            self.event_index.route(&self.content, &mut alone, std::slice::from_ref(ev), false);
+                            self.instances.append(&mut alone);
+                        }
+                    }
                     *self.trigger_counts.entry(repeat_key.clone()).or_insert(0) += 1;
                     self.trigger_last_tick.insert(repeat_key.clone(), self.tick);
                     activated_this_epoch += 1;
