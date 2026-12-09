@@ -72,7 +72,8 @@ where they differ: the run-time does not rank. `omen::decision` is the point whe
   host, AT-41) and shows the alternatives.
 - The selection trace (`explain_selection(..).roles`) and the candidate explanation (`explain_candidate(..).roles`)
   hold a `RoleChoice` per dynamic role: the candidates, the rejected and why, who was taken, and whose word
-  (`FIXED_ORDER` or `HOST`). `EpochResult.deferred` says why each candidate of the last round was not selected.
+  (`FIXED_ORDER` or `HOST`). `EpochResult.deferred` says why each node was not selected (see "Why a candidate was
+  not selected").
 - A clone of a domain (a counterfactual branch, AT-38) has no decision point.
 
 No score formula and no policy language. Tests: `tests/role_choice.rs`.
@@ -132,6 +133,28 @@ forbids replacement, when only events about its one entity are kept. An event pu
 once. `OmenDomain::last_epoch_work()` says what the last epoch examined. Tests: `tests/routing_cases.rs`,
 `tests/routing_perf.rs`, `tests/event_context.rs`; the section 28 measurement and its budget are in
 `audit/ba-car-001/BUDGETS.md` ("OM-03.T3").
+
+## Why a candidate was not selected
+
+Spec 15.2 step 8: "Record deferred candidates and the exact reason for deferral." `EpochResult::deferred` lists
+every node of every running instance that the epoch left unselected, as `(instance, node, reason)` in instance and
+node order, with the reason at the epoch's frontier:
+
+| Reason | The node was left because |
+|---|---|
+| `REPEAT_EXHAUSTED` | its repeat limit or cooldown allows no further occurrence now |
+| `DEPENDENCY_BLOCKED` | a `requires` edge is not satisfied |
+| `BINDING_UNAVAILABLE: ..` | a role could not be filled; the text says which and why |
+| `ELIGIBILITY_FALSE`, `ELIGIBILITY_UNKNOWN` | its eligibility is false, or the world cannot answer it |
+| a constraint's `reason_code` | a hard constraint forbids it |
+| `EXCLUSION_RESERVED` | another occurrence holds one of its exclusion keys |
+| `WORK_LIMIT_REACHED` | it could have been selected and the epoch's limit was reached |
+
+A suspended instance and one that has ended have no candidates and are not listed. `work_limit_reached` is true
+exactly when a candidate was left as `WORK_LIMIT_REACHED` (spec 19.2: "When a limit is reached, return
+`WORK_LIMIT_REACHED` and preserve pending work"): it is selected in a later epoch with no new event. When the limit
+stops an epoch, the candidates its last selection may have changed are evaluated once more without being selected,
+so the reasons are those of this frontier; no role choice is put to the host for them. Tests: `tests/deferral.rs`.
 
 ## What an obligation's deadline does
 

@@ -144,11 +144,16 @@ pub struct EpochResult {
     pub events_processed: usize,
     pub occurrences_selected: usize,
     pub requests_created: usize,
+    /// A candidate that could have been selected was left because the epoch's limit was reached (spec 19.2). It
+    /// is in `deferred` as `WORK_LIMIT_REACHED` and stays eligible for the next epoch.
     pub work_limit_reached: bool,
     pub history_gap: bool,
-    /// Why each candidate the last round left unselected was not selected, with its instance and node (spec 15.2
-    /// step 8: "Record deferred candidates and the exact reason for deferral"). A role nobody would fill is here
-    /// as `BINDING_UNAVAILABLE: ..`.
+    /// Every node of every running instance that the epoch left unselected, as `(instance, node, reason)` in
+    /// instance and node order, with the reason at this frontier (spec 15.2 step 8: "Record deferred candidates
+    /// and the exact reason for deferral"): `REPEAT_EXHAUSTED`, `DEPENDENCY_BLOCKED`, `BINDING_UNAVAILABLE: ..`
+    /// (a role nobody would fill), `ELIGIBILITY_FALSE`, `ELIGIBILITY_UNKNOWN`, the reason code of a hard
+    /// constraint, `EXCLUSION_RESERVED` (another occurrence holds one of its exclusion keys) or
+    /// `WORK_LIMIT_REACHED` (it could have been selected and the epoch's limit was reached).
     pub deferred: Vec<(String, String, String)>,
 }
 
@@ -931,12 +936,13 @@ impl OmenDomain {
         let mut selected_count = 0usize;
         let mut requests_created = 0usize;
         let mut work_limit_reached = false;
-        let mut evaluated = false;
+        // Whether something a candidate depends on has changed since the candidates were last evaluated: true until
+        // the first round evaluates, and again after every selection.
+        let mut stale = true;
         let mut seen_zero_time_revisions: BTreeSet<u64> = BTreeSet::new();
 
         for _round in 0..self.cfg.max_zero_time_cycles {
             if selected_count >= max_sel {
-                work_limit_reached = true;
                 break;
             }
             // AT-34: a zero-time chain that returns to a state it was in is stopped. The state carries the
@@ -954,7 +960,7 @@ impl OmenDomain {
             // the world or the clock; without, every node of every running instance. A node that is not evaluated
             // keeps the reason it was last left unselected for.
             let plan = self.event_index.take_plan(&self.instances, indexed);
-            evaluated = true;
+            stale = false;
             let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>)> = Vec::new();
             for (iid, stale_nodes) in &plan {
                 let inst = &self.instances[iid];
@@ -1108,23 +1114,40 @@ impl OmenDomain {
                 self.revision += 1;
                 selected_count += 1;
                 selected_any_this_round = true;
+                stale = true;
             }
             if !selected_any_this_round {
                 break;
             }
         }
 
-        // Spec 15.2 step 8: what the last round evaluated left unselected, and why.
-        let deferred: Vec<(String, String, String)> = if evaluated {
-            self.event_index
-                .unselected(&self.instances)
-                .filter(|(_, _, reason)| matches!(reason.as_str(), "REPEAT_EXHAUSTED" | "DEPENDENCY_BLOCKED") || reason.starts_with("BINDING_UNAVAILABLE"))
-                .map(|(iid, nid, reason)| (iid.clone(), nid.clone(), reason.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        // Spec 15.2 step 8: "Record deferred candidates and the exact reason for deferral." The rounds stopped on
+        // a limit (the budget, the depth of a zero-time chain) with candidates not evaluated since the last
+        // selection: they are evaluated now, at this frontier, and none is selected. One that could have been is
+        // left for the limit and stays eligible (spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED`
+        // and preserve pending work"). No choice is put to the host for a role of a candidate this epoch cannot
+        // select: the fixed-order binding answers whether there is one.
+        if stale {
+            for (iid, stale_nodes) in self.event_index.take_plan(&self.instances, indexed) {
+                let inst = &self.instances[&iid];
+                let graph = &self.content.graphs[&inst.graph_id];
+                let nodes: Vec<(&String, &NodeDef)> = match &stale_nodes {
+                    None => graph.nodes.iter().collect(),
+                    Some(ids) => ids.iter().filter_map(|nid| graph.nodes.get_key_value(nid)).collect(),
+                };
+                for (nid, node) in nodes {
+                    self.last_epoch_work.nodes_evaluated += 1;
+                    match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, None, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
+                        NodeVerdict::Candidate { .. } => {
+                            work_limit_reached = true;
+                            self.event_index.leave_eligible(&iid, nid, WORK_LIMIT_REACHED);
+                        }
+                        NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => self.event_index.leave_eligible(&iid, nid, EXCLUSION_RESERVED),
+                        NodeVerdict::Left(reason) => self.event_index.set_reason(&iid, nid, reason),
+                    }
+                }
+            }
+        }
         // Step 9: Evaluate graph completion conditions (AT-27, AT-29: required open obligations block completion).
         // With the index, of the instances something happened to and of those whose completion the world or the
         // clock decides; without, of every running instance.
@@ -1160,6 +1183,8 @@ impl OmenDomain {
             }
         }
 
+        // What the epoch left unselected, of the instances still running after it.
+        let deferred: Vec<(String, String, String)> = self.event_index.unselected(&self.instances).map(|(iid, nid, reason)| (iid.clone(), nid.clone(), reason.clone())).collect();
         Ok(EpochResult {
             tick: self.tick,
             revision: self.revision,
