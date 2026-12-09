@@ -250,6 +250,15 @@ pub struct ObligationDef {
     pub closure_required: bool,
 }
 
+/// What the deadline of an obligation does when its definition says so (spec 17: "An expired deadline shall
+/// trigger escalation or a declared disposition; it shall not silently close an obligation"): the disposition the
+/// obligation takes, one of its permitted dispositions, and the terminal state that disposition maps to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadlineDisposition {
+    pub disposition: String,
+    pub status: ObligationStatus,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeGroupDef {
     pub id: String,
@@ -289,6 +298,9 @@ pub struct GraphDef {
     pub default_policy: ControlPolicy,
     pub completion_condition: CondExpr,
     pub activation_triggers: Vec<GraphTrigger>,
+    /// Obligation definition id -> what its deadline does, for the obligations that declare it
+    /// (`"deadline_disposition"` in an obligation's data). An obligation not here stays open past its deadline.
+    pub deadline_dispositions: BTreeMap<String, DeadlineDisposition>,
 }
 
 impl GraphDef {
@@ -306,6 +318,7 @@ impl GraphDef {
             default_policy: ControlPolicy::Hybrid,
             completion_condition: CondExpr::AllObligationsDisposed,
             activation_triggers: Vec::new(),
+            deadline_dispositions: BTreeMap::new(),
         }
     }
 
@@ -369,6 +382,10 @@ impl ContentPack {
                     "activation_triggers".into(),
                     Value::List(g.activation_triggers.iter().map(|t| t.id.as_str().into()).collect()),
                 );
+            }
+            if !g.deadline_dispositions.is_empty() {
+                let declared = g.deadline_dispositions.iter().map(|(oid, d)| Value::List(vec![oid.as_str().into(), d.disposition.as_str().into(), d.status.as_str().into()]));
+                gm.insert("deadline_dispositions".into(), Value::List(declared.collect()));
             }
             g_list.push(Value::Map(gm));
         }

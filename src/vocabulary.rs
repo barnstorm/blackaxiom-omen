@@ -133,6 +133,7 @@ pub enum JournalEventType {
     OutcomeAmbiguous,
     ObligationOpened,
     ObligationEscalated,
+    ObligationDeadlineExpired,
     ObligationDisposed,
     AssertionEstablished,
     AssertionReinterpreted,
@@ -145,7 +146,7 @@ pub enum JournalEventType {
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 17] = [
+    pub const ALL: [JournalEventType; 18] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphResolved,
         JournalEventType::NodeSelected,
@@ -154,6 +155,7 @@ impl JournalEventType {
         JournalEventType::OutcomeAmbiguous,
         JournalEventType::ObligationOpened,
         JournalEventType::ObligationEscalated,
+        JournalEventType::ObligationDeadlineExpired,
         JournalEventType::ObligationDisposed,
         JournalEventType::AssertionEstablished,
         JournalEventType::AssertionReinterpreted,
@@ -175,6 +177,7 @@ impl JournalEventType {
             JournalEventType::OutcomeAmbiguous => "outcome.ambiguous",
             JournalEventType::ObligationOpened => "obligation.opened",
             JournalEventType::ObligationEscalated => "obligation.escalated",
+            JournalEventType::ObligationDeadlineExpired => "obligation.deadline_expired",
             JournalEventType::ObligationDisposed => "obligation.disposed",
             JournalEventType::AssertionEstablished => "assertion.established",
             JournalEventType::AssertionReinterpreted => "assertion.reinterpreted",
@@ -201,7 +204,8 @@ impl JournalEventType {
             JournalEventType::OutcomeAmbiguous => "Several outcomes matched and none was committed",
             JournalEventType::ObligationOpened => "An obligation was opened",
             JournalEventType::ObligationEscalated => "An open obligation passed an escalation step",
-            JournalEventType::ObligationDisposed => "An obligation was disposed of by authority",
+            JournalEventType::ObligationDeadlineExpired => "An open obligation passed its deadline",
+            JournalEventType::ObligationDisposed => "An obligation was disposed of, by authority or by its deadline",
             JournalEventType::AssertionEstablished => "A narrative assertion was established",
             JournalEventType::AssertionReinterpreted => "A narrative assertion replaced an earlier one",
             JournalEventType::DisclosureAcknowledged => "The audience was shown a disclosure",
@@ -225,6 +229,7 @@ impl JournalEventType {
             JournalEventType::OutcomeAmbiguous => vec![text("code")],
             JournalEventType::ObligationOpened => vec![text("obligation_id")],
             JournalEventType::ObligationEscalated => vec![text("obligation_id"), text("step")],
+            JournalEventType::ObligationDeadlineExpired => vec![text("obligation_id"), carried("deadline_tick", "int"), text("disposition"), carried("escalations", "list")],
             JournalEventType::ObligationDisposed => vec![text("obligation_id"), text("disposition")],
             JournalEventType::AssertionEstablished => vec![text("assertion_id"), text("proposition")],
             JournalEventType::AssertionReinterpreted => vec![text("assertion_id")],

@@ -275,6 +275,22 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                     });
                 }
             }
+            // What the deadline does, when the content says: a disposition and the terminal state it maps to
+            // (spec 17), under the names the disposing input uses.
+            if let Some(d) = o.get("deadline_disposition").filter(|d| **d != Value::Null) {
+                let oid = nexus::message::req_str(o, "id")?;
+                if d.as_map().is_none() {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: deadline_disposition must be an object with a disposition and a status")));
+                }
+                let status = match nexus::message::req_str(d, "status")?.as_str() {
+                    "fulfilled" => ObligationStatus::Fulfilled,
+                    "broken" => ObligationStatus::Broken,
+                    "waived" => ObligationStatus::Waived,
+                    "invalidated" => ObligationStatus::Invalidated,
+                    other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: a deadline disposition ends the obligation; {other:?} is not a terminal obligation status"))),
+                };
+                g.deadline_dispositions.insert(oid, crate::schema::DeadlineDisposition { disposition: nexus::message::req_str(d, "disposition")?, status });
+            }
             g.add_obligation(ObligationDef {
                 id: nexus::message::req_str(o, "id")?,
                 open_on: nexus::message::req_str(o, "open_on")?,

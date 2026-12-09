@@ -126,6 +126,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "node.expired",
             "node.resolved",
             "node.selected",
+            "obligation.deadline_expired",
             "obligation.disposed",
             "obligation.escalated",
             "obligation.opened",
@@ -138,7 +139,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     // `public` is owned by NEXUS, so OMEN declares no observer policies of its own.
     assert!(of(SymbolKind::ObserverPolicy).is_empty());
     // OMEN defines no entity type, fact, relationship or resource: those belong to whoever fills the world slot.
-    assert_eq!(v.len(), 9 + 17);
+    assert_eq!(v.len(), 9 + 18);
 
     // An action says what it takes; an event says what it carries.
     let field_names = |k: SymbolKind, id: &str, list: &str| -> Vec<String> {
@@ -313,6 +314,7 @@ fn every_event_the_domain_records_is_a_built_in_event_with_the_fields_it_declare
             "hold.result",
             "node.resolved",
             "node.selected",
+            "obligation.deadline_expired",
             "obligation.disposed",
             "obligation.escalated",
             "obligation.opened",

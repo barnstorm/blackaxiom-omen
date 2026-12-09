@@ -265,6 +265,9 @@ pub struct ObligationRecord {
     pub disposition: Option<String>,
     pub created_tick: Tick,
     pub deadline_tick: Tick,
+    /// The tick at which the open obligation was found past its deadline, once it has been (spec 17). The
+    /// obligation is not closed by this: it has the status it has.
+    pub deadline_expired_tick: Option<Tick>,
     pub closure_required: bool,
     pub applied_escalations: BTreeSet<String>,
 }
@@ -572,6 +575,7 @@ impl ObligationRecord {
             ("disposition", self.disposition.as_deref().map_or(Value::Null, Value::from)),
             ("created_tick", self.created_tick.into()),
             ("deadline_tick", self.deadline_tick.into()),
+            ("deadline_expired_tick", self.deadline_expired_tick.map_or(Value::Null, |t| t.into())),
             ("closure_required", self.closure_required.into()),
             ("applied_escalations", strs(self.applied_escalations.iter().cloned())),
         ])
@@ -587,6 +591,7 @@ impl ObligationRecord {
             disposition: opt_str(v, "disposition")?,
             created_tick: req_int(v, "created_tick")?,
             deadline_tick: req_int(v, "deadline_tick")?,
+            deadline_expired_tick: opt_int(v, "deadline_expired_tick")?,
             closure_required: req_bool(v, "closure_required")?,
             applied_escalations: str_set(req(v, "applied_escalations")?)?,
         })

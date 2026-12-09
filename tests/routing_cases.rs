@@ -10,7 +10,7 @@
 
 use nexus::Value;
 use omen::{
-    CondExpr, ConstraintDef, ContentPack, DomainConfig, EventScope, GraphDef, InstanceStatus, NarrativeEffect, NodeDef, NodeKind, ObligationDef,
+    CondExpr, ConstraintDef, ContentPack, DeadlineDisposition, DomainConfig, EventScope, GraphDef, InstanceStatus, NarrativeEffect, NodeDef, NodeKind, ObligationDef,
     ObligationStatus, OmenDomain, OutcomeDef, ReferenceNarrativeWorld, RepeatPolicy, RepeatScope, RoleDef, RoleMode, TriBool,
 };
 use std::collections::BTreeMap;
@@ -429,6 +429,21 @@ fn a_host_input_makes_the_candidates_of_its_instance_stale_with_no_event() {
     p.input("core:dispose_obligation", Value::map([("instance_id", instance.as_str().into()), ("obligation_def_id", "example:debt".into()), ("disposition", "forgiven".into()), ("status", "waived".into())]));
     assert_eq!(p.tick(), names(&["example:free"]), "tick 7: the debt is waived");
     assert_eq!(p.status(&instance), InstanceStatus::Resolved, "tick 7: and the instance, with no obligation left open, is complete");
+}
+
+#[test]
+fn an_obligation_deadline_makes_the_candidates_of_its_instance_stale_with_no_event() {
+    let mourn = node("example:mourn", NodeKind::Narrative, CondExpr::ObligationIs { obligation_def_id: "example:debt".into(), status: ObligationStatus::Broken });
+    let mut g = graph("example:g", vec![node("example:lend", NodeKind::Narrative, CondExpr::Lit(TriBool::True)), mourn]);
+    g.add_obligation(ObligationDef { id: "example:debt".into(), open_on: "example:lend".into(), permitted_dispositions: vec!["lapsed".into()], deadline_ticks: 3, escalation: vec![], closure_required: true });
+    g.deadline_dispositions.insert("example:debt".into(), DeadlineDisposition { disposition: "lapsed".into(), status: ObligationStatus::Broken });
+    let mut p = Pair::new(vec![g]);
+    p.start("example:g", "person:a");
+    assert_eq!(p.tick(), names(&["example:lend"]), "tick 1");
+    assert_eq!(p.tick(), names(&[]), "tick 2");
+    assert_eq!(p.tick(), names(&[]), "tick 3");
+    assert_eq!(p.indexed_evaluations(), 0, "tick 3: nothing changed");
+    assert_eq!(p.tick(), names(&["example:mourn"]), "tick 4: the deadline broke the debt");
 }
 
 #[test]

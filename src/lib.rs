@@ -28,7 +28,7 @@ pub use logic::{CondExpr, EvalResult, EventScope, TriBool};
 pub use nexus_world::ProviderView;
 pub use provider::{ReferenceNarrativeWorld, WorldView};
 pub use schema::{
-    ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef,
+    ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind, EscalationStep, GraphDef,
     GraphTrigger, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef,
     RepeatPolicy, RepeatScope, RoleDef, RoleMode,
 };

@@ -133,6 +133,32 @@ once. `OmenDomain::last_epoch_work()` says what the last epoch examined. Tests: 
 `tests/routing_perf.rs`, `tests/event_context.rs`; the section 28 measurement and its budget are in
 `audit/ba-car-001/BUDGETS.md` ("OM-03.T3").
 
+## What an obligation's deadline does
+
+Spec 17: "An expired deadline shall trigger escalation or a declared disposition; it shall not silently close an
+obligation." An obligation is due `deadline_ticks` after it opens. In the first epoch at or after that tick, while
+it is still open:
+
+- the escalation steps due by then have been applied (a step whose `after_ticks` equals `deadline_ticks` is what
+  the deadline escalates to: an urgency on a node, a gate);
+- the journal records `obligation.deadline_expired` once, with the obligation, its deadline tick, the escalation
+  steps applied so far and the disposition taken, if any; the obligation record keeps the tick
+  (`deadline_expired_tick`);
+- if the definition declares what the deadline disposes of it with, the obligation takes that disposition and its
+  terminal state, and `obligation.disposed` names the deadline event as its cause:
+
+  ```json
+  {"id": "example:debt", "open_on": "example:lend", "permitted_dispositions": ["repaid", "lapsed"],
+   "deadline_ticks": 3, "deadline_disposition": {"disposition": "lapsed", "status": "broken"}}
+  ```
+
+  The disposition must be one the obligation permits and the status one that ends it (`fulfilled`, `broken`,
+  `waived`, `invalidated`); in code the declaration is `GraphDef::deadline_dispositions`, by obligation id;
+- otherwise the obligation stays open, and a graph that requires its closure does not complete, until a node's
+  outcome or `core:dispose_obligation` disposes of it.
+
+Tests: `tests/obligation_deadline.rs`.
+
 ## The shared vocabulary
 
 NEXUS specification 15: "Cross-reference validation shall use exported schemas, not engine-private records." OMEN

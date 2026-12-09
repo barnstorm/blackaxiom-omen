@@ -334,6 +334,23 @@ impl OmenDomain {
                     });
                 }
             }
+            // What a deadline disposes of an obligation with: an obligation of the graph, a disposition it
+            // permits, and a state that ends it (spec 17: "Map each authored disposition to a terminal state").
+            for (oid, declared) in &g.deadline_dispositions {
+                let problem = match g.obligations.get(oid) {
+                    None => Some(("UNKNOWN_REFERENCE", format!("graph {gid} declares a deadline disposition for unknown obligation {oid}"))),
+                    Some(ob) if !ob.permitted_dispositions.contains(&declared.disposition) => {
+                        Some(("UNKNOWN_REFERENCE", format!("obligation {oid}: its deadline disposition {:?} is not one of its permitted dispositions", declared.disposition)))
+                    }
+                    Some(_) if !declared.status.is_terminal() => {
+                        Some(("INVALID_SCHEMA", format!("obligation {oid}: its deadline disposition must end it, and {:?} is not a terminal status", declared.status.as_str())))
+                    }
+                    Some(_) => None,
+                };
+                if let Some((code, message)) = problem {
+                    diagnostics.push(ValidationDiagnostic { definition_id: oid.clone(), severity: "error".into(), code: code.into(), message });
+                }
+            }
             for t in &g.activation_triggers {
                 if t.event_type.is_none() && t.condition.is_none() {
                     diagnostics.push(ValidationDiagnostic {
@@ -814,16 +831,21 @@ impl OmenDomain {
         // has just started receives the batch that started it.
         self.last_epoch_work.routing_checks = self.event_index.route(&self.content, &mut self.instances, &world_events, indexed);
 
-        // Step 5: Process obligation escalations (once per threshold, AT-28) and active occurrence timeouts/invalidations.
+        // Step 5: obligation escalations (once per threshold, AT-28), obligation deadlines (once per obligation,
+        // spec 17) and the timeouts of active occurrences.
         let tick = self.tick;
         type Escalation = (String, String, i64, Option<String>, Option<String>);
-        let mut due: Vec<(String, Vec<Escalation>, Vec<String>)> = Vec::new();
+        let mut due: Vec<(String, Vec<Escalation>, Vec<String>, Vec<String>)> = Vec::new();
         for (iid, inst) in &self.instances {
             let graph = &self.content.graphs[&inst.graph_id];
             let mut escalations: Vec<Escalation> = Vec::new();
+            let mut past_deadline: Vec<String> = Vec::new();
             for ob in inst.obligations.values() {
                 if ob.status != ObligationStatus::Open {
                     continue;
+                }
+                if tick >= ob.deadline_tick && ob.deadline_expired_tick.is_none() {
+                    past_deadline.push(ob.obligation_id.clone());
                 }
                 if let Some(odef) = graph.obligations.get(&ob.definition_id) {
                     for step in &odef.escalation {
@@ -839,11 +861,11 @@ impl OmenDomain {
                 .filter(|o| !o.status.is_terminal() && o.deadline_tick.map_or(false, |d| tick >= d))
                 .map(|o| o.occurrence_id.clone())
                 .collect();
-            if !escalations.is_empty() || !expired.is_empty() {
-                due.push((iid.clone(), escalations, expired));
+            if !escalations.is_empty() || !expired.is_empty() || !past_deadline.is_empty() {
+                due.push((iid.clone(), escalations, past_deadline, expired));
             }
         }
-        for (iid, escalations, expired) in &due {
+        for (iid, escalations, past_deadline, expired) in &due {
             self.event_index.touch(iid);
             for (ob_id, step_id, delta, target_node, gate) in escalations {
                 if let Some(inst) = self.instances.get_mut(iid) {
@@ -858,6 +880,36 @@ impl OmenDomain {
                     }
                 }
                 self.emit_event(JournalEventType::ObligationEscalated, iid, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("step", step_id.as_str().into())]), vec![], PUBLIC_POLICY);
+            }
+            // Spec 17: "An expired deadline shall trigger escalation or a declared disposition; it shall not
+            // silently close an obligation." The steps due by now have just been applied. The deadline is recorded
+            // with what it triggered, once (the record's `deadline_expired_tick` is the idempotency key); the
+            // obligation takes the disposition its definition declares for the deadline, with the deadline as the
+            // cause, or stays open until something disposes of it.
+            for ob_id in past_deadline {
+                let (declared, deadline_tick, steps) = {
+                    let inst = self.instances.get_mut(iid).unwrap();
+                    let declared = self.content.graphs[&inst.graph_id].deadline_dispositions.get(&inst.obligations[ob_id].definition_id).cloned();
+                    let ob = inst.obligations.get_mut(ob_id).unwrap();
+                    ob.deadline_expired_tick = Some(tick);
+                    if let Some(d) = &declared {
+                        ob.status = d.status;
+                        ob.disposition = Some(d.disposition.clone());
+                    }
+                    (declared, ob.deadline_tick, Value::List(ob.applied_escalations.iter().map(|step| step.as_str().into()).collect()))
+                };
+                let disposition = declared.as_ref().map(|d| d.disposition.clone());
+                let payload = Value::map([
+                    ("obligation_id", ob_id.as_str().into()),
+                    ("deadline_tick", deadline_tick.into()),
+                    ("disposition", disposition.as_deref().map_or(Value::Null, Value::from)),
+                    ("escalations", steps),
+                ]);
+                let deadline_event = self.emit_event(JournalEventType::ObligationDeadlineExpired, iid, None, None, payload, vec![], PUBLIC_POLICY);
+                if let Some(disposition) = disposition {
+                    let payload = Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disposition.as_str().into())]);
+                    self.emit_event(JournalEventType::ObligationDisposed, iid, None, None, payload, vec![deadline_event], PUBLIC_POLICY);
+                }
             }
             // Active occurrence timeouts
             for oid in expired {
@@ -1040,6 +1092,7 @@ impl OmenDomain {
                         disposition: None,
                         created_tick: self.tick,
                         deadline_tick: self.tick + odef.deadline_ticks,
+                        deadline_expired_tick: None,
                         closure_required: odef.closure_required,
                         applied_escalations: BTreeSet::new(),
                     };
@@ -1300,6 +1353,7 @@ impl OmenDomain {
                                 disposition: None,
                                 created_tick: self.tick,
                                 deadline_tick: self.tick + odef.deadline_ticks,
+                                deadline_expired_tick: None,
                                 closure_required: odef.closure_required,
                                 applied_escalations: BTreeSet::new(),
                             },
