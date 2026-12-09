@@ -148,6 +148,26 @@ the instances.
 
 Tests: `tests/graph_triggers.rs`, `tests/contract.rs`.
 
+## A condition on an event in a context
+
+`event_occurred` and `event_within` ask whether an event of a type was seen at all. `event_matched` asks for an
+event the instance has a record of, by its type, its context and its payload (spec 9.3: "For a historical event
+trigger, store the event ID and consumption scope"):
+
+```json
+{"op": "event_matched", "event_type": "example:report_found", "scope": "role", "role": "example:witness",
+ "payload_equals": {"severity": "high"}}
+```
+
+- `scope` is `global` (any event of the type; the default), `instance` (an event about this instance: its id, or
+  an entity its context names) or `role` (an event about the entity `role` is bound to in this instance).
+- An event is about an entity that is its actor, one of its subjects, or named by its payload's `subject`,
+  `actor`, `target` or `entity`.
+- `payload_equals` asks each field named to have the value given.
+
+The loader takes this one spelling: `event_occurred` takes no scope, role or payload, and `role` is named for the
+`role` scope and no other. Tests: `tests/event_context.rs`.
+
 ## Which instances an event reaches
 
 Spec 9.3: "Index predicates by dependencies. On a committed event, mark affected expressions dirty." A domain puts

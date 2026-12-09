@@ -390,3 +390,72 @@ fn globally_scoped_conditions_still_receive_global_events_and_survive_restore() 
         dom.instances[&iid].matched_events[0].event_id
     );
 }
+
+/// OM-03.T1, through the loader: the condition is data, under one name (`event_matched`) with one name for each
+/// of its parts (rule 2). An instance-scoped and a role-scoped condition loaded from data match only in their
+/// context; the payload must be the one asked for.
+#[test]
+fn a_contextual_event_condition_is_loaded_from_data_under_one_name() {
+    let graph = |eligibility: &str| {
+        let json = format!(
+            r#"{{
+              "roles": [{{"id": "example:witness", "entity_type": "person", "mode": "context", "context_key": "witness"}}],
+              "nodes": [{{"id": "example:hears", "kind": "observe", "roles": ["example:witness"], "eligibility": {eligibility}, "outcomes": [{{"id": "ok", "order": 1}}]}}],
+              "completion_condition": {{"op": "lit", "value": "false"}}
+            }}"#
+        );
+        omen::load::parse_graph_def("example:watch", &nexus::json::parse(&json).unwrap())
+    };
+    let by_role = r#"{"op": "event_matched", "event_type": "example:report_found", "scope": "role", "role": "example:witness", "payload_equals": {"severity": "high"}}"#;
+    let by_instance = r#"{"op": "event_matched", "event_type": "example:report_found", "scope": "instance"}"#;
+    let anywhere = r#"{"op": "event_matched", "event_type": "example:report_found", "payload_equals": {"severity": "high"}}"#;
+    let node = |g: &GraphDef| g.nodes["example:hears"].eligibility.clone();
+    let high = BTreeMap::from([("severity".to_string(), Value::from("high"))]);
+    let matched = |scope, role_id: Option<&str>, payload_equals: &BTreeMap<String, Value>| CondExpr::EventMatched {
+        event_type: "example:report_found".into(),
+        scope,
+        role_id: role_id.map(str::to_string),
+        payload_equals: payload_equals.clone(),
+    };
+    assert_eq!(node(&graph(by_role).unwrap()), matched(EventScope::Role, Some("example:witness"), &high));
+    assert_eq!(node(&graph(by_instance).unwrap()), matched(EventScope::Instance, None, &BTreeMap::new()));
+    assert_eq!(node(&graph(anywhere).unwrap()), matched(EventScope::Global, None, &high), "no scope: any matching event");
+
+    // One name for the condition and for each part: the other spellings are not content.
+    for refused in [
+        r#"{"op": "event_about_role", "event_type": "example:report_found", "role": "example:witness"}"#,
+        r#"{"op": "event_occurred", "event_type": "example:report_found", "scope": "instance"}"#,
+        r#"{"op": "event_occurred", "event_type": "example:report_found", "payload_equals": {"severity": "high"}}"#,
+        r#"{"op": "event_matched", "event_type": "example:report_found", "scope": "role", "role_id": "example:witness"}"#,
+        r#"{"op": "event_matched", "event_type": "example:report_found", "scope": "role"}"#,
+        r#"{"op": "event_matched", "event_type": "example:report_found", "scope": "instance", "role": "example:witness"}"#,
+        r#"{"op": "event_matched", "event_type": "example:report_found", "scope": "nearby"}"#,
+        r#"{"op": "event_matched", "event_type": "example:report_found", "payload_equals": "high"}"#,
+    ] {
+        let e = graph(refused).err().unwrap_or_else(|| panic!("{refused} was accepted"));
+        assert_eq!(e.code, nexus::ErrorCode::InvalidSchema, "{refused}: {}", e.message);
+    }
+
+    // The loaded conditions at run time: two instances of each graph, about a and about b.
+    let run = |eligibility: &str, event: (Option<&str>, &str)| {
+        let mut world = ReferenceNarrativeWorld::new("world:data");
+        world.add_entity("person:a", "person", true);
+        world.add_entity("person:b", "person", true);
+        let mut pack = ContentPack::new("example:data", "1");
+        pack.add_graph(graph(eligibility).unwrap());
+        let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:data", "world:data", 1), pack, &world.capabilities).unwrap();
+        let a = dom.instantiate_graph("example:watch", BTreeMap::from([("witness".into(), Value::from("person:a"))]), "a").unwrap();
+        let b = dom.instantiate_graph("example:watch", BTreeMap::from([("witness".into(), Value::from("person:b"))]), "b").unwrap();
+        world.advance_tick(1);
+        world.emit_event_with("example:report_found", event.0, vec![], Value::map([("severity", event.1.into())]));
+        dom.process_epoch(&world, 16).unwrap();
+        (dom.instances[&a].occurrences.len(), dom.instances[&b].occurrences.len())
+    };
+    assert_eq!(run(by_role, (Some("person:a"), "high")), (1, 0), "about a's witness");
+    assert_eq!(run(by_role, (Some("person:b"), "high")), (0, 1), "about b's witness");
+    assert_eq!(run(by_role, (Some("person:a"), "low")), (0, 0), "the payload is not the one asked for");
+    assert_eq!(run(by_instance, (Some("person:b"), "low")), (0, 1), "about b's instance, whatever the payload");
+    assert_eq!(run(by_instance, (None, "high")), (0, 0), "about nobody");
+    assert_eq!(run(anywhere, (None, "high")), (1, 1), "a global condition: every instance");
+    assert_eq!(run(anywhere, (None, "low")), (0, 0));
+}

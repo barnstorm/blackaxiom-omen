@@ -355,17 +355,14 @@ pub fn parse_cond(v: &Value) -> Result<CondExpr> {
         }),
         "fact_equals" => Ok(CondExpr::WorldFactEquals { key: nexus::message::req_str(v, "key")?, value: nexus::message::req(v, "value")?.clone() }),
         "event_occurred" => {
-            let event_type = nexus::message::req_str(v, "event_type")?;
-            if v.get("scope").is_some() || v.get("role_id").is_some() || v.get("payload_equals").is_some() {
-                parse_event_matched(v, event_type)
-            } else {
-                Ok(CondExpr::EventOccurred { event_type })
+            // An event of the type was seen. A condition on an event in a context, or on its payload, is
+            // `event_matched`: one name for one condition (rule 2).
+            if let Some(part) = ["scope", "role", "role_id", "payload_equals"].into_iter().find(|k| v.get(k).is_some()) {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, format!("event_occurred takes no {part}: a condition on an event's context or payload is event_matched")));
             }
+            Ok(CondExpr::EventOccurred { event_type: nexus::message::req_str(v, "event_type")? })
         }
-        "event_matched" | "event_about_role" => {
-            let event_type = nexus::message::req_str(v, "event_type")?;
-            parse_event_matched(v, event_type)
-        }
+        "event_matched" => parse_event_matched(v, nexus::message::req_str(v, "event_type")?),
         "event_within" => Ok(CondExpr::EventWithin { event_type: nexus::message::req_str(v, "event_type")?, ticks: nexus::message::req_int(v, "ticks")? }),
         "attr_equals" => Ok(CondExpr::EntityAttrEquals { role: nexus::message::req_str(v, "role")?, key: nexus::message::req_str(v, "key")?, value: nexus::message::req(v, "value")?.clone() }),
         "outcome_is" => Ok(CondExpr::NodeOutcomeIs { node_id: nexus::message::req_str(v, "node")?, outcome_id: nexus::message::req_str(v, "outcome")? }),
@@ -381,24 +378,32 @@ pub fn parse_cond(v: &Value) -> Result<CondExpr> {
     }
 }
 
+/// `{"op": "event_matched", "event_type": .., "scope": "global" | "instance" | "role", "role": .., "payload_equals":
+/// {..}}`: the scope is `global` unless said; `role` names the role for the `role` scope and for no other.
 fn parse_event_matched(v: &Value, event_type: String) -> Result<CondExpr> {
-    let role_id = v
-        .get("role_id")
-        .or_else(|| v.get("role"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let default_scope = if role_id.is_some() { "role" } else { "global" };
-    let scope = match v.get("scope").and_then(Value::as_str).unwrap_or(default_scope) {
+    let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, format!("event_matched on {event_type}: {m}"));
+    if v.get("role_id").is_some() {
+        return Err(bad("the role is named by \"role\"".into()));
+    }
+    let role_id = match v.get("role") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(role)) => Some(role.clone()),
+        Some(_) => return Err(bad("role must be a role id".into())),
+    };
+    let scope = match v.get("scope").and_then(Value::as_str).unwrap_or("global") {
         "global" => EventScope::Global,
         "instance" => EventScope::Instance,
         "role" => EventScope::Role,
-        other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown event scope {other:?}"))),
+        other => return Err(bad(format!("unknown scope {other:?}"))),
     };
-    let payload_equals = v
-        .get("payload_equals")
-        .and_then(Value::as_map)
-        .cloned()
-        .unwrap_or_default();
+    if (scope == EventScope::Role) != role_id.is_some() {
+        return Err(bad("the role scope names its role, and no other scope names one".into()));
+    }
+    let payload_equals = match v.get("payload_equals") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Map(m)) => m.clone(),
+        Some(_) => return Err(bad("payload_equals must be an object of field and value".into())),
+    };
     Ok(CondExpr::EventMatched { event_type, scope, role_id, payload_equals })
 }
 
