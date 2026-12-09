@@ -209,3 +209,43 @@ fn a_node_the_last_selection_made_eligible_is_deferred_for_the_budget_and_select
         assert!(dom.instances[&c].occurrences.values().any(|o| o.node_id == "example:second"));
     }
 }
+
+/// Spec 24.1: the candidate explanation distinguishes `eligible`, `blocked`, `unknown`, `deferred`, `exhausted` and
+/// `unavailable`. Each is the status of the reason the epoch gives for the same node at the same frontier.
+#[test]
+fn the_candidate_explanation_gives_each_reason_its_status_and_names_the_owner_of_a_held_key() {
+    use omen::CandidateStatus::*;
+    let mut world = ReferenceNarrativeWorld::new("world:deferral");
+    world.add_entity("person:a", "person", true);
+    let mut dom = domain(true, &world);
+    let a = start(&mut dom, "example:reasons", "person:stranger", "start:a");
+    let b = start(&mut dom, "example:reasons", "person:stranger", "start:b");
+    world.advance_tick(1);
+    let r = dom.process_epoch(&world, 3).unwrap();
+    let holder = dom.instances[&a].occurrences.values().find(|o| o.node_id == "example:stage").unwrap().occurrence_id.clone();
+
+    let expected = [
+        ("example:after", Blocked, "DEPENDENCY_BLOCKED", "DEPENDENCY_BLOCKED"),
+        ("example:done", Exhausted, "repeat limit or cooldown", "REPEAT_EXHAUSTED"),
+        ("example:forbidden", Blocked, "CURFEW", "CURFEW"),
+        ("example:late", Eligible, "evaluated", "WORK_LIMIT_REACHED"),
+        ("example:nobody", Unavailable, "role example:ghost left unfilled: insufficient candidates", GHOST),
+        ("example:not_yet", Blocked, "evaluated", "ELIGIBILITY_FALSE"),
+        ("example:stage", Deferred, "EXCLUSION_RESERVED", "EXCLUSION_RESERVED"),
+        ("example:unknown", Unknown, "evaluated", "ELIGIBILITY_UNKNOWN"),
+    ];
+    let deferred = reasons(&r, &b);
+    assert_eq!(deferred.len(), expected.len());
+    let before = dom.state_hash();
+    for (node, status, reason, deferred_as) in expected {
+        let explained = dom.explain_candidate(&b, node, &world).unwrap();
+        assert_eq!((explained.status, explained.reason.as_str()), (status, reason), "{node}");
+        assert!(deferred.contains(&(node.to_string(), deferred_as.to_string())), "{node}: the epoch's reason");
+        let owners = if node == "example:stage" { vec![("example:stage".to_string(), holder.clone())] } else { vec![] };
+        assert_eq!(explained.exclusion_owners, owners, "{node}");
+    }
+    assert_eq!(dom.state_hash(), before, "explaining changes nothing");
+    // The eligibility leaves are there for a node whose eligibility was read.
+    let not_yet = dom.explain_candidate(&b, "example:not_yet", &world).unwrap();
+    assert_eq!((not_yet.eval.value, not_yet.eval.leaves.len()), (TriBool::False, 1));
+}

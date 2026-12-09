@@ -91,6 +91,38 @@ pub struct CandidateExplanation {
     /// For each dynamic role the node has and could fill: who was eligible, who was rejected and why, and who the
     /// fixed-order default binds. A query puts no choice to the host (AT-41).
     pub roles: Vec<RoleChoice>,
+    /// For a deferred candidate, the exclusion keys of the node that are held, each with the occurrence that
+    /// holds it (spec 24.1: "exclusion owners").
+    pub exclusion_owners: Vec<(String, String)>,
+}
+
+/// The terms of a candidate's score, by the names of spec 15.1 ("Record the term values for each ranked
+/// candidate"): `score = base_priority + urgency_adjustment + context_adjustment - recurrence_penalty -
+/// cost_penalty`. The urgency is what obligation escalations, edges and effects have added for the node; the
+/// context adjustment is what the soft constraints that hold take off; the recurrence penalty grows with each
+/// earlier selection of the node in the instance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScoreTerms {
+    pub base_priority: i64,
+    pub urgency_adjustment: i64,
+    pub context_adjustment: i64,
+    pub recurrence_penalty: i64,
+    pub cost_penalty: i64,
+}
+
+impl ScoreTerms {
+    pub fn score(&self) -> i64 {
+        self.base_priority + self.urgency_adjustment + self.context_adjustment - self.recurrence_penalty - self.cost_penalty
+    }
+}
+
+/// One candidate of a round, as it was ranked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RankedCandidate {
+    pub instance_id: String,
+    pub node_id: String,
+    pub score: i64,
+    pub terms: ScoreTerms,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +131,14 @@ pub struct SelectionExplanation {
     pub node_id: String,
     pub score: i64,
     pub alternatives_evaluated: usize,
+    /// The candidates of the round this selection was made in, in ranking order: descending score, then
+    /// instance, then node (spec 15.2 step 5; 24.2: "evaluated alternatives, score terms, ranking order").
+    pub ranking: Vec<RankedCandidate>,
+    /// The exclusion keys the selection reserved (spec 24.2: "reservation decisions").
+    pub reserved: Vec<String>,
+    /// How many occurrences the epoch had selected before this one (spec 24.2: "budget use").
+    pub budget_used: usize,
+    /// The nodes the round did not make candidates, as `(node, reason)`.
     pub deferred_reasons: Vec<(String, String)>,
     /// What was put for the occurrence's roles: the eligible alternatives in the order offered, the rejected
     /// entities and their reasons, who was taken and on whose word (spec 11.1 steps 7 and 8, 23).
@@ -187,8 +227,8 @@ impl StoredInputReceipt {
 
 /// What the scheduler finds for one node of one instance at a frontier.
 enum NodeVerdict {
-    /// Eligible, with a valid provisional binding set (spec 4, "Candidate").
-    Candidate { score: i64, bindings: BTreeMap<String, Vec<String>>, roles: Vec<RoleChoice> },
+    /// Eligible, with a valid provisional binding set (spec 4, "Candidate") and the terms of its score.
+    Candidate { terms: ScoreTerms, bindings: BTreeMap<String, Vec<String>>, roles: Vec<RoleChoice> },
     /// Not a candidate, or one that cannot be selected now: the reason code.
     Left(String),
 }
@@ -961,7 +1001,7 @@ impl OmenDomain {
             // keeps the reason it was last left unselected for.
             let plan = self.event_index.take_plan(&self.instances, indexed);
             stale = false;
-            let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>)> = Vec::new();
+            let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>, ScoreTerms)> = Vec::new();
             for (iid, stale_nodes) in &plan {
                 let inst = &self.instances[iid];
                 let graph = &self.content.graphs[&inst.graph_id];
@@ -975,9 +1015,9 @@ impl OmenDomain {
                     // fixed order (spec 11; rule 3; D5).
                     let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
                     match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, point, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
-                        NodeVerdict::Candidate { score, bindings, roles } => {
+                        NodeVerdict::Candidate { terms, bindings, roles } => {
                             self.event_index.clear_reason(iid, nid);
-                            candidates.push((score, iid.clone(), nid.clone(), bindings, node.exclusion_keys.clone(), roles));
+                            candidates.push((terms.score(), iid.clone(), nid.clone(), bindings, node.exclusion_keys.clone(), roles, terms));
                         }
                         // Another occurrence holds the key: the node is eligible, and is looked at again whenever
                         // a round is, since nothing in its own instance changes when the key is released.
@@ -993,17 +1033,19 @@ impl OmenDomain {
             // Deterministic sort: descending score, then instance_id, node_id (spec 15.2, AT-13)
             candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
             let total_cands = candidates.len();
+            let ranking: Vec<RankedCandidate> =
+                candidates.iter().map(|(score, iid, nid, _, _, _, terms)| RankedCandidate { instance_id: iid.clone(), node_id: nid.clone(), score: *score, terms: *terms }).collect();
             let deferred_reasons: Vec<(String, String)> = self.event_index.unselected(&self.instances).map(|(_, nid, reason)| (nid.clone(), reason.clone())).collect();
 
             let mut selected_any_this_round = false;
             let mut ranked = candidates.into_iter();
-            while let Some((score, iid, nid, bindings, excl_keys, roles)) = ranked.next() {
+            while let Some((score, iid, nid, bindings, excl_keys, roles, _)) = ranked.next() {
                 if selected_count >= max_sel {
                     // Spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED` and preserve pending work."
                     // This candidate and those ranked after it stay eligible for the next epoch.
                     work_limit_reached = true;
                     self.event_index.leave_eligible(&iid, &nid, WORK_LIMIT_REACHED);
-                    for (_, i, n, _, _, _) in ranked.by_ref() {
+                    for (_, i, n, _, _, _, _) in ranked.by_ref() {
                         self.event_index.leave_eligible(&i, &n, WORK_LIMIT_REACHED);
                     }
                     break;
@@ -1069,6 +1111,9 @@ impl OmenDomain {
                         node_id: nid.clone(),
                         score,
                         alternatives_evaluated: total_cands,
+                        ranking: ranking.clone(),
+                        reserved: excl_keys.clone(),
+                        budget_used: selected_count,
                         deferred_reasons: deferred_reasons.clone(),
                         roles,
                     },
@@ -1219,14 +1264,7 @@ impl OmenDomain {
             return NodeVerdict::Left("REPEAT_EXHAUSTED".into());
         }
         // Check `Requires` edges (AT-08)
-        let req_ok = graph.edges.iter().filter(|e| e.target_node == *nid && e.kind == EdgeKind::Requires).all(|e| {
-            inst.occurrences.values().any(|o| {
-                o.node_id == e.source_node
-                    && o.status == OccurrenceStatus::Resolved
-                    && e.source_outcome.as_ref().map_or(true, |so| o.outcome_id.as_deref() == Some(so.as_str()))
-            })
-        });
-        if !req_ok {
+        if !Self::requires_met(graph, inst, nid) {
             return NodeVerdict::Left("DEPENDENCY_BLOCKED".into());
         }
         // Resolve provisional bindings (AT-10, AT-12).
@@ -1262,11 +1300,15 @@ impl OmenDomain {
         if node.exclusion_keys.iter().any(|k| reservations.contains_key(k)) {
             return NodeVerdict::Left(EXCLUSION_RESERVED.into());
         }
-        // Reference 7-term score (spec 15.1, AT-13)
-        let urgency = inst.urgency_adjustments.get(nid).copied().unwrap_or(0);
-        let recurrence_pen = (inst.node_selected_counts.get(nid).copied().unwrap_or(0) as i64) * 10;
-        let score = node.priority + urgency - recurrence_pen - node.cost - soft_pen;
-        NodeVerdict::Candidate { score, bindings, roles }
+        // The reference score (spec 15.1, AT-13), with its terms.
+        let terms = ScoreTerms {
+            base_priority: node.priority,
+            urgency_adjustment: inst.urgency_adjustments.get(nid).copied().unwrap_or(0),
+            context_adjustment: -soft_pen,
+            recurrence_penalty: (inst.node_selected_counts.get(nid).copied().unwrap_or(0) as i64) * 10,
+            cost_penalty: node.cost,
+        };
+        NodeVerdict::Candidate { terms, bindings, roles }
     }
 
     fn evaluate_immediate_outcomes(
@@ -1715,6 +1757,12 @@ impl OmenDomain {
     }
 
     /// Explains candidate eligibility without mutating state (spec 24.1, AT-41).
+    /// Why a node of an instance is or is not a candidate at this frontier (spec 24.1), by the checks the scheduler
+    /// makes and in its order: the repeat limit (`exhausted`), the dependency gates (`blocked`,
+    /// `DEPENDENCY_BLOCKED`), the roles (`unavailable`), the eligibility (`blocked` or `unknown`, with the leaf
+    /// trace), the hard constraints (`blocked`, with the constraint's reason code) and the exclusion keys
+    /// (`deferred`, `EXCLUSION_RESERVED`, with the owners). A query: it changes nothing and puts no choice to the
+    /// host (AT-41).
     pub fn explain_candidate(&self, instance_id: &str, node_id: &str, world: &dyn WorldView) -> Result<CandidateExplanation> {
         let inst = self.instances.get(instance_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {instance_id}")))?;
         let graph = &self.content.graphs[&inst.graph_id];
@@ -1727,33 +1775,64 @@ impl OmenDomain {
             reason: reason.into(),
             bindings: BTreeMap::new(),
             roles: Vec::new(),
+            exclusion_owners: Vec::new(),
         };
         if !self.repeat_allows(inst, node, None) {
             return Ok(empty(CandidateStatus::Exhausted, TriBool::False, "repeat limit or cooldown"));
         }
+        // A dependency gate that is closed blocks the node whatever else holds; the explanation still shows who
+        // would fill its roles and how its eligibility reads now.
+        let dependency_blocked = !Self::requires_met(graph, inst, node_id);
+        let blocked_by_dependency = || empty(CandidateStatus::Blocked, TriBool::False, "DEPENDENCY_BLOCKED");
         // A query puts no choice to the host (AT-41): it shows the alternatives and the fixed-order binding.
         let (bindings, roles) = match Self::resolve_roles(&self.cfg, None, world, graph, inst, node) {
             Ok(b) => b,
+            Err(_) if dependency_blocked => return Ok(blocked_by_dependency()),
             Err(e) => return Ok(empty(CandidateStatus::Unavailable, TriBool::Unknown, &e.message)),
         };
         // A limit per binding is the limit of whoever would fill the role now.
-        if !self.repeat_allows(inst, node, Some(&bindings)) {
+        if !dependency_blocked && !self.repeat_allows(inst, node, Some(&bindings)) {
             return Ok(empty(CandidateStatus::Exhausted, TriBool::False, "repeat limit or cooldown"));
         }
         let eval = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
-        let status = match eval.value {
+        let mut status = match eval.value {
             TriBool::True => CandidateStatus::Eligible,
             TriBool::False => CandidateStatus::Blocked,
             TriBool::Unknown => CandidateStatus::Unknown,
         };
-        Ok(CandidateExplanation {
-            instance_id: instance_id.into(),
-            node_id: node_id.into(),
-            status,
-            eval,
-            reason: "evaluated".into(),
-            bindings,
-            roles,
+        let mut reason = "evaluated".to_string();
+        let mut exclusion_owners = Vec::new();
+        if dependency_blocked {
+            status = CandidateStatus::Blocked;
+            reason = "DEPENDENCY_BLOCKED".to_string();
+        } else if status == CandidateStatus::Eligible {
+            let forbidding = graph
+                .constraints
+                .iter()
+                .filter(|c| c.hard && c.target_node.as_deref().map_or(true, |target| target == node_id))
+                .find(|c| evaluate_cond(&c.condition, world, inst, &bindings, None).value == TriBool::True);
+            if let Some(constraint) = forbidding {
+                status = CandidateStatus::Blocked;
+                reason = constraint.reason_code.clone();
+            } else {
+                exclusion_owners = node.exclusion_keys.iter().filter_map(|k| self.reservations.get(k).map(|owner| (k.clone(), owner.clone()))).collect();
+                if !exclusion_owners.is_empty() {
+                    status = CandidateStatus::Deferred;
+                    reason = EXCLUSION_RESERVED.to_string();
+                }
+            }
+        }
+        Ok(CandidateExplanation { instance_id: instance_id.into(), node_id: node_id.into(), status, eval, reason, bindings, roles, exclusion_owners })
+    }
+
+    /// Whether every `requires` edge into the node has its source resolved, with the outcome the edge names (AT-08).
+    fn requires_met(graph: &GraphDef, inst: &GraphInstance, node_id: &str) -> bool {
+        graph.edges.iter().filter(|e| e.target_node == node_id && e.kind == EdgeKind::Requires).all(|e| {
+            inst.occurrences.values().any(|o| {
+                o.node_id == e.source_node
+                    && o.status == OccurrenceStatus::Resolved
+                    && e.source_outcome.as_ref().map_or(true, |so| o.outcome_id.as_deref() == Some(so.as_str()))
+            })
         })
     }
 

@@ -144,7 +144,9 @@ fn explain_candidate_shows_the_alternatives_and_does_not_ask_the_point() {
     dom.set_decision_point(Never);
     let before = dom.state_hash();
     let c = dom.explain_candidate(&inst, "example:identify_witness", &w).unwrap();
-    assert_eq!(c.status, omen::CandidateStatus::Eligible);
+    // The inquiry has not been opened: the node's dependency gate is closed, as the scheduler would say, and the
+    // explanation still shows who would fill the role (spec 24.1: "candidate binding ... dependency gates").
+    assert_eq!((c.status, c.reason.as_str(), c.eval.value), (omen::CandidateStatus::Blocked, "DEPENDENCY_BLOCKED", omen::TriBool::True));
     let choice = c.roles.iter().find(|c| c.role_id == "example:witness").unwrap();
     assert_eq!(choice.candidates, vec!["person:w1".to_string(), "person:w2".to_string(), "person:w3".to_string()]);
     assert_eq!(choice.chosen, vec!["person:w1".to_string()], "the explanation shows the fixed-order binding");

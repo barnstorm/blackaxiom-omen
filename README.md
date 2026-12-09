@@ -14,7 +14,7 @@ cargo run --release --bin omen -- analyze
 
 - **Three-Valued Logic & Predicates (`omen::logic`)**: Kleene `TriBool` (`True`, `False`, `Unknown`), typed `CondExpr` evaluation with leaf traces, unknown never authorizing selection, and static contradiction detection (`AT-03`, `AT-04`, `AT-35`).
 - **Graph Schema & Validation (`omen::schema`, `omen::domain`)**: `ContentPack` with stable manifest hashing, `GraphDef`, `NodeDef` (`observe`, `world_action`, `host_task`, `disclose`, `narrative`), `EdgeDef` (all 9 semantic edge types), `RoleDef` (fixed, context, dynamic, inherited, collective), `ConstraintDef` (hard vs soft), `ObligationDef` with once-per-threshold escalations, `OutcomeGroupDef`, and full §25.1 validation (`AT-01`, `AT-02`, `AT-46`, `AT-48`).
-- **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded 10-step epochs, history-gap detection (`AT-33`), role resolution with `BINDING_SEARCH_LIMIT` (`AT-10`..`12`), deterministic 7-term scoring (`AT-13`), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` detection (`AT-19`), durable idempotent outbox (`AT-20`..`25`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), confidentiality (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection (`AT-34`), bounded reachability analysis (`AT-36`), counterfactual branching (`AT-38`), checkpoint export and restore through `nexus::Checkpoint`, locked to the content pack a checkpoint was made from (`OmenDomain::export_checkpoint`, `OmenDomain::restore_checkpoint`, `validate_checkpoint_compatibility`; `AT-39`, `AT-40`, `AT-47`; `tests/restore.rs`), and all 10 §30.1 invariants (`check_invariants`).
+- **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded 10-step epochs, history-gap detection (`AT-33`), role resolution with `BINDING_SEARCH_LIMIT` (`AT-10`..`12`), deterministic scoring with its terms recorded (`AT-13`; see "How competing candidates are arbitrated"), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` detection (`AT-19`), durable idempotent outbox (`AT-20`..`25`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), confidentiality (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection (`AT-34`), bounded reachability analysis (`AT-36`), counterfactual branching (`AT-38`), checkpoint export and restore through `nexus::Checkpoint`, locked to the content pack a checkpoint was made from (`OmenDomain::export_checkpoint`, `OmenDomain::restore_checkpoint`, `validate_checkpoint_compatibility`; `AT-39`, `AT-40`, `AT-47`; `tests/restore.rs`), and all 10 §30.1 invariants (`check_invariants`).
 - **Reference Scenario (`omen::scenario`)**: Complete `example:inquiry` graph with all three regression paths (`cooperation succeeds`, `substitute witness succeeds`, `deadline resolves impossible`) verified standalone (`AT-44`).
 
 ## Conditions the world answers
@@ -133,6 +133,28 @@ forbids replacement, when only events about its one entity are kept. An event pu
 once. `OmenDomain::last_epoch_work()` says what the last epoch examined. Tests: `tests/routing_cases.rs`,
 `tests/routing_perf.rs`, `tests/event_context.rs`; the section 28 measurement and its budget are in
 `audit/ba-car-001/BUDGETS.md` ("OM-03.T3").
+
+## How competing candidates are arbitrated
+
+Spec 15.2. In each round the candidates of every running instance are ranked by descending score, then instance
+id, then node id, and examined in that order within the epoch's budget (the smaller of the budget the host offers
+and `DomainConfig::max_occurrences_per_epoch`). The score is
+`base_priority + urgency_adjustment + context_adjustment - recurrence_penalty - cost_penalty` (`ScoreTerms`): the
+node's priority; what obligation escalation steps, edges and effects have added for the node; minus the penalties
+of the soft constraints that hold; minus ten for each earlier selection of the node in the instance; minus the
+node's cost. An exclusion key has one owner: a candidate whose key is held, by an earlier occurrence or by a
+candidate ranked above it in the round, is left as `EXCLUSION_RESERVED` whatever its score, stays eligible, and is
+selected when the key is released. An obligation enters through its escalation steps (urgency on a node, a gate)
+and its deadline (see "What an obligation's deadline does").
+
+The trace says why. `explain_selection(occurrence)` gives the selection's score, the round's `ranking` (each
+candidate with its score and terms), the keys it `reserved`, how much of the budget was used before it
+(`budget_used`) and the nodes the round did not make candidates. `explain_candidate(instance, node, world)` gives
+the node's status now: `exhausted`, `blocked` (`DEPENDENCY_BLOCKED`, a false eligibility, or a hard constraint's
+reason code), `unavailable`, `unknown`, `deferred` (`EXCLUSION_RESERVED`, with `exclusion_owners`: each held key
+and the occurrence that holds it) or `eligible`. What an outcome would change in the world is a request in the
+outbox: the narrative holds it true only when the world's answer says so. Tests: `tests/arbitration.rs`,
+`tests/deferral.rs`.
 
 ## Why a candidate was not selected
 
