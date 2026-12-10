@@ -171,7 +171,7 @@ fn priority_then_score_then_instance_order(indexed: bool) -> OmenDomain {
     assert_eq!(ranking(trace), vec![(grave.clone(), HEARING.to_string(), 19), (petty.clone(), HEARING.to_string(), 9)]);
     assert_eq!((trace.score, trace.alternatives_evaluated, trace.reserved.clone()), (19, 2, vec![COURT.to_string()]));
     // A node costs one unless its content says otherwise.
-    let no_adjustment = |base_priority: i64| ScoreTerms { base_priority, urgency_adjustment: 0, context_adjustment: 0, recurrence_penalty: 0, cost_penalty: 1 };
+    let no_adjustment = |base_priority: i64| ScoreTerms { base_priority, cost_penalty: 1, ..ScoreTerms::default() };
     assert_eq!((trace.ranking[0].terms, trace.ranking[1].terms), (no_adjustment(20), no_adjustment(10)));
     // And the deferral: the petty hearing is eligible, deferred, and the owner of the key is named.
     let waiting = c.dom.explain_candidate(&petty, HEARING, &c.world).unwrap();
@@ -202,7 +202,7 @@ fn priority_then_score_then_instance_order(indexed: bool) -> OmenDomain {
     assert_eq!(c.deferred(&r, &grave, HEARING), "EXCLUSION_RESERVED");
     let trace = c.dom.explain_selection(&c.occurrence(&petty, HEARING).occurrence_id).unwrap();
     assert_eq!(ranking(trace), vec![(petty.clone(), HEARING.to_string(), 9), (grave.clone(), HEARING.to_string(), 9)]);
-    assert_eq!(trace.ranking[1].terms, ScoreTerms { base_priority: 20, urgency_adjustment: 0, context_adjustment: 0, recurrence_penalty: 10, cost_penalty: 1 });
+    assert_eq!(trace.ranking[1].terms, ScoreTerms { base_priority: 20, recurrence_penalty: 10, cost_penalty: 1, ..ScoreTerms::default() });
     assert!(trace.ranking.iter().all(|c| c.terms.score() == c.score), "the terms are the score");
 
     // Tick 3: the court is held and nothing is selected; the deferred development stays eligible.
@@ -256,7 +256,7 @@ fn obligation_thresholds_and_deadlines_decide(indexed: bool) -> OmenDomain {
     let held = c.occurrence(&petty, HEARING);
     let trace = c.dom.explain_selection(&held.occurrence_id).unwrap();
     assert_eq!(ranking(trace), vec![(petty.clone(), HEARING.to_string(), 34), (grave.clone(), HEARING.to_string(), 19)]);
-    assert_eq!(trace.ranking[0].terms, ScoreTerms { base_priority: 10, urgency_adjustment: 25, context_adjustment: 0, recurrence_penalty: 0, cost_penalty: 1 });
+    assert_eq!(trace.ranking[0].terms, ScoreTerms { base_priority: 10, urgency_adjustment: 25, cost_penalty: 1, ..ScoreTerms::default() });
 
     // Tick 5, and tick 6, when the grave obligation presses too: its hearing would now outrank the petty one
     // (44 against 34), and the court is held. A hard exclusion is not arbitrated away by a score.
@@ -350,4 +350,156 @@ fn the_configured_occurrence_budget_bounds_every_epoch_and_the_trace_records_its
     };
     let expected: Vec<(String, usize)> = [("example:n0", 0), ("example:n1", 1), ("example:n2", 0), ("example:n3", 1), ("example:n4", 0)].iter().map(|(n, used)| (n.to_string(), *used)).collect();
     assert_eq!(order, expected, "each selection's trace says how many occurrences the epoch had selected before it");
+}
+
+/// A queue at one desk: a loud development (base priority 30) and a quiet one (10), both repeatable, one selection
+/// an epoch. The domain's score policy is `policy`.
+fn queue(policy: omen::ScorePolicy, quiet_priority: i64) -> (ReferenceNarrativeWorld, OmenDomain, String) {
+    let mut g = GraphDef::new("example:queue", 1);
+    for (id, priority) in [("example:loud", 30), ("example:quiet", quiet_priority)] {
+        let mut n = NodeDef::new(id, "arc", NodeKind::Narrative);
+        n.priority = priority;
+        n.cost = 0;
+        n.repeat = RepeatPolicy { scope: RepeatScope::Instance, max_count: 100, cooldown_ticks: 0, count_on_select: true };
+        n.outcomes = vec![OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] }];
+        g.add_node(n);
+    }
+    g.completion_condition = CondExpr::Lit(TriBool::False);
+    let world = ReferenceNarrativeWorld::new("world:court");
+    let mut pack = ContentPack::new("example:queue_pack", "1");
+    pack.add_graph(g);
+    let mut cfg = DomainConfig::new("dom:court", "world:court", 1);
+    cfg.max_occurrences_per_epoch = 1;
+    cfg.score = policy;
+    let mut dom = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
+    let inst = dom.instantiate_graph("example:queue", BTreeMap::new(), "start").unwrap();
+    (world, dom, inst)
+}
+
+/// The node each of `ticks` epochs selected, one tick apart.
+fn served(world: &mut ReferenceNarrativeWorld, dom: &mut OmenDomain, ticks: usize) -> Vec<String> {
+    (0..ticks)
+        .map(|_| {
+            world.advance_tick(1);
+            let before = dom.journal.len();
+            dom.process_epoch(world, 16).unwrap();
+            dom.journal[before..].iter().find(|e| e.event_type == "node.selected").map(|e| e.node_id.clone().unwrap()).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// OM-02.T1: "Competing eligible developments are selected in the order required by the configured policy" (spec
+/// 15.1: "Use the following reference score with integer terms and configured weights ... Define the range and
+/// maximum value of every term. Clamp or reject overflow according to the numeric configuration"; 15.2: "Age
+/// adjustment shall be bounded. A candidate shall not gain priority solely because a host repeatedly calls a
+/// query").
+#[test]
+fn configured_weights_and_a_bounded_age_term_change_the_order_and_an_overflowing_term_is_clamped_or_refused() {
+    use omen::{ScoreOverflow, ScorePolicy};
+    let loud = |n: usize| vec!["example:loud".to_string(); n];
+    // No recurrence penalty and no age weight: the loud development is served every time.
+    let flat = ScorePolicy { recurrence_weight: 0, age_weight: 0, ..ScorePolicy::default() };
+    let (mut world, mut dom, _) = queue(flat.clone(), 10);
+    assert_eq!(served(&mut world, &mut dom, 6), loud(6));
+
+    // Six points a tick of waiting, up to five ticks. The loud one, served every tick, is eligible again at once
+    // and has waited one tick each time (36); the quiet one has waited five ticks at tick 6 and scores 10 + 30 = 40,
+    // and is served; then it waits again.
+    let aging = ScorePolicy { age_weight: 6, max_age_ticks: 5, ..flat.clone() };
+    let (mut world, mut dom, inst) = queue(aging.clone(), 10);
+    let mut order = served(&mut world, &mut dom, 3);
+    // Repeated epochs at one tick do not age a candidate: three more at tick 3 select nothing (no budget) and the
+    // order is unchanged.
+    for _ in 0..3 {
+        assert_eq!(dom.process_epoch(&world, 0).unwrap().occurrences_selected, 0);
+    }
+    order.extend(served(&mut world, &mut dom, 4));
+    let expected: Vec<String> = ["loud", "loud", "loud", "loud", "loud", "quiet", "loud"].iter().map(|n| format!("example:{n}")).collect();
+    assert_eq!(order, expected);
+    // The trace records the age term: at tick 4 the quiet one had waited three ticks (18), at tick 6 five (30).
+    let selected: Vec<&omen::Occurrence> = {
+        let mut o: Vec<&omen::Occurrence> = dom.instances[&inst].occurrences.values().collect();
+        o.sort_by_key(|o| o.selected_tick);
+        o
+    };
+    let quiet_terms = |tick: i64| {
+        let occ = selected.iter().find(|o| o.selected_tick == tick).unwrap();
+        dom.explain_selection(&occ.occurrence_id).unwrap().ranking.iter().find(|c| c.node_id == "example:quiet").unwrap().terms
+    };
+    assert_eq!(quiet_terms(4), ScoreTerms { base_priority: 10, urgency_adjustment: 0, obligation_adjustment: 0, context_adjustment: 0, age_adjustment: 18, recurrence_penalty: 0, cost_penalty: 0 });
+    assert_eq!(quiet_terms(6).age_adjustment, 30);
+    assert_eq!(quiet_terms(7).age_adjustment, 6, "served at tick 6 and eligible again at once, it has waited one tick at tick 7");
+    let loud_terms = selected.iter().find(|o| o.selected_tick == 7).map(|o| dom.explain_selection(&o.occurrence_id).unwrap().ranking[0].terms).unwrap();
+    assert_eq!(loud_terms.age_adjustment, 12, "passed over at tick 6, the loud one has waited two ticks at tick 7");
+    // The age term is bounded: two ticks at most give 12, and 22 never passes the loud one's 36.
+    let (mut world, mut dom, _) = queue(ScorePolicy { max_age_ticks: 2, ..aging }, 10);
+    assert_eq!(served(&mut world, &mut dom, 8), loud(8));
+
+    // A term past the configured range: clamped to the range, or the candidate refused, as configured.
+    let huge = 5_000_000;
+    let limited = |overflow| ScorePolicy { term_limit: 1_000_000, overflow, ..flat.clone() };
+    let (mut world, mut dom, inst) = queue(limited(ScoreOverflow::Clamp), huge);
+    assert_eq!(served(&mut world, &mut dom, 1), vec!["example:quiet".to_string()]);
+    let occ = dom.instances[&inst].occurrences.values().next().unwrap().occurrence_id.clone();
+    let trace = dom.explain_selection(&occ).unwrap();
+    assert_eq!((trace.ranking[0].terms.base_priority, trace.score), (1_000_000, 1_000_000), "clamped to the term's maximum");
+    let (mut world, mut dom, inst) = queue(limited(ScoreOverflow::Reject), huge);
+    world.advance_tick(1);
+    let r = dom.process_epoch(&world, 16).unwrap();
+    let why = r.deferred.iter().find(|(i, n, _)| *i == inst && n == "example:quiet").map(|(_, _, w)| w.clone());
+    assert_eq!(why.as_deref(), Some("SCORE_OVERFLOW: base_priority 5000000 is outside -1000000..=1000000"));
+    assert!(dom.instances[&inst].occurrences.values().all(|o| o.node_id == "example:loud"), "a refused candidate is not selected");
+    // A weight that overflows the integer itself is past the range too.
+    let (mut world, mut dom, inst) = queue(ScorePolicy { base_priority_weight: i64::MAX, ..limited(ScoreOverflow::Reject) }, 10);
+    world.advance_tick(1);
+    let r = dom.process_epoch(&world, 16).unwrap();
+    assert!(r.deferred.iter().filter(|(i, _, _)| *i == inst).all(|(_, _, w)| w.starts_with("SCORE_OVERFLOW: base_priority")), "{r:?}");
+    // A range that the seven terms together could overflow is not a configuration a domain takes.
+    let mut cfg = DomainConfig::new("dom:court", "world:court", 1);
+    cfg.score = ScorePolicy { term_limit: i64::MAX / 4, ..ScorePolicy::default() };
+    assert_eq!(OmenDomain::create_domain(cfg, ContentPack::new("example:empty", "1"), &world.capabilities).err().unwrap().code, nexus::ErrorCode::InvalidSchema);
+}
+
+/// OM-04.T2: "Conflicting obligations and outcomes use the configured arbitration policy" (spec 17: "Each
+/// obligation shall contain ... priority"; 15.1: "obligation_adjustment"). Two suits with equal hearings and no
+/// escalation steps: the obligation's own priority orders their hearings, and the trace records it.
+fn by_obligation_priority(indexed: bool, petty: i64, grave: i64) -> (Vec<(String, String)>, OmenDomain, String, String) {
+    let suit_with = |id: &str, priority: i64| {
+        let mut g = suit(id, 10, 1, 50, false);
+        g.obligations.get_mut("example:be_heard").unwrap().escalation.clear();
+        g.obligation_priorities.insert("example:be_heard".into(), priority);
+        g
+    };
+    let mut c = Case::new(indexed, suit_with("example:petty", petty), suit_with("example:grave", grave));
+    let (selected, _) = c.tick();
+    let hearings: Vec<(String, String)> = selected.into_iter().filter(|(_, n)| n == HEARING).collect();
+    (hearings, c.dom, c.petty, c.grave)
+}
+
+#[test]
+fn two_open_obligations_with_different_priorities_and_no_escalation_steps_order_their_developments_by_obligation_priority() {
+    // Equal priorities: the petty suit, first in instance order, is heard; the grave one waits for the court.
+    let (hearings, _, petty, _) = by_obligation_priority(true, 0, 0);
+    assert_eq!(hearings, vec![pair(&petty, HEARING)]);
+    for indexed in [true, false] {
+        let (hearings, dom, petty, grave) = by_obligation_priority(indexed, 5, 40);
+        assert_eq!(hearings, vec![pair(&grave, HEARING)], "the graver obligation's hearing takes the court");
+        let occ = dom.instances[&grave].occurrences.values().find(|o| o.node_id == HEARING).unwrap().occurrence_id.clone();
+        let trace = dom.explain_selection(&occ).unwrap();
+        let terms = |i: &str| trace.ranking.iter().find(|c| c.instance_id == i && c.node_id == HEARING).unwrap().terms;
+        assert_eq!((terms(&grave).obligation_adjustment, terms(&petty).obligation_adjustment), (40, 5));
+        assert_eq!(terms(&grave).score() - terms(&petty).score(), 35);
+        assert_eq!(dom.instances[&grave].obligations.values().next().unwrap().priority, 40, "the record carries its priority");
+        let mut world = ReferenceNarrativeWorld::new("world:court");
+        world.add_entity("person:p", "person", true);
+        let r = dom.explain_candidate(&petty, HEARING, &world).unwrap();
+        assert_eq!(r.status, CandidateStatus::Deferred);
+    }
+    // Loaded from data: an obligation's "priority".
+    let g = omen::load::parse_graph_def(
+        "example:g",
+        &nexus::json::parse(r#"{"nodes": [{"id": "example:n"}], "obligations": [{"id": "example:o", "open_on": "example:n", "priority": 7}]}"#).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(g.obligation_priorities.get("example:o"), Some(&7));
 }

@@ -285,6 +285,13 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 };
                 g.deadline_dispositions.insert(oid, crate::schema::DeadlineDisposition { disposition: nexus::message::req_str(d, "disposition")?, status });
             }
+            match o.get("priority") {
+                None | Some(Value::Null) => {}
+                Some(Value::Int(p)) => {
+                    g.obligation_priorities.insert(nexus::message::req_str(o, "id")?, *p);
+                }
+                Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation priority must be an integer, not {other:?}"))),
+            }
             g.add_obligation(ObligationDef {
                 id: nexus::message::req_str(o, "id")?,
                 open_on: nexus::message::req_str(o, "open_on")?,

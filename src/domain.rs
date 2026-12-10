@@ -54,6 +54,99 @@ pub struct DomainConfig {
     /// diagnostics as warnings or informational findings according to configured rules"). `create_domain` validates
     /// with them, so a code configured as an error refuses the content.
     pub validation: ValidationRules,
+    /// The scheduler's score: the weights of the reference terms, the bound on the age term, the range of every
+    /// term and what an overflow does (spec 15.1). The default is the score as it was before it was configurable.
+    pub score: ScorePolicy,
+}
+
+/// What a score term outside its range does (spec 15.1: "Clamp or reject overflow according to the numeric
+/// configuration"; spec 6: "Reject numeric overflow").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScoreOverflow {
+    /// The term is set to the nearest end of its range and the candidate is ranked with it.
+    Clamp,
+    /// The candidate is not ranked: it is left with `SCORE_OVERFLOW: <term> ...`.
+    #[default]
+    Reject,
+}
+
+/// The configured reference score (spec 15.1: "Use the following reference score with integer terms and configured
+/// weights"):
+///
+/// ```text
+/// score = base_priority + urgency_adjustment + obligation_adjustment + context_adjustment + age_adjustment
+///       - recurrence_penalty - cost_penalty
+/// ```
+///
+/// Each term is its input times its weight: the node's priority; the urgency escalations, edges and effects have
+/// added for the node; the sum of the priorities of the instance's open obligations that the node can dispose of
+/// (an outcome or start effect `dispose_obligation`, or a `resolves` edge from it); minus the soft penalties of the
+/// constraints that hold; the logical ticks the candidate has waited, at most `max_age_ticks` (spec 15.2: "Age
+/// adjustment shall be bounded"); the node's earlier selections in the instance; the node's cost. Every term lies in
+/// `-term_limit..=term_limit` (spec 15.1: "Define the range and maximum value of every term"); one outside it is
+/// clamped or the candidate refused, by `overflow`. `term_limit` is at most `i64::MAX / 8`, so the seven terms add
+/// without overflow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScorePolicy {
+    pub base_priority_weight: i64,
+    pub urgency_weight: i64,
+    pub obligation_weight: i64,
+    pub context_weight: i64,
+    pub age_weight: i64,
+    /// Per earlier selection of the node in the instance.
+    pub recurrence_weight: i64,
+    pub cost_weight: i64,
+    pub max_age_ticks: Tick,
+    pub term_limit: i64,
+    pub overflow: ScoreOverflow,
+}
+
+impl Default for ScorePolicy {
+    fn default() -> Self {
+        ScorePolicy {
+            base_priority_weight: 1,
+            urgency_weight: 1,
+            obligation_weight: 1,
+            context_weight: 1,
+            age_weight: 0,
+            recurrence_weight: 10,
+            cost_weight: 1,
+            max_age_ticks: 100,
+            term_limit: 1_000_000_000_000,
+            overflow: ScoreOverflow::Reject,
+        }
+    }
+}
+
+/// The reason a candidate a term of whose score is outside its range is refused under `ScoreOverflow::Reject`.
+pub const SCORE_OVERFLOW: &str = "SCORE_OVERFLOW";
+
+impl ScorePolicy {
+    /// The largest `term_limit` a domain takes: seven terms at most this large add without overflow.
+    pub const MAX_TERM_LIMIT: i64 = i64::MAX / 8;
+
+    fn check(&self) -> Result<()> {
+        if self.term_limit <= 0 || self.term_limit > Self::MAX_TERM_LIMIT || self.max_age_ticks < 0 {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("score policy: term_limit must be in 1..={} and max_age_ticks not negative", Self::MAX_TERM_LIMIT),
+            ));
+        }
+        Ok(())
+    }
+
+    /// One term: `input` times `weight`, in range, clamped, or the reason the candidate is refused.
+    fn term(&self, name: &str, input: i64, weight: i64) -> std::result::Result<i64, String> {
+        let v = i128::from(input) * i128::from(weight);
+        let limit = i128::from(self.term_limit);
+        if (-limit..=limit).contains(&v) {
+            return Ok(v as i64);
+        }
+        match self.overflow {
+            ScoreOverflow::Clamp => Ok(v.clamp(-limit, limit) as i64),
+            ScoreOverflow::Reject => Err(format!("{SCORE_OVERFLOW}: {name} {v} is outside -{0}..={0}", self.term_limit)),
+        }
+    }
 }
 
 /// The severity of each non-fatal diagnostic code, by configuration (spec 25.1). A code not named takes its default
@@ -84,6 +177,7 @@ impl DomainConfig {
             max_occurrences_per_epoch: 64,
             indexed_routing: true,
             validation: ValidationRules::default(),
+            score: ScorePolicy::default(),
         }
     }
 }
@@ -133,22 +227,24 @@ pub struct CandidateExplanation {
 }
 
 /// The terms of a candidate's score, by the names of spec 15.1 ("Record the term values for each ranked
-/// candidate"): `score = base_priority + urgency_adjustment + context_adjustment - recurrence_penalty -
-/// cost_penalty`. The urgency is what obligation escalations, edges and effects have added for the node; the
-/// context adjustment is what the soft constraints that hold take off; the recurrence penalty grows with each
-/// earlier selection of the node in the instance.
+/// candidate"), each weighted and in range as the domain's [`ScorePolicy`] says: `score = base_priority +
+/// urgency_adjustment + obligation_adjustment + context_adjustment + age_adjustment - recurrence_penalty -
+/// cost_penalty`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScoreTerms {
     pub base_priority: i64,
     pub urgency_adjustment: i64,
+    pub obligation_adjustment: i64,
     pub context_adjustment: i64,
+    pub age_adjustment: i64,
     pub recurrence_penalty: i64,
     pub cost_penalty: i64,
 }
 
 impl ScoreTerms {
+    /// The sum. Every term is within the policy's `term_limit`, at most `i64::MAX / 8`, so it does not overflow.
     pub fn score(&self) -> i64 {
-        self.base_priority + self.urgency_adjustment + self.context_adjustment - self.recurrence_penalty - self.cost_penalty
+        self.base_priority + self.urgency_adjustment + self.obligation_adjustment + self.context_adjustment + self.age_adjustment - self.recurrence_penalty - self.cost_penalty
     }
 }
 
@@ -578,6 +674,7 @@ impl OmenDomain {
     }
 
     pub fn create_domain(cfg: DomainConfig, content: ContentPack, world_caps: &BTreeSet<String>) -> Result<Self> {
+        cfg.score.check()?;
         let rep = Self::validate_content_with(&content, &cfg.validation);
         if !rep.valid {
             let msg = rep.diagnostics.iter().filter(|d| d.severity == "error").map(|d| d.message.as_str()).collect::<Vec<_>>().join("; ");
@@ -1573,6 +1670,9 @@ impl OmenDomain {
             // keeps the reason it was last left unselected for.
             let plan = self.event_index.take_plan(&self.instances, indexed);
             stale = false;
+            // Which candidates have begun or stopped waiting (spec 15.1 age_adjustment), applied after the round's
+            // evaluation: `(instance, node, still a candidate)`.
+            let mut waiting: Vec<(String, String, bool)> = Vec::new();
             let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>, ScoreTerms)> = Vec::new();
             for (iid, stale_nodes) in &plan {
                 let inst = &self.instances[iid];
@@ -1590,15 +1690,23 @@ impl OmenDomain {
                         NodeVerdict::Candidate { terms, bindings, roles, keys } => {
                             self.event_index.clear_reason(iid, nid);
                             candidates.push((terms.score(), iid.clone(), nid.clone(), bindings, keys, roles, terms));
+                            waiting.push((iid.clone(), nid.clone(), true));
                         }
                         // Another occurrence holds the key: the node is eligible, and is looked at again whenever
                         // a round is, since nothing in its own instance changes when the key is released.
-                        NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => self.event_index.leave_eligible(iid, nid, EXCLUSION_RESERVED),
-                        NodeVerdict::Left(reason) => self.event_index.set_reason(iid, nid, reason),
+                        NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => {
+                            self.event_index.leave_eligible(iid, nid, EXCLUSION_RESERVED);
+                            waiting.push((iid.clone(), nid.clone(), true));
+                        }
+                        NodeVerdict::Left(reason) => {
+                            self.event_index.set_reason(iid, nid, reason);
+                            waiting.push((iid.clone(), nid.clone(), false));
+                        }
                     }
                 }
             }
 
+            self.note_waiting(waiting);
             if candidates.is_empty() {
                 break;
             }
@@ -1684,6 +1792,7 @@ impl OmenDomain {
                     }
                     *inst.node_selected_counts.entry(nid.clone()).or_insert(0) += 1;
                     inst.node_last_tick.insert(nid.clone(), self.tick);
+                    inst.eligible_since.remove(&nid);
                     // What it counts against (spec 12.1): the node, or the node and whoever fills the key roles.
                     *inst.repeat_selected_counts.entry(occ.repeat_key.clone()).or_insert(0) += 1;
                     inst.repeat_last_tick.insert(occ.repeat_key.clone(), self.tick);
@@ -1741,6 +1850,7 @@ impl OmenDomain {
                         deadline_expired_tick: None,
                         closure_required: odef.closure_required,
                         applied_escalations: BTreeSet::new(),
+                        priority: self.content.graphs[&graph_id].obligation_priorities.get(&odef.id).copied().unwrap_or(0),
                     };
                     self.instances.get_mut(&iid).unwrap().obligations.insert(ob_id.clone(), ob);
                     self.emit_event(JournalEventType::ObligationOpened, &iid, Some(&nid), Some(&occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
@@ -1768,6 +1878,7 @@ impl OmenDomain {
         // and preserve pending work"). No choice is put to the host for a role of a candidate this epoch cannot
         // select: the fixed-order binding answers whether there is one.
         if stale {
+            let mut waiting: Vec<(String, String, bool)> = Vec::new();
             for (iid, stale_nodes) in self.event_index.take_plan(&self.instances, indexed) {
                 let inst = &self.instances[&iid];
                 let graph = &self.content.graphs[&inst.graph_id];
@@ -1781,12 +1892,20 @@ impl OmenDomain {
                         NodeVerdict::Candidate { .. } => {
                             work_limit_reached = true;
                             self.event_index.leave_eligible(&iid, nid, WORK_LIMIT_REACHED);
+                            waiting.push((iid.clone(), nid.clone(), true));
                         }
-                        NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => self.event_index.leave_eligible(&iid, nid, EXCLUSION_RESERVED),
-                        NodeVerdict::Left(reason) => self.event_index.set_reason(&iid, nid, reason),
+                        NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => {
+                            self.event_index.leave_eligible(&iid, nid, EXCLUSION_RESERVED);
+                            waiting.push((iid.clone(), nid.clone(), true));
+                        }
+                        NodeVerdict::Left(reason) => {
+                            self.event_index.set_reason(&iid, nid, reason);
+                            waiting.push((iid.clone(), nid.clone(), false));
+                        }
                     }
                 }
             }
+            self.note_waiting(waiting);
         }
         // Step 9: Evaluate graph completion conditions (AT-27, AT-29: required open obligations block completion).
         // With the index, of the instances something happened to and of those whose completion the world or the
@@ -1835,6 +1954,20 @@ impl OmenDomain {
             history_gap: false,
             deferred,
         })
+    }
+
+    /// Records which candidates are waiting (spec 15.1 `age_adjustment`): one still a candidate, or eligible and
+    /// deferred for a held key, waits from the tick it was first found so; one that is not is no longer waiting.
+    fn note_waiting(&mut self, waiting: Vec<(String, String, bool)>) {
+        let tick = self.tick;
+        for (iid, nid, candidate) in waiting {
+            let Some(inst) = self.instances.get_mut(&iid) else { continue };
+            if candidate {
+                inst.eligible_since.entry(nid).or_insert(tick);
+            } else {
+                inst.eligible_since.remove(&nid);
+            }
+        }
     }
 
     /// One node of one running instance at the current frontier (spec 15.2 steps 2 to 4): a candidate with its
@@ -1896,7 +2029,7 @@ impl OmenDomain {
                 if c.hard {
                     return NodeVerdict::Left(c.reason_code.clone());
                 }
-                soft_pen += c.soft_penalty;
+                soft_pen = soft_pen.saturating_add(c.soft_penalty);
             }
         }
         // Check shared exclusion keys (AT-09)
@@ -1904,15 +2037,37 @@ impl OmenDomain {
         if keys.iter().any(|k| reservations.contains_key(k)) {
             return NodeVerdict::Left(EXCLUSION_RESERVED.into());
         }
-        // The reference score (spec 15.1, AT-13), with its terms.
-        let terms = ScoreTerms {
-            base_priority: node.priority,
-            urgency_adjustment: inst.urgency_adjustments.get(nid).copied().unwrap_or(0),
-            context_adjustment: -soft_pen,
-            recurrence_penalty: (inst.node_selected_counts.get(nid).copied().unwrap_or(0) as i64) * 10,
-            cost_penalty: node.cost,
+        // The reference score with the configured weights (spec 15.1, AT-13), with its terms.
+        match Self::score_terms(&cfg.score, tick, graph, inst, node, soft_pen) {
+            Ok(terms) => NodeVerdict::Candidate { terms, bindings, roles, keys },
+            Err(why) => NodeVerdict::Left(why),
+        }
+    }
+
+    /// The terms of a candidate's score under `policy` (spec 15.1). Committed data only: the node, the instance's
+    /// urgency, open obligations, selections and the tick it has been a candidate since, and the soft penalty.
+    fn score_terms(policy: &ScorePolicy, tick: Tick, graph: &GraphDef, inst: &GraphInstance, node: &NodeDef, soft_pen: i64) -> std::result::Result<ScoreTerms, String> {
+        let nid = &node.id;
+        // The obligations the node can dispose of: by an effect of its start or an outcome, or a `resolves` edge from it.
+        let disposes = |ob_def: &str| {
+            let by_effect = node.start_effects.iter().chain(node.outcomes.iter().flat_map(|o| o.effects.iter())).any(|e| matches!(e, NarrativeEffect::DisposeObligation { obligation_def_id, .. } if obligation_def_id == ob_def));
+            by_effect || graph.edges.iter().any(|e| e.kind == EdgeKind::Resolves && e.source_node == *nid && e.token.as_deref() == Some(ob_def))
         };
-        NodeVerdict::Candidate { terms, bindings, roles, keys }
+        let obligations: i64 = inst
+            .obligations
+            .values()
+            .filter(|o| o.status == ObligationStatus::Open && disposes(&o.definition_id))
+            .fold(0i64, |sum, o| sum.saturating_add(o.priority));
+        let age = inst.eligible_since.get(nid).map_or(0, |since| (tick - since).clamp(0, policy.max_age_ticks));
+        Ok(ScoreTerms {
+            base_priority: policy.term("base_priority", node.priority, policy.base_priority_weight)?,
+            urgency_adjustment: policy.term("urgency_adjustment", inst.urgency_adjustments.get(nid).copied().unwrap_or(0), policy.urgency_weight)?,
+            obligation_adjustment: policy.term("obligation_adjustment", obligations, policy.obligation_weight)?,
+            context_adjustment: policy.term("context_adjustment", soft_pen.saturating_neg(), policy.context_weight)?,
+            age_adjustment: policy.term("age_adjustment", age, policy.age_weight)?,
+            recurrence_penalty: policy.term("recurrence_penalty", i64::from(inst.node_selected_counts.get(nid).copied().unwrap_or(0)), policy.recurrence_weight)?,
+            cost_penalty: policy.term("cost_penalty", node.cost, policy.cost_weight)?,
+        })
     }
 
     fn evaluate_immediate_outcomes(
@@ -2015,6 +2170,7 @@ impl OmenDomain {
                 NarrativeEffect::OpenObligation { obligation_def_id } => {
                     let graph_id = self.instances[iid].graph_id.clone();
                     if let Some(odef) = self.content.graphs[&graph_id].obligations.get(obligation_def_id).cloned() {
+                        let priority = self.content.graphs[&graph_id].obligation_priorities.get(obligation_def_id).copied().unwrap_or(0);
                         let ob_id = self.alloc_id("obligation");
                         self.instances.get_mut(iid).unwrap().obligations.insert(
                             ob_id.clone(),
@@ -2030,6 +2186,7 @@ impl OmenDomain {
                                 deadline_expired_tick: None,
                                 closure_required: odef.closure_required,
                                 applied_escalations: BTreeSet::new(),
+                                priority,
                             },
                         );
                         // The same history record as an obligation opened by its definition's `open_on`.

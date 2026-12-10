@@ -400,6 +400,10 @@ pub struct GraphDef {
     /// Obligation definition id -> what its deadline does, for the obligations that declare it
     /// (`"deadline_disposition"` in an obligation's data). An obligation not here stays open past its deadline.
     pub deadline_dispositions: BTreeMap<String, DeadlineDisposition>,
+    /// Obligation definition id -> its priority (`"priority"` in an obligation's data; spec 17: "Each obligation
+    /// shall contain ... priority"), for the obligations that declare one; zero for the others. An obligation record
+    /// takes it when it opens.
+    pub obligation_priorities: BTreeMap<String, i64>,
 }
 
 impl GraphDef {
@@ -418,6 +422,7 @@ impl GraphDef {
             completion_condition: CondExpr::AllObligationsDisposed,
             activation_triggers: Vec::new(),
             deadline_dispositions: BTreeMap::new(),
+            obligation_priorities: BTreeMap::new(),
         }
     }
 

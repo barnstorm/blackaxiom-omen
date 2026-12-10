@@ -273,6 +273,10 @@ pub struct ObligationRecord {
     pub deadline_expired_tick: Option<Tick>,
     pub closure_required: bool,
     pub applied_escalations: BTreeSet<String>,
+    /// The obligation's priority, from its definition when it opened (spec 17: "Each obligation shall contain ...
+    /// priority"): what it adds to the score of a development that can dispose of it (spec 15.1
+    /// `obligation_adjustment`). Written only when it is not zero.
+    pub priority: i64,
 }
 
 /// Narrative assertion with optional superseding link for reinterpretation without rewriting history (spec 18, AT-32).
@@ -361,6 +365,11 @@ pub struct GraphInstance {
     /// event trigger, store the event ID and consumption scope"; AT-07).
     pub consumed_events: BTreeMap<String, BTreeSet<String>>,
     pub terminal_outcome: Option<String>,
+    /// Node id -> the tick from which the node has been a candidate without being selected (spec 15.1
+    /// `age_adjustment`): set when the scheduler first finds it a candidate, kept while it is deferred, removed when
+    /// it is selected or is no longer a candidate. Logical ticks only, so repeated epochs at one tick do not age it
+    /// (spec 15.2).
+    pub eligible_since: BTreeMap<String, Tick>,
 }
 
 impl GraphInstance {
@@ -414,6 +423,7 @@ impl GraphInstance {
             node_suspensions: BTreeMap::new(),
             consumed_events: BTreeMap::new(),
             terminal_outcome: None,
+            eligible_since: BTreeMap::new(),
         }
     }
 }
@@ -606,7 +616,7 @@ impl ExternalRequest {
 
 impl ObligationRecord {
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             ("id", self.obligation_id.as_str().into()),
             ("definition_id", self.definition_id.as_str().into()),
             ("instance_id", self.instance_id.as_str().into()),
@@ -618,7 +628,13 @@ impl ObligationRecord {
             ("deadline_expired_tick", self.deadline_expired_tick.map_or(Value::Null, |t| t.into())),
             ("closure_required", self.closure_required.into()),
             ("applied_escalations", strs(self.applied_escalations.iter().cloned())),
-        ])
+        ]);
+        if self.priority != 0 {
+            if let Value::Map(m) = &mut v {
+                m.insert("priority".into(), self.priority.into());
+            }
+        }
+        v
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -634,6 +650,7 @@ impl ObligationRecord {
             deadline_expired_tick: opt_int(v, "deadline_expired_tick")?,
             closure_required: req_bool(v, "closure_required")?,
             applied_escalations: str_set(req(v, "applied_escalations")?)?,
+            priority: opt_int(v, "priority")?.unwrap_or(0),
         })
     }
 }
@@ -781,6 +798,11 @@ impl GraphInstance {
                 m.insert("node_suspensions".into(), Value::Map(suspended));
             }
         }
+        if !self.eligible_since.is_empty() {
+            if let Value::Map(m) = &mut val {
+                m.insert("eligible_since".into(), ints(&self.eligible_since));
+            }
+        }
         // Likewise only when an event has been consumed.
         if !self.consumed_events.is_empty() {
             if let Value::Map(m) = &mut val {
@@ -834,6 +856,10 @@ impl GraphInstance {
                 Some(_) => return Err(bad("field \"consumed_events\" must be a map")),
             },
             terminal_outcome: opt_str(v, "terminal_outcome")?,
+            eligible_since: match v.get("eligible_since") {
+                None => BTreeMap::new(),
+                Some(x) => ints_back(x)?,
+            },
         })
     }
 }

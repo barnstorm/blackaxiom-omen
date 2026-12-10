@@ -20,7 +20,7 @@ pub mod vocabulary;
 
 pub use domain::{
     ActivationDecision, CandidateExplanation, CandidateStatus, DomainConfig, EpochResult, EpochWork,
-    OmenDomain, RankedCandidate, ReachabilityClass, ReachabilityReport, ScoreTerms, SelectionExplanation, ValidationDiagnostic,
+    OmenDomain, RankedCandidate, ReachabilityClass, ReachabilityReport, ScoreOverflow, ScorePolicy, ScoreTerms, SCORE_OVERFLOW, SelectionExplanation, ValidationDiagnostic,
     BINDING_SEARCH_LIMIT, REBOUND_UNAVAILABLE,
     ValidationReport, ValidationRules,
 };
