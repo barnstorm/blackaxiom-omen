@@ -486,6 +486,10 @@ impl ContentPack {
                 let declared = g.deadline_dispositions.iter().map(|(oid, d)| Value::List(vec![oid.as_str().into(), d.disposition.as_str().into(), d.status.as_str().into()]));
                 gm.insert("deadline_dispositions".into(), Value::List(declared.collect()));
             }
+            // The whole definition, not its ids alone: content that changes a node, an edge, a role, an obligation
+            // or a condition is other content (AT-01, AT-40). The derived form of the definition is deterministic
+            // (ordered maps throughout); a canonical serialisation of content would be the better input.
+            gm.insert("definition".into(), json::sha256_hex(format!("{g:?}").as_bytes()).as_str().into());
             g_list.push(Value::Map(gm));
         }
         let v = Value::map([

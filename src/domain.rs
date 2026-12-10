@@ -741,6 +741,17 @@ impl OmenDomain {
             Some(InputType::AcknowledgeDisclosure) => {
                 // AT-30: Audience disclosure recorded ONLY upon host acknowledgment.
                 let req_id = s("request_id");
+                // A request already finished is acknowledged once (spec 16.2; AT-21): a second acknowledgment is a
+                // late result in the journal and records no second disclosure.
+                if let Some(done) = self.outbox.get(&req_id).filter(|r| r.status.is_terminal()) {
+                    let (inst_id, occ_id) = (done.instance_id.clone(), done.occurrence_id.clone());
+                    self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into()), ("status", "completed".into())]), vec![], PUBLIC_POLICY);
+                    self.revision += 1;
+                    let mut receipt = Receipt::new(command_id, Status::Completed);
+                    receipt.authority_revision = Some(format!("r{}", self.revision));
+                    self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
+                    return Ok(receipt);
+                }
                 let (inst_id, occ_id, audience, content_ref) = {
                     let req = self.outbox.get_mut(&req_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
                     req.status = RequestStatus::Completed;
