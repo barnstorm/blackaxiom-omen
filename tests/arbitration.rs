@@ -531,3 +531,144 @@ fn the_selection_traces_survive_a_checkpoint_and_a_restored_run_explains_what_th
     served(&mut world, &mut second, 4);
     same(&whole, &second, "a run saved and restored after three ticks");
 }
+
+/// Four developments of cost 2 each in every instance of a graph, in priority order, each once.
+fn costly(budgets: Vec<omen::NarrativeBudget>, max_per_epoch: usize) -> (ReferenceNarrativeWorld, OmenDomain, Vec<String>) {
+    let mut g = GraphDef::new("example:errands", 1);
+    for k in 0..4 {
+        let mut n = NodeDef::new(&format!("example:e{k}"), "arc", NodeKind::Observe);
+        n.priority = 10 - k;
+        n.cost = 2;
+        n.outcomes = vec![OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] }];
+        g.add_node(n);
+    }
+    g.completion_condition = CondExpr::Lit(TriBool::False);
+    let world = ReferenceNarrativeWorld::new("world:court");
+    let mut pack = ContentPack::new("example:errands_pack", "1");
+    pack.add_graph(g);
+    let mut cfg = DomainConfig::new("dom:court", "world:court", 1);
+    cfg.max_occurrences_per_epoch = max_per_epoch;
+    cfg.budgets = budgets;
+    let mut dom = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
+    let instances = ["a", "b"].iter().map(|i| dom.instantiate_graph("example:errands", BTreeMap::new(), &format!("start:{i}")).unwrap()).collect();
+    (world, dom, instances)
+}
+
+fn selected_in(dom: &OmenDomain, inst: &str) -> usize {
+    dom.instances[inst].occurrences.len()
+}
+
+/// OM-02.T3: "A bounded workload does not exceed the configured occurrence budget" (spec 15.2: "A budget shall
+/// define its scope, replenishment tick, capacity, and cost units. Do not replenish a time-based budget on repeated
+/// evaluation at the same logical tick"; step 6: "Check shared capacity, exclusion keys, narrative budgets, and
+/// reservations"; step 8). An instance-scoped budget of five cost units, replenished every ten ticks: each instance
+/// spends four on two developments of cost 2 and the third waits, through a second epoch at the same tick and an
+/// epoch later in the same period, until the budget is replenished at tick 10. A domain-scoped budget counted in
+/// occurrences is shared by the instances.
+#[test]
+fn an_instance_scoped_budget_in_cost_units_is_not_replenished_by_a_second_epoch_at_one_tick() {
+    use omen::{BudgetScope, BudgetUnit, NarrativeBudget};
+    let attention = NarrativeBudget { id: "example:attention".into(), scope: BudgetScope::Instance, capacity: 5, unit: BudgetUnit::Cost, replenish_ticks: 10 };
+    let (mut world, mut dom, inst) = costly(vec![attention.clone()], 64);
+    world.advance_tick(1);
+    let r = dom.process_epoch(&world, 64).unwrap();
+    assert_eq!(r.occurrences_selected, 4, "two in each instance: each has its own budget");
+    assert!(!r.work_limit_reached, "a spent narrative budget is not the epoch's work limit");
+    for i in &inst {
+        assert_eq!(selected_in(&dom, i), 2);
+        let why: Vec<(&str, &str)> = r.deferred.iter().filter(|(x, _, _)| x == i).map(|(_, n, w)| (n.as_str(), w.as_str())).collect();
+        assert_eq!(
+            why,
+            vec![
+                ("example:e0", "REPEAT_EXHAUSTED"),
+                ("example:e1", "REPEAT_EXHAUSTED"),
+                ("example:e2", "BUDGET_EXHAUSTED: example:attention"),
+                ("example:e3", "BUDGET_EXHAUSTED: example:attention")
+            ],
+            "e2 and e3 wait for the budget"
+        );
+    }
+    let first = dom.instances[&inst[0]].occurrences.values().find(|o| o.node_id == "example:e1").unwrap().occurrence_id.clone();
+    let trace = dom.explain_selection(&first).unwrap();
+    assert_eq!(trace.budgets, vec![(format!("example:attention|{}", inst[0]), 4, 5)], "the trace says what the selection spent of which budget");
+    // A second epoch at the same tick, and one later in the same period: nothing is replenished.
+    assert_eq!(dom.process_epoch(&world, 64).unwrap().occurrences_selected, 0);
+    world.advance_tick(5);
+    assert_eq!(dom.process_epoch(&world, 64).unwrap().occurrences_selected, 0);
+    // Saved and restored, the budget is spent as it was.
+    let saved = dom.export_checkpoint();
+    let (_, mut restored, _) = costly(vec![attention.clone()], 64);
+    restored.restore_checkpoint(&saved).unwrap();
+    assert_eq!(restored.process_epoch(&world, 64).unwrap().occurrences_selected, 0);
+    // Tick 10 starts the next period: each instance has five again, and its last two developments are selected.
+    world.advance_tick(4);
+    assert_eq!(world.tick, 10);
+    for d in [&mut dom, &mut restored] {
+        assert_eq!(d.process_epoch(&world, 64).unwrap().occurrences_selected, 4);
+        assert!(inst.iter().all(|i| selected_in(d, i) == 4));
+    }
+    assert_eq!(dom.state_hash(), restored.state_hash());
+
+    // Three occurrences for the whole domain, never replenished: the two instances share them.
+    let shared = NarrativeBudget { id: "example:stage_time".into(), scope: BudgetScope::Domain, capacity: 3, unit: BudgetUnit::Occurrences, replenish_ticks: 0 };
+    let (mut world, mut dom, inst) = costly(vec![shared], 64);
+    for _ in 0..3 {
+        world.advance_tick(50);
+        dom.process_epoch(&world, 64).unwrap();
+    }
+    assert_eq!((selected_in(&dom, &inst[0]), selected_in(&dom, &inst[1])), (2, 1), "three in all, by score then instance");
+    // A budget that cannot be met is not a configuration.
+    let mut cfg = DomainConfig::new("dom:court", "world:court", 1);
+    cfg.budgets = vec![NarrativeBudget { capacity: -1, ..attention }];
+    assert_eq!(OmenDomain::create_domain(cfg, ContentPack::new("example:empty", "1"), &world.capabilities).err().unwrap().code, nexus::ErrorCode::InvalidSchema);
+}
+
+/// Spec 19.1: "If work remains after a budget limit, preserve a deterministic continuation token. A later call shall
+/// resume the unfinished epoch before processing a newer frontier." Spec 20: "If the snapshot expires, restart the
+/// uncommitted evaluation at a new frontier and record the restart." Spec 27.1: "Include any continuation token".
+#[test]
+fn work_the_epoch_limit_left_has_a_continuation_token_that_the_next_call_resumes_or_restarts() {
+    let (mut world, mut dom, _) = costly(Vec::new(), 3);
+    world.advance_tick(1);
+    let r = dom.process_epoch(&world, 64).unwrap();
+    assert_eq!(r.occurrences_selected, 3);
+    assert!(r.work_limit_reached);
+    let token = r.continuation.clone().expect("work remains: a continuation token");
+    assert_eq!(dom.continuation(), Some(token.as_str()));
+    // The same inputs give the same token.
+    let (mut world2, mut dom2, _) = costly(Vec::new(), 3);
+    world2.advance_tick(1);
+    assert_eq!(dom2.process_epoch(&world2, 64).unwrap().continuation, Some(token.clone()));
+    // It is in the checkpoint.
+    let saved = dom.export_checkpoint();
+    let (_, mut restored, _) = costly(Vec::new(), 3);
+    restored.restore_checkpoint(&saved).unwrap();
+    assert_eq!(restored.continuation(), Some(token.as_str()));
+
+    // The next call at the same frontier resumes the unfinished epoch.
+    let journal = |d: &OmenDomain, t: &str| d.journal.iter().filter(|e| e.event_type == t).map(|e| e.payload.clone()).collect::<Vec<_>>();
+    let r = dom.process_epoch(&world, 64).unwrap();
+    assert_eq!(r.occurrences_selected, 3);
+    let resumed = journal(&dom, "epoch.resumed");
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].get("token").and_then(Value::as_str), Some(token.as_str()));
+    let second = r.continuation.clone().expect("two developments are still left");
+    assert_ne!(second, token);
+    // At a newer frontier the unfinished evaluation is restarted there, and the restart is recorded with both.
+    world.advance_tick(1);
+    let r = dom.process_epoch(&world, 64).unwrap();
+    assert_eq!(r.occurrences_selected, 2);
+    assert!(!r.work_limit_reached);
+    assert_eq!((r.continuation.as_deref(), dom.continuation()), (None, None), "nothing is left");
+    let restarted = journal(&dom, "epoch.restarted");
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].get("token").and_then(Value::as_str), Some(second.as_str()));
+    assert_eq!((restarted[0].get("from_tick"), restarted[0].get("to_tick")), (Some(&Value::Int(1)), Some(&Value::Int(2))));
+    // With no token, a call records neither.
+    world.advance_tick(1);
+    dom.process_epoch(&world, 64).unwrap();
+    assert_eq!((journal(&dom, "epoch.resumed").len(), journal(&dom, "epoch.restarted").len()), (1, 1));
+    // The restored domain resumes the same way.
+    let r = restored.process_epoch(&world2, 64).unwrap();
+    assert_eq!((r.occurrences_selected, journal(&restored, "epoch.resumed").len()), (3, 1));
+}

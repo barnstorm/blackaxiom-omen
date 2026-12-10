@@ -127,6 +127,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
             ("requests_created", (r.requests_created as i64).into()),
             ("work_limit_reached", r.work_limit_reached.into()),
             ("history_gap", r.history_gap.into()),
+            ("continuation", r.continuation.as_deref().map_or(Value::Null, Value::from)),
             (
                 "code",
                 if r.history_gap {

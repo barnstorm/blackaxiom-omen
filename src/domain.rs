@@ -58,6 +58,83 @@ pub struct DomainConfig {
     /// The scheduler's score: the weights of the reference terms, the bound on the age term, the range of every
     /// term and what an overflow does (spec 15.1). The default is the score as it was before it was configurable.
     pub score: ScorePolicy,
+    /// The narrative budgets the scheduler checks before a selection (spec 15.2 step 6: "Check shared capacity,
+    /// exclusion keys, narrative budgets, and reservations"). None by default. `max_occurrences_per_epoch` is the
+    /// epoch's own work limit beside them (spec 19.2).
+    pub budgets: Vec<NarrativeBudget>,
+}
+
+/// What a narrative budget is kept for (spec 15.2: "A budget shall define its scope"): one account for the domain,
+/// one for each instance of one graph together, or one for each instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BudgetScope {
+    Domain,
+    Graph(String),
+    Instance,
+}
+
+/// What a selection spends of a budget (spec 15.2: "cost units"): one unit, or the node's cost (not less than zero).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetUnit {
+    Occurrences,
+    Cost,
+}
+
+/// A narrative budget (spec 15.2: "A budget shall define its scope, replenishment tick, capacity, and cost units. Do
+/// not replenish a time-based budget on repeated evaluation at the same logical tick"). Each account has `capacity`
+/// units for each period of `replenish_ticks` logical ticks, the periods starting at tick 0 (`0` is one period that
+/// is never replenished). A candidate whose selection would spend more than an account of it has left is not
+/// selected and is left with `BUDGET_EXHAUSTED: <id>`; it stays eligible, and is selected when its period is
+/// replenished. Accounts are part of the domain's state and of its checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NarrativeBudget {
+    pub id: String,
+    pub scope: BudgetScope,
+    pub capacity: i64,
+    pub unit: BudgetUnit,
+    pub replenish_ticks: Tick,
+}
+
+/// The reason a candidate a narrative budget leaves unselected, followed by the budget's id.
+pub const BUDGET_EXHAUSTED: &str = "BUDGET_EXHAUSTED";
+
+impl NarrativeBudget {
+    /// The first tick of the period `tick` is in.
+    fn period(&self, tick: Tick) -> Tick {
+        if self.replenish_ticks > 0 { tick - tick.rem_euclid(self.replenish_ticks) } else { 0 }
+    }
+
+    fn cost_of(&self, node: &NodeDef) -> i64 {
+        match self.unit {
+            BudgetUnit::Occurrences => 1,
+            BudgetUnit::Cost => node.cost.max(0),
+        }
+    }
+
+    /// The account of this budget an occurrence of `graph_id` in `instance_id` spends from, if any.
+    fn account(&self, instance_id: &str, graph_id: &str) -> Option<String> {
+        match &self.scope {
+            BudgetScope::Domain => Some(format!("{}|domain", self.id)),
+            BudgetScope::Graph(g) => (g == graph_id).then(|| format!("{}|{g}", self.id)),
+            BudgetScope::Instance => Some(format!("{}|{instance_id}", self.id)),
+        }
+    }
+}
+
+/// The work an epoch's limit left, kept until the next call (spec 19.1: "If work remains after a budget limit,
+/// preserve a deterministic continuation token. A later call shall resume the unfinished epoch before processing a
+/// newer frontier"; 27.1: "Include any continuation token and partial epoch progress"). The token names the frontier
+/// and the narrative revision the epoch stopped at. A call at that frontier resumes the epoch (`epoch.resumed`); a
+/// call at a newer one restarts the unfinished evaluation there and records the restart (`epoch.restarted`; spec
+/// 20: "If the snapshot expires, restart the uncommitted evaluation at a new frontier and record the restart"),
+/// since the world's snapshot of the old frontier is gone. The work itself is kept either way: the candidates stay
+/// eligible and the activations refused for the limit stay pending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Continuation {
+    token: String,
+    tick: Tick,
+    world_revision: u64,
+    world_cursor: u64,
 }
 
 /// What a score term outside its range does (spec 15.1: "Clamp or reject overflow according to the numeric
@@ -179,6 +256,7 @@ impl DomainConfig {
             indexed_routing: true,
             validation: ValidationRules::default(),
             score: ScorePolicy::default(),
+            budgets: Vec::new(),
         }
     }
 }
@@ -276,6 +354,9 @@ pub struct SelectionExplanation {
     /// What was put for the occurrence's roles: the eligible alternatives in the order offered, the rejected
     /// entities and their reasons, who was taken and on whose word (spec 11.1 steps 7 and 8, 23).
     pub roles: Vec<RoleChoice>,
+    /// What the selection spent of the narrative budgets: `(account, used after it, capacity)` (spec 24.2: "budget
+    /// use").
+    pub budgets: Vec<(String, i64, i64)>,
 }
 
 /// Explainable trace record for one declared graph-trigger activation evaluation (OM-01.T1–T3).
@@ -351,6 +432,7 @@ impl SelectionExplanation {
             ("budget_used", (self.budget_used as i64).into()),
             ("deferred_reasons", Value::List(self.deferred_reasons.iter().map(pair).collect())),
             ("roles", Value::List(self.roles.iter().map(RoleChoice::to_value).collect())),
+            ("budgets", Value::List(self.budgets.iter().map(|(a, u, c)| Value::List(vec![a.as_str().into(), (*u).into(), (*c).into()])).collect())),
         ])
     }
 
@@ -373,6 +455,10 @@ impl SelectionExplanation {
             budget_used: trace_usize(v, "budget_used")?,
             deferred_reasons: trace_list(v, "deferred_reasons", pair)?,
             roles: trace_list(v, "roles", RoleChoice::from_value)?,
+            budgets: trace_list(v, "budgets", |x| match x.as_list() {
+                Some([Value::Str(a), Value::Int(u), Value::Int(c)]) => Ok((a.clone(), *u, *c)),
+                _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a budget use is [account, used, capacity]")),
+            })?,
         })
     }
 }
@@ -453,6 +539,8 @@ pub struct EpochResult {
     /// constraint, `EXCLUSION_RESERVED` (another occurrence holds one of its exclusion keys) or
     /// `WORK_LIMIT_REACHED` (it could have been selected and the epoch's limit was reached).
     pub deferred: Vec<(String, String, String)>,
+    /// The continuation token when the epoch's limit left work (spec 19.1), `None` when it left none.
+    pub continuation: Option<String>,
 }
 
 /// What the most recent epoch examined (spec 28: "evaluated predicate count"; "Verify that indexed evaluation
@@ -522,6 +610,9 @@ pub struct OmenDomain {
     /// Derived from the content and the instances; see `crate::routing`.
     event_index: EventIndex,
     last_epoch_work: EpochWork,
+    /// Narrative budget account -> (the first tick of its period, what it has spent in it).
+    budget_use: BTreeMap<String, (Tick, i64)>,
+    continuation: Option<Continuation>,
     next_id: u64,
     next_event_seq: u64,
     /// When true, this domain is an isolated counterfactual analysis branch (AT-38).
@@ -554,6 +645,8 @@ impl Clone for OmenDomain {
             trigger_backlog: self.trigger_backlog.clone(),
             event_index: self.event_index.clone(),
             last_epoch_work: self.last_epoch_work,
+            budget_use: self.budget_use.clone(),
+            continuation: self.continuation.clone(),
             next_id: self.next_id,
             next_event_seq: self.next_event_seq,
             analysis_mode: self.analysis_mode,
@@ -801,6 +894,16 @@ impl OmenDomain {
 
     pub fn create_domain(cfg: DomainConfig, content: ContentPack, world_caps: &BTreeSet<String>) -> Result<Self> {
         cfg.score.check()?;
+        let mut budget_ids = BTreeSet::new();
+        for b in &cfg.budgets {
+            let unknown_graph = matches!(&b.scope, BudgetScope::Graph(g) if !content.graphs.contains_key(g));
+            if b.capacity < 0 || b.replenish_ticks < 0 || unknown_graph || !budget_ids.insert(b.id.as_str()) {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("narrative budget {}: its capacity and replenishment are not negative, its id is its own and its graph is in the content", b.id),
+                ));
+            }
+        }
         let rep = Self::validate_content_with(&content, &cfg.validation);
         if !rep.valid {
             let msg = rep.diagnostics.iter().filter(|d| d.severity == "error").map(|d| d.message.as_str()).collect::<Vec<_>>().join("; ");
@@ -837,6 +940,8 @@ impl OmenDomain {
             trigger_backlog: Vec::new(),
             event_index,
             last_epoch_work: EpochWork::default(),
+            budget_use: BTreeMap::new(),
+            continuation: None,
             next_id: 1,
             next_event_seq: 1,
             analysis_mode: false,
@@ -1558,10 +1663,33 @@ impl OmenDomain {
                     work_limit_reached: false,
                     history_gap: true,
                     deferred: Vec::new(),
+                    continuation: self.continuation().map(str::to_string),
                 });
             }
             other => other?,
         };
+        // The work an earlier epoch's limit left (spec 19.1): resumed at its own frontier, or restarted at this newer
+        // one with the restart recorded (spec 20). Either way it is this epoch's work now. The record is the
+        // domain's own, under the domain's id.
+        if let Some(c) = self.continuation.take() {
+            let (tick, revision, cursor) = (world.tick(), world.revision(), world.cursor());
+            if (c.tick, c.world_revision, c.world_cursor) == (tick, revision, cursor) {
+                let domain_id = self.cfg.domain_id.clone();
+                self.emit_event(JournalEventType::EpochResumed, &domain_id, None, None, Value::map([("token", c.token.as_str().into())]), vec![], PUBLIC_POLICY);
+            } else {
+                let payload = Value::map([
+                    ("token", c.token.as_str().into()),
+                    ("from_tick", c.tick.into()),
+                    ("from_revision", (c.world_revision as i64).into()),
+                    ("from_cursor", (c.world_cursor as i64).into()),
+                    ("to_tick", tick.into()),
+                    ("to_revision", (revision as i64).into()),
+                    ("to_cursor", (cursor as i64).into()),
+                ]);
+                let domain_id = self.cfg.domain_id.clone();
+                self.emit_event(JournalEventType::EpochRestarted, &domain_id, None, None, payload, vec![], PUBLIC_POLICY);
+            }
+        }
         self.world_cursor = next_cursor;
         let events_processed = world_events.len();
         let max_sel = work_budget.min(self.cfg.max_occurrences_per_epoch);
@@ -1861,10 +1989,18 @@ impl OmenDomain {
                     self.event_index.leave_eligible(&iid, &nid, EXCLUSION_RESERVED);
                     continue;
                 }
+                // A narrative budget it counts against has too little left in its period (spec 15.2 step 6): it
+                // stays eligible and waits for the budget.
+                let graph_of = self.instances[&iid].graph_id.clone();
+                if let Some(why) = self.budget_refusal(&iid, &self.content.graphs[&graph_of].nodes[&nid]) {
+                    self.event_index.leave_eligible(&iid, &nid, &why);
+                    continue;
+                }
                 self.event_index.touch(&iid);
                 let occ_id = self.alloc_id("occurrence");
                 let graph_id = self.instances[&iid].graph_id.clone();
                 let node = self.content.graphs[&graph_id].nodes[&nid].clone();
+                let budgets = self.charge_budgets(&iid, &node);
                 // A deadline counted from an event is set when the event is committed (step 5).
                 let deadline = node.timeout_ticks.filter(|_| node.timeout_after_event.is_none()).map(|dt| self.tick + dt);
                 let occ = Occurrence {
@@ -1936,6 +2072,7 @@ impl OmenDomain {
                         budget_used: selected_count,
                         deferred_reasons: deferred_reasons.clone(),
                         roles,
+                        budgets,
                     },
                 );
                 // The historical events this selection answers are consumed in their scopes and are its causes
@@ -2016,8 +2153,13 @@ impl OmenDomain {
                     self.last_epoch_work.nodes_evaluated += 1;
                     match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, None, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
                         NodeVerdict::Candidate { .. } => {
-                            work_limit_reached = true;
-                            self.event_index.leave_eligible(&iid, nid, WORK_LIMIT_REACHED);
+                            match self.budget_refusal(&iid, node) {
+                                Some(why) => self.event_index.leave_eligible(&iid, nid, &why),
+                                None => {
+                                    work_limit_reached = true;
+                                    self.event_index.leave_eligible(&iid, nid, WORK_LIMIT_REACHED);
+                                }
+                            }
                             waiting.push((iid.clone(), nid.clone(), true));
                         }
                         NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => {
@@ -2070,6 +2212,13 @@ impl OmenDomain {
 
         // What the epoch left unselected, of the instances still running after it.
         let deferred: Vec<(String, String, String)> = self.event_index.unselected(&self.instances).map(|(iid, nid, reason)| (iid.clone(), nid.clone(), reason.clone())).collect();
+        // Work the limit left keeps a continuation token, deterministic from the frontier and the narrative revision.
+        self.continuation = work_limit_reached.then(|| Continuation {
+            token: format!("continuation:{}:{}:{}:{}", world.tick(), world.revision(), world.cursor(), self.revision),
+            tick: world.tick(),
+            world_revision: world.revision(),
+            world_cursor: world.cursor(),
+        });
         Ok(EpochResult {
             tick: self.tick,
             revision: self.revision,
@@ -2079,7 +2228,43 @@ impl OmenDomain {
             work_limit_reached,
             history_gap: false,
             deferred,
+            continuation: self.continuation().map(str::to_string),
         })
+    }
+
+    /// The first narrative budget that has too little left for an occurrence of `node` in `instance_id` at the
+    /// current tick, as the reason the candidate is left (spec 15.2 step 6).
+    fn budget_refusal(&self, instance_id: &str, node: &NodeDef) -> Option<String> {
+        let graph_id = &self.instances.get(instance_id)?.graph_id;
+        self.cfg.budgets.iter().find_map(|b| {
+            let account = b.account(instance_id, graph_id)?;
+            let period = b.period(self.tick);
+            let used = self.budget_use.get(&account).filter(|(p, _)| *p == period).map_or(0, |(_, u)| *u);
+            (used.saturating_add(b.cost_of(node)) > b.capacity).then(|| format!("{BUDGET_EXHAUSTED}: {}", b.id))
+        })
+    }
+
+    /// Spends what an occurrence of `node` in `instance_id` costs from each narrative budget it counts against, in
+    /// the current period (a new period starts with nothing spent): `(account, used after, capacity)`.
+    fn charge_budgets(&mut self, instance_id: &str, node: &NodeDef) -> Vec<(String, i64, i64)> {
+        let Some(graph_id) = self.instances.get(instance_id).map(|i| i.graph_id.clone()) else { return Vec::new() };
+        let mut spent = Vec::new();
+        for b in &self.cfg.budgets {
+            let Some(account) = b.account(instance_id, &graph_id) else { continue };
+            let period = b.period(self.tick);
+            let entry = self.budget_use.entry(account.clone()).or_insert((period, 0));
+            if entry.0 != period {
+                *entry = (period, 0);
+            }
+            entry.1 = entry.1.saturating_add(b.cost_of(node));
+            spent.push((account, entry.1, b.capacity));
+        }
+        spent
+    }
+
+    /// The continuation token of the work the last epoch's limit left, if it left any (spec 19.1).
+    pub fn continuation(&self) -> Option<&str> {
+        self.continuation.as_ref().map(|c| c.token.as_str())
     }
 
     /// Records which candidates are waiting (spec 15.1 `age_adjustment`): one still a candidate, or eligible and
@@ -3305,6 +3490,18 @@ impl OmenDomain {
                 m.insert("trigger_condition_last".into(), Value::Map(self.trigger_condition_last.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()));
             }
         }
+        if !self.budget_use.is_empty() {
+            if let Value::Map(m) = &mut state {
+                let accounts = self.budget_use.iter().map(|(a, (period, used))| (a.clone(), Value::map([("period", (*period).into()), ("used", (*used).into())])));
+                m.insert("budget_use".into(), Value::Map(accounts.collect()));
+            }
+        }
+        if let Some(c) = &self.continuation {
+            if let Value::Map(m) = &mut state {
+                let v = Value::map([("token", c.token.as_str().into()), ("tick", c.tick.into()), ("world_revision", (c.world_revision as i64).into()), ("world_cursor", (c.world_cursor as i64).into())]);
+                m.insert("continuation".into(), v);
+            }
+        }
         if !self.trigger_backlog.is_empty() {
             if let Value::Map(m) = &mut state {
                 let pending = self.trigger_backlog.iter().map(|(gid, tid, ev)| Value::map([("graph", gid.as_str().into()), ("trigger", tid.as_str().into()), ("event", ev.to_value())]));
@@ -3497,6 +3694,18 @@ impl OmenDomain {
             decision_point: None,
             event_index: EventIndex::from_pack(&self.content),
             last_epoch_work: EpochWork::default(),
+            budget_use: match state.get("budget_use") {
+                None => BTreeMap::new(),
+                Some(Value::Map(m)) => m.iter().map(|(a, x)| Ok((a.clone(), (req_int(x, "period")?, req_int(x, "used")?)))).collect::<Result<_>>()?,
+                Some(_) => return Err(bad("field \"budget_use\" must be a map".into())),
+            },
+            continuation: match state.get("continuation") {
+                None => None,
+                Some(c) => {
+                    let count = |k: &str| -> Result<u64> { u64::try_from(req_int(c, k)?).map_err(|_| bad(format!("continuation {k} out of range"))) };
+                    Some(Continuation { token: req_str(c, "token")?, tick: req_int(c, "tick")?, world_revision: count("world_revision")?, world_cursor: count("world_cursor")? })
+                }
+            },
         };
         for inst in restored.instances.values() {
             restored.event_index.add_instance(&restored.content, inst);

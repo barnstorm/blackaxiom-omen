@@ -151,10 +151,12 @@ pub enum JournalEventType {
     RoleHoldReleased,
     HoldResult,
     CycleDetected,
+    EpochResumed,
+    EpochRestarted,
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 24] = [
+    pub const ALL: [JournalEventType; 26] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphResolved,
         JournalEventType::NodeSelected,
@@ -179,6 +181,8 @@ impl JournalEventType {
         JournalEventType::RoleHoldReleased,
         JournalEventType::HoldResult,
         JournalEventType::CycleDetected,
+        JournalEventType::EpochResumed,
+        JournalEventType::EpochRestarted,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -207,6 +211,8 @@ impl JournalEventType {
             JournalEventType::RoleHoldReleased => "role.hold_released",
             JournalEventType::HoldResult => "hold.result",
             JournalEventType::CycleDetected => "diagnostic.cycle_detected",
+            JournalEventType::EpochResumed => "epoch.resumed",
+            JournalEventType::EpochRestarted => "epoch.restarted",
         }
     }
 
@@ -240,6 +246,8 @@ impl JournalEventType {
             JournalEventType::RoleHoldReleased => "The world was asked to release a role's hold",
             JournalEventType::HoldResult => "The world answered a request about a role's hold",
             JournalEventType::CycleDetected => "A reaction chain repeated a state within one tick and was stopped",
+            JournalEventType::EpochResumed => "An epoch resumed the work an earlier epoch's limit left, at the same frontier",
+            JournalEventType::EpochRestarted => "The work an earlier epoch's limit left was restarted at a newer frontier",
         }
     }
 
@@ -269,6 +277,16 @@ impl JournalEventType {
             JournalEventType::RoleHoldRequested | JournalEventType::RoleHoldReleased => vec![text("role"), carried("entity", "entity"), text("hold")],
             JournalEventType::HoldResult => vec![text("request_id"), text("status")],
             JournalEventType::CycleDetected => vec![text("reason")],
+            JournalEventType::EpochResumed => vec![text("token")],
+            JournalEventType::EpochRestarted => vec![
+                text("token"),
+                carried("from_tick", "int"),
+                carried("from_revision", "int"),
+                carried("from_cursor", "int"),
+                carried("to_tick", "int"),
+                carried("to_revision", "int"),
+                carried("to_cursor", "int"),
+            ],
         }
     }
 }
