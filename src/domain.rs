@@ -20,8 +20,9 @@ use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Status, Tick
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The format of the checkpoint envelope [`OmenDomain::export_checkpoint`] writes and [`OmenDomain::restore_checkpoint`]
-/// reads (spec 27.1): `{ body: { format_version, domain_id, world_id, content_hash, state, state_hash, journal },
-/// checksum }`, the checksum over the body.
+/// reads (spec 27.1): `{ body: { format_version, domain_id, world_id, content_hash, state, state_hash, journal,
+/// traces: { selection: { occurrence: trace }, activation: [decision] } }, checksum }`, the checksum over the body.
+/// `traces` is optional on reading: a checkpoint without it restores with no traces.
 pub const CHECKPOINT_FORMAT_VERSION: i64 = 1;
 
 /// The cause recorded when the scheduler binds a role again because the entity bound to it no longer meets the
@@ -289,6 +290,131 @@ pub struct ActivationDecision {
     pub activated: bool,
     pub instance_id: Option<String>,
     pub reason: String,
+}
+
+// The traces in a checkpoint (spec 23: "Record condition results, assignment alternatives, score components, hard
+// constraint results, reservation outcomes, selected policy"; 27.1). They are diagnostics, not semantic state: they are
+// carried in the checkpoint body beside the journal and are in no state hash (spec 6).
+
+fn trace_list<T>(v: &Value, key: &str, item: impl Fn(&Value) -> Result<T>) -> Result<Vec<T>> {
+    req(v, key)?.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("trace field {key:?} must be a list")))?.iter().map(item).collect()
+}
+
+fn trace_usize(v: &Value, key: &str) -> Result<usize> {
+    usize::try_from(req_int(v, key)?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, format!("trace field {key:?} must not be negative")))
+}
+
+impl ScoreTerms {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("base_priority", self.base_priority.into()),
+            ("urgency_adjustment", self.urgency_adjustment.into()),
+            ("obligation_adjustment", self.obligation_adjustment.into()),
+            ("context_adjustment", self.context_adjustment.into()),
+            ("age_adjustment", self.age_adjustment.into()),
+            ("recurrence_penalty", self.recurrence_penalty.into()),
+            ("cost_penalty", self.cost_penalty.into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(ScoreTerms {
+            base_priority: req_int(v, "base_priority")?,
+            urgency_adjustment: req_int(v, "urgency_adjustment")?,
+            obligation_adjustment: req_int(v, "obligation_adjustment")?,
+            context_adjustment: req_int(v, "context_adjustment")?,
+            age_adjustment: req_int(v, "age_adjustment")?,
+            recurrence_penalty: req_int(v, "recurrence_penalty")?,
+            cost_penalty: req_int(v, "cost_penalty")?,
+        })
+    }
+}
+
+impl SelectionExplanation {
+    pub fn to_value(&self) -> Value {
+        let pair = |(a, b): &(String, String)| Value::List(vec![a.as_str().into(), b.as_str().into()]);
+        Value::map([
+            ("occurrence_id", self.occurrence_id.as_str().into()),
+            ("node_id", self.node_id.as_str().into()),
+            ("score", self.score.into()),
+            ("alternatives_evaluated", (self.alternatives_evaluated as i64).into()),
+            (
+                "ranking",
+                Value::List(
+                    self.ranking
+                        .iter()
+                        .map(|c| Value::map([("instance_id", c.instance_id.as_str().into()), ("node_id", c.node_id.as_str().into()), ("score", c.score.into()), ("terms", c.terms.to_value())]))
+                        .collect(),
+                ),
+            ),
+            ("reserved", Value::List(self.reserved.iter().map(|k| k.as_str().into()).collect())),
+            ("budget_used", (self.budget_used as i64).into()),
+            ("deferred_reasons", Value::List(self.deferred_reasons.iter().map(pair).collect())),
+            ("roles", Value::List(self.roles.iter().map(RoleChoice::to_value).collect())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let pair = |x: &Value| -> Result<(String, String)> {
+            match x.as_list() {
+                Some([a, b]) => Ok((a.as_str().unwrap_or_default().to_string(), b.as_str().unwrap_or_default().to_string())),
+                _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a deferred reason is a pair of node and reason")),
+            }
+        };
+        Ok(SelectionExplanation {
+            occurrence_id: req_str(v, "occurrence_id")?,
+            node_id: req_str(v, "node_id")?,
+            score: req_int(v, "score")?,
+            alternatives_evaluated: trace_usize(v, "alternatives_evaluated")?,
+            ranking: trace_list(v, "ranking", |c| {
+                Ok(RankedCandidate { instance_id: req_str(c, "instance_id")?, node_id: req_str(c, "node_id")?, score: req_int(c, "score")?, terms: ScoreTerms::from_value(req(c, "terms")?)? })
+            })?,
+            reserved: trace_list(v, "reserved", |k| k.as_str().map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a reserved key is a string")))?,
+            budget_used: trace_usize(v, "budget_used")?,
+            deferred_reasons: trace_list(v, "deferred_reasons", pair)?,
+            roles: trace_list(v, "roles", RoleChoice::from_value)?,
+        })
+    }
+}
+
+impl ActivationDecision {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("tick", self.tick.into()),
+            ("graph_id", self.graph_id.as_str().into()),
+            ("trigger_id", self.trigger_id.as_str().into()),
+            ("event_id", self.event_id.as_deref().map_or(Value::Null, Value::from)),
+            ("dedup_key", self.dedup_key.as_str().into()),
+            ("context", Value::Map(self.context.clone())),
+            ("activated", self.activated.into()),
+            ("instance_id", self.instance_id.as_deref().map_or(Value::Null, Value::from)),
+            ("reason", self.reason.as_str().into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let opt = |key: &str| -> Result<Option<String>> {
+            match v.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Str(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("activation field {key:?} must be a string or null"))),
+            }
+        };
+        Ok(ActivationDecision {
+            tick: req_int(v, "tick")?,
+            graph_id: req_str(v, "graph_id")?,
+            trigger_id: req_str(v, "trigger_id")?,
+            event_id: opt("event_id")?,
+            dedup_key: req_str(v, "dedup_key")?,
+            context: match req(v, "context")? {
+                Value::Map(m) => m.clone(),
+                _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "activation field \"context\" must be a map")),
+            },
+            activated: req(v, "activated")?.as_bool().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "activation field \"activated\" must be a boolean"))?,
+            instance_id: opt("instance_id")?,
+            reason: req_str(v, "reason")?,
+        })
+    }
 }
 
 /// Reachability classification (spec 25.2, AT-36).
@@ -3204,6 +3330,13 @@ impl OmenDomain {
             ("state", self.canonical_state()),
             ("state_hash", self.state_hash().as_str().into()),
             ("journal", Value::List(self.journal.iter().map(NarrativeEvent::to_value).collect())),
+            (
+                "traces",
+                Value::map([
+                    ("selection", Value::Map(self.selection_traces.iter().map(|(o, t)| (o.clone(), t.to_value())).collect())),
+                    ("activation", Value::List(self.activation_trace.iter().map(ActivationDecision::to_value).collect())),
+                ]),
+            ),
         ]);
         let checksum = json::hash(&body);
         Value::map([("body", body), ("checksum", checksum.as_str().into())])
@@ -3264,8 +3397,9 @@ impl OmenDomain {
     /// (`IncompatibleVersion`: a checkpoint is locked to the pack it was made from). The provider's history is not
     /// checked here (the trait has no world): a host asks [`Self::validate_checkpoint_compatibility`] (AT-47).
     /// Nothing is evaluated and no node is activated: the next epoch is the host's call. The configuration, the
-    /// content, the analysis mode and the decision point are the receiver's; the selection explanations of the
-    /// occurrences selected before the save are not kept.
+    /// content, the analysis mode and the decision point are the receiver's. The selection and activation traces
+    /// carried in the body are restored with the state, so a decision made before the save is explained after it
+    /// (spec 23).
     pub fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
         let body = Self::checkpoint_body(checkpoint)?;
         self.check_envelope(body)?;
@@ -3296,8 +3430,17 @@ impl OmenDomain {
                 .map(NarrativeEvent::from_value)
                 .collect::<Result<Vec<_>>>()?,
             input_receipts: crate::state::record_map(state, "input_receipts", StoredInputReceipt::from_value)?,
-            selection_traces: BTreeMap::new(),
-            activation_trace: Vec::new(),
+            // The traces (spec 23), when the checkpoint carries them; one written before they were carried has none.
+            selection_traces: match body.get("traces").and_then(|t| t.get("selection")) {
+                None => BTreeMap::new(),
+                Some(Value::Map(m)) => m.iter().map(|(o, t)| Ok((o.clone(), SelectionExplanation::from_value(t)?))).collect::<Result<_>>()?,
+                Some(_) => return Err(bad("field \"traces.selection\" must be a map".into())),
+            },
+            activation_trace: match body.get("traces").and_then(|t| t.get("activation")) {
+                None => Vec::new(),
+                Some(Value::List(l)) => l.iter().map(ActivationDecision::from_value).collect::<Result<_>>()?,
+                Some(_) => return Err(bad("field \"traces.activation\" must be a list".into())),
+            },
             trigger_dedup_events: match state.get("trigger_dedup_events") {
                 None => BTreeSet::new(),
                 Some(Value::List(l)) => l

@@ -503,3 +503,31 @@ fn two_open_obligations_with_different_priorities_and_no_escalation_steps_order_
     .unwrap();
     assert_eq!(g.obligation_priorities.get("example:o"), Some(&7));
 }
+
+/// OM-02.T3: "The trace explains selection and deferral", across a save and a load (spec 23: "Record condition
+/// results, assignment alternatives, score components, hard constraint results, reservation outcomes"; 27.1). A
+/// run saved after three ticks and restored into another domain continues to the same journal, state and selection
+/// traces as the run that was never interrupted, and the traces of the occurrences selected before the save are
+/// there after the load.
+#[test]
+fn the_selection_traces_survive_a_checkpoint_and_a_restored_run_explains_what_the_uninterrupted_one_does() {
+    use omen::ScorePolicy;
+    let policy = ScorePolicy { recurrence_weight: 0, age_weight: 6, max_age_ticks: 5, ..ScorePolicy::default() };
+    let (mut world, mut whole, _) = queue(policy.clone(), 10);
+    served(&mut world, &mut whole, 7);
+
+    let (mut world, mut first, _) = queue(policy.clone(), 10);
+    served(&mut world, &mut first, 3);
+    let saved = first.export_checkpoint();
+    let before: Vec<(String, Option<omen::SelectionExplanation>)> =
+        first.instances.values().flat_map(|i| i.occurrences.keys()).map(|o| (o.clone(), first.explain_selection(o).cloned())).collect();
+    assert_eq!(before.len(), 3);
+    assert!(before.iter().all(|(_, t)| t.is_some()));
+    let (_, mut second, _) = queue(policy, 10);
+    second.restore_checkpoint(&saved).unwrap();
+    for (occ, trace) in &before {
+        assert_eq!(second.explain_selection(occ), trace.as_ref(), "{occ}: the trace of a selection made before the save");
+    }
+    served(&mut world, &mut second, 4);
+    same(&whole, &second, "a run saved and restored after three ticks");
+}

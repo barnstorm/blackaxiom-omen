@@ -683,3 +683,47 @@ fn a_context_entity_of_the_wrong_type_is_not_bound_and_starts_nothing() {
     dom.process_epoch(&world, 16).unwrap();
     assert_eq!(dom.instances[&good].bindings["example:suspect"].entities, vec!["person:alice".to_string()]);
 }
+
+/// OM-01.T3: "The decision is explainable", after a load as before it (spec 23; 27.1). The activation decisions made
+/// before a save, the refusals as well as the activations, are explained the same by the domain the checkpoint is
+/// restored into, and the next decisions are added after them.
+#[test]
+fn the_activation_trace_survives_a_checkpoint() {
+    let mut context_map = BTreeMap::new();
+    context_map.insert("suspect".to_string(), "$subject".to_string());
+    context_map.insert("place".to_string(), "location".to_string());
+    let trigger = GraphTrigger { id: "trigger:theft".into(), event_type: Some("example:theft_committed".into()), condition: None, context_map, max_instances: Some(1), cooldown_ticks: 0, dedup_key: vec!["suspect".into()], priority: 0 };
+    let pack = || {
+        let mut pack = ContentPack::new("example:saved", "1");
+        pack.add_graph(inquiry_template_with_trigger(trigger.clone()));
+        pack
+    };
+    let mut world = ReferenceNarrativeWorld::new("world:saved");
+    world.add_entity("person:alice", "person", true);
+    world.add_entity("person:gone", "person", false);
+    world.add_entity("loc:market", "location", true);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:saved", "world:saved", 1), pack(), &world.capabilities).unwrap();
+    for suspect in ["person:alice", "person:gone", "person:alice", "loc:market"] {
+        world.advance_tick(1);
+        world.emit_event_with("example:theft_committed", None, vec![suspect.into()], Value::map([("location", "loc:market".into())]));
+        dom.process_epoch(&world, 16).unwrap();
+    }
+    let reasons: Vec<String> = dom.explain_activation("example:triggered_inquiry").iter().map(|d| d.reason.clone()).collect();
+    assert_eq!(reasons.len(), 4);
+    assert_eq!(reasons[0], "ACTIVATED");
+    assert_eq!(reasons[2], "TRIGGER_REPEAT_EXHAUSTED");
+    let before: Vec<omen::ActivationDecision> = dom.activation_trace().to_vec();
+
+    let saved = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("dom:saved", "world:saved", 1), pack(), &world.capabilities).unwrap();
+    restored.restore_checkpoint(&saved).unwrap();
+    assert_eq!(restored.activation_trace(), &before[..], "every decision, refusals and activations, as before the save");
+    assert_eq!(restored.explain_activation("example:triggered_inquiry"), dom.explain_activation("example:triggered_inquiry"));
+    // The restored domain decides on from there, as the saved one does.
+    world.advance_tick(1);
+    world.emit_event_with("example:theft_committed", None, vec!["person:gone".into()], Value::map([("location", "loc:market".into())]));
+    dom.process_epoch(&world, 16).unwrap();
+    restored.process_epoch(&world, 16).unwrap();
+    assert_eq!(restored.activation_trace(), dom.activation_trace());
+    assert_eq!(restored.activation_trace().len(), 5);
+}

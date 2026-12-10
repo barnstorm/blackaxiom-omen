@@ -122,3 +122,40 @@ pub struct RoleChoice {
     /// [`source::FIXED_ORDER`] or [`source::HOST`].
     pub source: String,
 }
+
+fn strs(v: &[String]) -> Value {
+    Value::List(v.iter().map(|x| x.as_str().into()).collect())
+}
+
+fn strs_back(v: &Value, key: &str) -> nexus::Result<Vec<String>> {
+    nexus::message::req(v, key)?
+        .as_list()
+        .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, format!("field {key:?} must be a list")))?
+        .iter()
+        .map(|x| x.as_str().map(str::to_string).ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, format!("field {key:?} must hold strings"))))
+        .collect()
+}
+
+impl RoleChoice {
+    /// The record kept in a checkpoint with the selection trace it belongs to (spec 23, 27.1).
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("role_id", self.role_id.as_str().into()),
+            ("candidates", strs(&self.candidates)),
+            ("rejected", Value::List(self.rejected.iter().map(|r| Value::map([("entity_id", r.entity_id.as_str().into()), ("reason", r.reason.as_str().into())])).collect())),
+            ("chosen", strs(&self.chosen)),
+            ("source", self.source.as_str().into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> nexus::Result<Self> {
+        use nexus::message::{req, req_str};
+        let rejected = req(v, "rejected")?
+            .as_list()
+            .ok_or_else(|| nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, "field \"rejected\" must be a list"))?
+            .iter()
+            .map(|r| Ok(RejectedCandidate { entity_id: req_str(r, "entity_id")?, reason: req_str(r, "reason")? }))
+            .collect::<nexus::Result<Vec<_>>>()?;
+        Ok(RoleChoice { role_id: req_str(v, "role_id")?, candidates: strs_back(v, "candidates")?, rejected, chosen: strs_back(v, "chosen")?, source: req_str(v, "source")? })
+    }
+}
