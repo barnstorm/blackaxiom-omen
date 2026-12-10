@@ -301,3 +301,37 @@ fn an_inherited_role_whose_source_may_bind_outside_its_cardinality_is_reported_a
     dom.process_epoch(&w, 10).unwrap();
     assert_eq!(bound(&dom, &inst, "t:speak", "t:speaker"), Some(vec!["p:1".to_string(), "p:2".to_string()]));
 }
+
+/// GEN-06 and spec 7 ("A content manifest shall declare pack ID, version, schema version"): the content schema has a
+/// version. Version 2 is version 1 (SPECIFICATION.md 1.0) with what `omen_addendum_01.md` adds to the graph document:
+/// `activation_triggers`, and an obligation's `deadline_disposition` and `priority`. A pack that declares version 1
+/// and uses them, or declares a version this loader does not know, is refused as INCOMPATIBLE_VERSION; a pack that
+/// declares none is read as the current version.
+#[test]
+fn a_pack_declares_its_content_schema_version_and_a_version_that_lacks_what_it_uses_is_refused() {
+    assert_eq!(load::CONTENT_SCHEMA_VERSION, 2);
+    let pack_with = |version: &str, graph: &str| {
+        let text = format!(r#"{{"pack_id": "t:pack"{version}, "graphs": {{"t:g": {graph}}}}}"#);
+        load::content_pack(&json::parse(&text).unwrap())
+    };
+    let plain = r#"{"nodes": [{"id": "t:n"}], "obligations": [{"id": "t:o", "open_on": "t:n"}]}"#;
+    let uses = [
+        r#"{"nodes": [{"id": "t:n"}], "activation_triggers": [{"id": "t:on", "event_type": "t:e"}]}"#,
+        r#"{"nodes": [{"id": "t:n"}], "obligations": [{"id": "t:o", "open_on": "t:n", "permitted_dispositions": ["x"], "deadline_disposition": {"disposition": "x", "status": "broken"}}]}"#,
+        r#"{"nodes": [{"id": "t:n"}], "obligations": [{"id": "t:o", "open_on": "t:n", "priority": 3}]}"#,
+    ];
+    for version in ["", r#", "schema_version": 1"#, r#", "schema_version": 2"#] {
+        assert!(pack_with(version, plain).is_ok(), "{version}");
+    }
+    for graph in uses {
+        assert!(pack_with("", graph).is_ok());
+        assert!(pack_with(r#", "schema_version": 2"#, graph).is_ok());
+        let refused = pack_with(r#", "schema_version": 1"#, graph).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::IncompatibleVersion, "{graph}: {}", refused.message);
+        assert!(refused.message.contains("schema version 2"), "{}", refused.message);
+    }
+    for bad in [r#", "schema_version": 3"#, r#", "schema_version": 0"#] {
+        assert_eq!(pack_with(bad, plain).unwrap_err().code, ErrorCode::IncompatibleVersion, "{bad}");
+    }
+    assert_eq!(pack_with(r#", "schema_version": "2""#, plain).unwrap_err().code, ErrorCode::InvalidSchema);
+}

@@ -22,6 +22,11 @@ and epoch (`tests/invariants.rs`).
 - **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded epochs, history-gap detection (`AT-33`), role resolution with a bounded search that reports `BINDING_SEARCH_LIMIT` and incompleteness (`AT-10`..`12`), deterministic scoring with its terms recorded (`AT-13`; see "How competing candidates are arbitrated"), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` suspending resolution (`AT-19`), a durable idempotent outbox with attempt numbers and failure policies (fail, retry, resolve, suspend, invalidate; `AT-20`..`25`), deadlines (`AT-26`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), observer-scoped queries, journal records and traces (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection on equivalent semantic states (`AT-34`), bounded reachability analysis (`AT-36`), replay (`AT-37`), counterfactual branching (`AT-38`), checkpoint export and restore through `nexus::Checkpoint`, locked to the content pack a checkpoint was made from (`AT-39`, `AT-40`, `AT-47`; `tests/restore.rs`), and the world adapter loop through a NEXUS composition (`AT-43`; `tests/adapter_loop.rs`).
 - **Reference Scenario (`omen::scenario`)**: Complete `example:inquiry` graph with all three regression paths (`cooperation succeeds`, `substitute witness succeeds`, `deadline resolves impossible`) verified standalone (`AT-44`).
 
+What goes beyond `SPECIFICATION.md` 1.0 (graph activation triggers, an obligation's deadline disposition and
+priority, the configured score, narrative budgets, the continuation token, validation rules, role entity types, traces
+in the checkpoint, the bound on event records) is written in `omen_addendum_01.md`, proposed for the owner's approval.
+The content schema is version 2 (`load::CONTENT_SCHEMA_VERSION`): a pack declares it in `schema_version`.
+
 ## Specified and not built
 
 - The `substitute` failure policy (spec 8): the loader refuses it. Fail, retry, resolve, suspend and invalidate are built.
@@ -30,6 +35,10 @@ and epoch (`tests/invariants.rs`).
 - Request fields spec 16 lists that the outbox does not carry: binding references, schema version, expected provider revision. A configurable late-result disposition (16.2): a late result is always journaled and changes nothing.
 - An archived reference policy (invariant 1): every reference must resolve.
 - Property-based tests and fault injection at every outbox boundary (spec 30.1, last paragraph).
+- Resuming an unfinished epoch at its old frontier once the world has moved on (spec 19.1): the provider gives no
+  snapshot of the old frontier, so the work is restarted at the new one and the restart recorded (spec 20;
+  `omen_addendum_01.md` section 6).
+- A retained-trace limit (spec 28): the selection and activation traces are kept whole, in the checkpoint as well.
 
 ## Conditions the world answers
 
@@ -226,15 +235,18 @@ the instances.
   `$event_id`, or a payload field by name. Context roles are bound from it.
 - A firing is refused, in this order, when: the event already started an instance for this trigger
   (`DUPLICATE_EVENT`); the `condition` is not true (`ELIGIBILITY_FALSE`, `ELIGIBILITY_UNKNOWN`); a context role
-  has no entity in the context, or its entity is unavailable, lacks the role's required fact or is not distinct
-  from another role's (`ROLE_CONSTRAINT: ..`); the trigger has started `max_instances` for this `dedup_key`
+  has no entity in the context, or its entity is of the wrong entity type, unavailable, lacks the role's required
+  fact or is not distinct from another role's (`ROLE_CONSTRAINT: ..`); the trigger has started `max_instances` for this `dedup_key`
   (`TRIGGER_REPEAT_EXHAUSTED`); its last start for the key was less than `cooldown_ticks` ago
   (`TRIGGER_COOLDOWN`); or the epoch's budget is spent (`BUDGET_EXHAUSTED`).
 - Firings are taken by descending `priority`, then graph, trigger and event order. One the budget refuses is kept
   and made by a later epoch (the epoch says `work_limit_reached`); it is in the checkpoint. An instance receives
   the event that started it, whichever epoch starts it.
 - `OmenDomain::activation_trace()` and `explain_activation(graph)` give each decision once: the tick, the trigger,
-  the event, the context, the key, and `ACTIVATED` with the instance or the reason for the refusal.
+  the event, the context, the key, and `ACTIVATED` with the instance or the reason for the refusal. The trace is
+  carried in the checkpoint, so a loaded game explains the decisions made before the save.
+- A fixed or context role binds only an entity of its `entity_type` (the world answers `entity_is_of_type`); one
+  started by a host with an entity of another type leaves the role unbound and the node `BINDING_UNAVAILABLE`.
 
 Tests: `tests/graph_triggers.rs`, `tests/contract.rs`.
 
@@ -273,26 +285,37 @@ without a context (`event_last_tick`); a record (`matched_events`), when an `eve
 could ever be satisfied by it. An instance-scoped condition keeps events about the instance (its id, or an entity its
 context names). A role-scoped one keeps every event of its type, unless the role is fixed or from the context and
 forbids replacement, when only events about its one entity are kept. An event published again under its id is kept
-once. `OmenDomain::last_epoch_work()` says what the last epoch examined. Tests: `tests/routing_cases.rs`,
+once. A record is kept for each event a consuming condition could still take; any other event is kept only if the
+instance has no record yet that its conditions cannot tell it from (the same type, actor, subjects, and values of the
+payload fields its conditions read or that name an entity), so an instance's history is bounded by what its
+conditions can tell apart (spec 9.3, 28; `tests/consumption.rs`). `OmenDomain::last_epoch_work()` says what the last epoch examined. Tests: `tests/routing_cases.rs`,
 `tests/routing_perf.rs`, `tests/event_context.rs`; the section 28 measurement and its budget are in
-`audit/ba-car-001/BUDGETS.md` ("OM-03.T3").
+`audit/ba-car-001/BUDGETS.md` ("OM-03.T3", with the 10,000-tick run of fix round 1).
 
 ## How competing candidates are arbitrated
 
 Spec 15.2. In each round the candidates of every running instance are ranked by descending score, then instance
 id, then node id, and examined in that order within the epoch's budget (the smaller of the budget the host offers
-and `DomainConfig::max_occurrences_per_epoch`). The score is
-`base_priority + urgency_adjustment + context_adjustment - recurrence_penalty - cost_penalty` (`ScoreTerms`): the
-node's priority; what obligation escalation steps, edges and effects have added for the node; minus the penalties
-of the soft constraints that hold; minus ten for each earlier selection of the node in the instance; minus the
-node's cost. An exclusion key has one owner: a candidate whose key is held, by an earlier occurrence or by a
+and `DomainConfig::max_occurrences_per_epoch`). The score is the reference score of spec 15.1 with the weights,
+bounds and overflow rule of `DomainConfig::score` (`ScorePolicy`): `base_priority + urgency_adjustment +
+obligation_adjustment + context_adjustment + age_adjustment - recurrence_penalty - cost_penalty` (`ScoreTerms`),
+each term its input times its weight: the node's priority; what obligation escalation steps, edges and effects
+have added for the node; the priorities of the instance's open obligations the node can dispose of (an obligation's
+`priority` in its data); minus the penalties of the soft constraints that hold; the logical ticks the candidate has
+waited, at most `max_age_ticks` (repeated epochs at one tick do not age it); the node's earlier selections in the
+instance (weight 10 by default); the node's cost. Every term lies in `-term_limit..=term_limit`; one outside is
+clamped or the candidate refused with `SCORE_OVERFLOW`, as configured. The default policy has no age term.
+Narrative budgets (`DomainConfig::budgets`: a scope of domain, graph or instance, a capacity in occurrences or cost,
+a replenishment period in ticks) leave a candidate they have too little left for as `BUDGET_EXHAUSTED: <id>`; it
+stays eligible and is selected when its period is replenished, and not by another epoch at the same tick. An exclusion key has one owner: a candidate whose key is held, by an earlier occurrence or by a
 candidate ranked above it in the round, is left as `EXCLUSION_RESERVED` whatever its score, stays eligible, and is
 selected when the key is released. An obligation enters through its escalation steps (urgency on a node, a gate)
 and its deadline (see "What an obligation's deadline does").
 
 The trace says why. `explain_selection(occurrence)` gives the selection's score, the round's `ranking` (each
 candidate with its score and terms), the keys it `reserved`, how much of the budget was used before it
-(`budget_used`) and the nodes the round did not make candidates. `explain_candidate(instance, node, world)` gives
+(`budget_used`), what it spent of each narrative budget (`budgets`) and the nodes the round did not make
+candidates. The selection traces are carried in the checkpoint. `explain_candidate(instance, node, world)` gives
 the node's status now: `exhausted`, `blocked` (`DEPENDENCY_BLOCKED`, a false eligibility, or a hard constraint's
 reason code), `unavailable`, `unknown`, `deferred` (`EXCLUSION_RESERVED`, with `exclusion_owners`: each held key
 and the occurrence that holds it) or `eligible`. What an outcome would change in the world is a request in the
@@ -313,11 +336,16 @@ node order, with the reason at the epoch's frontier:
 | `ELIGIBILITY_FALSE`, `ELIGIBILITY_UNKNOWN` | its eligibility is false, or the world cannot answer it |
 | a constraint's `reason_code` | a hard constraint forbids it |
 | `EXCLUSION_RESERVED` | another occurrence holds one of its exclusion keys |
+| `BUDGET_EXHAUSTED: <id>` | a narrative budget it counts against has too little left in its period |
+| `SCORE_OVERFLOW: ..` | a term of its score is outside the configured range and the policy rejects overflow |
 | `WORK_LIMIT_REACHED` | it could have been selected and the epoch's limit was reached |
 
 A suspended instance and one that has ended have no candidates and are not listed. `work_limit_reached` is true
 exactly when a candidate was left as `WORK_LIMIT_REACHED` (spec 19.2: "When a limit is reached, return
-`WORK_LIMIT_REACHED` and preserve pending work"): it is selected in a later epoch with no new event. When the limit
+`WORK_LIMIT_REACHED` and preserve pending work"): it is selected in a later epoch with no new event, and the epoch
+returns a continuation token (`EpochResult::continuation`, in the state and the checkpoint). The next call at the same
+frontier resumes the work (`epoch.resumed`); one at a newer frontier restarts it there and records the restart with
+both frontiers (`epoch.restarted`; spec 20). When the limit
 stops an epoch, the candidates its last selection may have changed are evaluated once more without being selected,
 so the reasons are those of this frontier; no role choice is put to the host for them. The narrative runner's
 result (`nexus::NarrativeRunner::run_epoch`) carries the list as `deferred` and `code: "WORK_LIMIT_REACHED"` when
@@ -346,7 +374,9 @@ it is still open:
   The disposition must be one the obligation permits and the status one that ends it (`fulfilled`, `broken`,
   `waived`, `invalidated`); in code the declaration is `GraphDef::deadline_dispositions`, by obligation id;
 - otherwise the obligation stays open, and a graph that requires its closure does not complete, until a node's
-  outcome or `core:dispose_obligation` disposes of it.
+  outcome or `core:dispose_obligation` disposes of it. The validator reports such an obligation, whose deadline
+  neither a declared disposition nor an escalation step due by then answers, as `NOTHING_DECLARED`: a warning by
+  default, an error when `DomainConfig::validation` (`ValidationRules`) says so, and then the content is refused.
 
 Tests: `tests/obligation_deadline.rs`.
 

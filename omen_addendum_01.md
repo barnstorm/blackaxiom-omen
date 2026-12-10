@@ -1,0 +1,146 @@
+# OMEN (CNG) specification addendum 01
+
+**Status:** proposed, for the project owner's approval. Written in BA-CAR-001 fix round 1 (fix-omen, 2026-12-10)
+because the code had gone past `SPECIFICATION.md` 1.0 in public shapes the specification does not have (GEN-06:
+"Update the public contracts, specifications, schema versions, migration rules and documentation when the correction
+changes them"). Until the owner approves it, `SPECIFICATION.md` governs; where this addendum and the specification
+disagree, the disagreement is listed in section 12 and is the owner's to settle.
+
+**Content schema version:** 2 (`omen::load::CONTENT_SCHEMA_VERSION`). Version 1 is the graph document of
+`SPECIFICATION.md` 1.0. Version 2 adds sections 1 to 3 below. A pack declares its version in `schema_version`; a pack
+that declares none is read as the current version; a pack that declares version 1 and uses a part version 2 adds, or a
+version the loader does not know, is refused as `INCOMPATIBLE_VERSION` (`tests/loader.rs ::
+a_pack_declares_its_content_schema_version_and_a_version_that_lacks_what_it_uses_is_refused`). No migration is needed:
+a version 1 pack is a valid version 2 pack.
+
+**Checkpoint format:** 1 (`omen::domain::CHECKPOINT_FORMAT_VERSION`), with the optional body field of section 9.
+
+Sections 1 to 3 change the content schema (spec 7.1, 17). Sections 4 to 11 are configuration, run-time behaviour and
+records within what the specification requires, made concrete; each names the sentence it implements.
+
+## 1. Graph activation triggers (amends 7.1, 7.2; OM-01)
+
+A graph definition may declare what starts an instance of it, so that a permitted state change starts an applicable
+template without a controller written for the template.
+
+```json
+"activation_triggers": [
+  {"id": "example:on_theft", "event_type": "example:theft_committed",
+   "condition": {"op": "fact_equals", "key": "example:peace_broken", "value": true},
+   "context_map": {"suspect": "$subject", "accuser": "$actor", "place": "location", "report": "$event_id"},
+   "dedup_key": ["suspect"], "max_instances": 5, "cooldown_ticks": 0, "priority": 3}
+]
+```
+
+- `event_type` names the committed world event that fires the trigger; with none, the trigger fires when its
+  `condition` becomes true (once, and again only after it has been false). A trigger declares one or the other or
+  both.
+- `context_map` fills the instance's context (spec 7.2 "context parameters") from the event: `$subject`, `$actor`,
+  `$event_id` or a payload field.
+- A firing is refused, in this order, with the reason in the activation trace: `DUPLICATE_EVENT` (the event already
+  started an instance for this trigger), `ELIGIBILITY_FALSE` or `ELIGIBILITY_UNKNOWN` (the condition; spec 9.1),
+  `ROLE_CONSTRAINT: ..` (a context role's entity is missing, of the wrong entity type, unavailable, lacks its required
+  fact, or is not distinct; spec 11), `TRIGGER_REPEAT_EXHAUSTED` (`max_instances` for the `dedup_key`; spec 12.1),
+  `TRIGGER_COOLDOWN` (spec 12.1), `BUDGET_EXHAUSTED` (the epoch's limit; spec 19.2). A firing the limit refuses is
+  kept and made by a later epoch.
+- Firings are taken by descending `priority`, then graph id, trigger id and event sequence.
+- `explain_activation(graph)` and `activation_trace()` give each decision once (tick, trigger, event, context, key,
+  `ACTIVATED` with the instance or the reason). The trace is carried in the checkpoint (section 9).
+
+**Ownership.** Which template applies to a state change is declared content, evaluated by OMEN. A host that wants to
+decide it instead declares no triggers and calls `instantiate_graph` (rule 1: every part optional). This is the
+reading of D9 for OM-01; `BA-CAR-001-decisions.md` 5.2 ("Does OMEN itself start a graph? No.") and the settlement
+comment at `tests/developments.rs` (D5) say the opposite and are listed in section 12.
+
+## 2. An obligation's deadline disposition (amends 17)
+
+An obligation definition may declare what its deadline disposes of it with (spec 17: "An expired deadline shall
+trigger escalation or a declared disposition"):
+
+```json
+{"id": "example:debt", "open_on": "example:lend", "permitted_dispositions": ["repaid", "lapsed"],
+ "deadline_ticks": 3, "deadline_disposition": {"disposition": "lapsed", "status": "broken"}}
+```
+
+The disposition is one the obligation permits and the status one that ends it. At the deadline the journal records
+`obligation.deadline_expired` once, and the obligation takes the declared disposition with the deadline event as its
+cause. In code: `GraphDef::deadline_dispositions`, by obligation id.
+
+## 3. An obligation's priority (amends 17, 15.1)
+
+Spec 17 lists `priority` among an obligation's contents; the graph document names it `priority` on the obligation
+(an integer, zero when absent). An obligation record takes it when it opens. It enters the score as
+`obligation_adjustment` (section 4). In code: `GraphDef::obligation_priorities` and `ObligationRecord::priority`.
+
+## 4. The configured score (15.1)
+
+`DomainConfig::score` (`ScorePolicy`) configures the reference score of spec 15.1: a weight for each of the seven
+terms; `obligation_adjustment` is the sum of the priorities of the instance's open obligations the node can dispose of
+(an outcome or start effect `dispose_obligation`, or a `resolves` edge from it); `age_adjustment` is the logical ticks
+the candidate has waited since it was first found a candidate without being selected, at most `max_age_ticks` (spec
+15.2: "Age adjustment shall be bounded"; repeated epochs at one tick do not age it); `recurrence_penalty` counts the
+node's earlier selections in the instance. Every term lies in `-term_limit..=term_limit` (at most `i64::MAX / 8`); one
+outside it is clamped, or the candidate is refused with `SCORE_OVERFLOW: <term> ..`, as `overflow` says (default
+reject, spec 6: "Reject numeric overflow"). The default policy is the score before it was configurable (weights 1,
+recurrence 10, age weight 0). The trace records the seven terms.
+
+## 5. Narrative budgets (15.2)
+
+`DomainConfig::budgets` holds narrative budgets: an id, a scope (`Domain`, `Graph(id)` or `Instance`, one account each),
+a capacity, a unit (`Occurrences` or the node's `Cost`) and a replenishment period in logical ticks (periods start at
+tick 0; `0` is one period never replenished). A candidate an account has too little left for is left with
+`BUDGET_EXHAUSTED: <id>` and stays eligible. A second epoch at one tick, or a later one in the same period, replenishes
+nothing. The accounts are in the state and the checkpoint. A selection's trace lists what it spent (`budgets`).
+`max_occurrences_per_epoch` stays the epoch's own work limit (spec 19.2).
+
+## 6. The continuation token (19.1, 20, 27.1)
+
+When the epoch's limit leaves work, `EpochResult::continuation` and `OmenDomain::continuation()` give a deterministic
+token (`continuation:<tick>:<world revision>:<world cursor>:<narrative revision>`), kept in the state and the
+checkpoint. The next call at the same frontier resumes the epoch and journals `epoch.resumed`. A call at a newer
+frontier cannot evaluate at the old one (the provider's snapshot is gone), so it restarts the unfinished evaluation
+there and journals `epoch.restarted` with both frontiers (spec 20: "If the snapshot expires, restart the uncommitted
+evaluation at a new frontier and record the restart"). The work is kept either way.
+
+## 7. Validation rules (25.1)
+
+`ValidationRules` (`DomainConfig::validation`, `validate_content_with`) classify the validator's non-fatal codes as
+`error`, `warning` or `info`. `NOTHING_DECLARED` (default `warning`): an obligation whose deadline neither a declared
+deadline disposition nor an escalation step due by then answers (spec 17; 25.1 step 9). A code configured as an error
+makes the content invalid.
+
+## 8. Role entity types (11, 11.1)
+
+A fixed or context role binds only an entity the world says is of the role's `entity_type`; an entity whose type the
+world cannot give is not bound (spec 9.1). `WorldView::entity_is_of_type` asks it, answered by default from
+`entities_of_type`. An inherited role whose source role may bind outside its own cardinality is a validation error at
+the inherited role (25.1 step 3).
+
+## 9. Traces in the checkpoint (23, 27.1)
+
+The checkpoint body carries `traces: {selection: {occurrence: trace}, activation: [decision]}` beside the journal,
+outside the state hash (they are diagnostics; spec 6). A restore restores them. A body without it restores with no
+traces.
+
+## 10. The bound on event records (9.3, 28)
+
+An instance keeps a record for each world event a consuming `event_matched` condition could take (it authorizes a
+selection of its own), and otherwise one record for each kind of event its conditions can tell apart: the same type,
+actor and subjects, and the same values of the payload fields its `event_matched` conditions read and of those that
+name an entity. Measured in `audit/ba-car-001/BUDGETS.md` ("OM-03.T3, fix round 1").
+
+## 11. New journal records
+
+`epoch.resumed` (`token`) and `epoch.restarted` (`token`, `from_tick`, `from_revision`, `from_cursor`, `to_tick`,
+`to_revision`, `to_cursor`), written under the domain's id; in `omen::builtin_vocabulary()`.
+
+## 12. Disagreements for the owner
+
+1. Section 1 against `BA-CAR-001-decisions.md` 5.2 and the settlement comment at `tests/developments.rs:520-531`
+   (D5: "which template applies is the host's answer, not OMEN's choice"). The code follows D9 for OM-01.
+2. Section 6: spec 19.1 says a later call "shall resume the unfinished epoch before processing a newer frontier"; this
+   addendum restarts it at the newer frontier under spec 20, because resuming would evaluate the old frontier's
+   narrative state against the new world (spec 20: "The CNG shall not combine data from different revisions in one
+   evaluation").
+3. Section 10 bounds the records of events no consuming condition can take. An event a consuming condition can still
+   take is kept until it is taken, so a consuming condition that is never selected again keeps every such event.

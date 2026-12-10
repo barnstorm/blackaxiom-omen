@@ -11,10 +11,47 @@ use crate::state::{ObligationStatus, OccurrenceStatus};
 use nexus::{ErrorCode, NexusError, Result, Value};
 use std::collections::BTreeMap;
 
-/// A content pack from data: `{pack_id, version, required_capabilities: [..], graphs: {graph_id: graph document}}`.
-/// The inverse of what an authoring tool writes; graphs are parsed with `parse_graph_def`.
+/// The version of the content schema this loader reads (spec 7: "A content manifest shall declare pack ID, version,
+/// schema version"). Version 1 is the graph document of SPECIFICATION.md 1.0. Version 2 adds what
+/// `omen_addendum_01.md` adds: a graph's `activation_triggers`, and an obligation's `deadline_disposition` and
+/// `priority`.
+pub const CONTENT_SCHEMA_VERSION: i64 = 2;
+
+/// The parts schema version 2 adds to a graph document that `graph` uses, each named.
+fn version_2_parts(graph: &Value) -> Vec<String> {
+    let mut used = Vec::new();
+    if graph.get("activation_triggers").and_then(Value::as_list).map_or(false, |l| !l.is_empty()) {
+        used.push("activation_triggers".to_string());
+    }
+    for o in graph.get("obligations").and_then(Value::as_list).into_iter().flatten() {
+        for key in ["deadline_disposition", "priority"] {
+            if o.get(key).map_or(false, |x| *x != Value::Null) {
+                used.push(format!("obligation {}'s {key}", o.get("id").and_then(Value::as_str).unwrap_or("?")));
+            }
+        }
+    }
+    used
+}
+
+/// A content pack from data: `{pack_id, version, schema_version, required_capabilities: [..], graphs: {graph_id: graph
+/// document}}`. The inverse of what an authoring tool writes; graphs are parsed with `parse_graph_def`.
+/// `schema_version` is [`CONTENT_SCHEMA_VERSION`] when the pack declares none. A version this loader does not know,
+/// or version 1 with a part version 2 adds, is refused as `INCOMPATIBLE_VERSION`.
 pub fn content_pack(v: &Value) -> Result<ContentPack> {
     let bad = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("content pack: {m}"));
+    let schema_version = match v.get("schema_version") {
+        None | Some(Value::Null) => CONTENT_SCHEMA_VERSION,
+        Some(Value::Int(n)) if (1..=CONTENT_SCHEMA_VERSION).contains(n) => *n,
+        Some(Value::Int(n)) => return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("content pack: schema version {n}; this loader reads 1 to {CONTENT_SCHEMA_VERSION}"))),
+        Some(_) => return Err(bad("schema_version must be an integer")),
+    };
+    if schema_version < 2 {
+        for (gid, def) in v.get("graphs").and_then(Value::as_map).into_iter().flatten() {
+            if let Some(part) = version_2_parts(def).first() {
+                return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("content pack: graph {gid} uses {part}, which schema version 2 adds; the pack declares version {schema_version}")));
+            }
+        }
+    }
     let pack_id = v.get("pack_id").and_then(Value::as_str).ok_or_else(|| bad("pack_id"))?;
     let version = v.get("version").and_then(Value::as_str).unwrap_or("1");
     let mut pack = ContentPack::new(pack_id, version);
