@@ -4,10 +4,10 @@
 use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
     ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, GraphTrigger,
-    NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
+    InvalidationRule, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
     RoleDef, RoleMode,
 };
-use crate::state::ObligationStatus;
+use crate::state::{ObligationStatus, OccurrenceStatus};
 use nexus::{ErrorCode, NexusError, Result, Value};
 use std::collections::BTreeMap;
 
@@ -194,6 +194,10 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             if let Some(vis) = n.get("visibility_policy").and_then(Value::as_str) {
                 nd.visibility_policy = vis.into();
             }
+            parse_timeout(&mut nd, n)?;
+            if let Some(rule) = n.get("invalidation").filter(|r| **r != Value::Null) {
+                nd.invalidation = Some(parse_invalidation(&nid, rule)?);
+            }
             g.add_node(nd);
         }
     }
@@ -304,6 +308,53 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
         }
     }
     Ok(g)
+}
+
+/// A node's timeout (spec 8, 12.2): `"timeout_ticks"`, a positive number of ticks after the occurrence's selection,
+/// or after the first `"timeout_after_event"` committed from then; `"timeout_outcome"`, the outcome of the node the
+/// deadline commits. An event or an outcome with no `timeout_ticks` is refused.
+fn parse_timeout(nd: &mut NodeDef, n: &Value) -> Result<()> {
+    let bad = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("node {}: {m}", nd.id));
+    let text = |key: &str| -> Result<Option<String>> {
+        match n.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Str(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(bad(&format!("{key} must be a string"))),
+        }
+    };
+    nd.timeout_ticks = match n.get("timeout_ticks") {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(t)) if *t > 0 => Some(*t),
+        Some(_) => return Err(bad("timeout_ticks must be a positive number of ticks")),
+    };
+    nd.timeout_after_event = text("timeout_after_event")?;
+    nd.timeout_outcome = text("timeout_outcome")?;
+    if nd.timeout_ticks.is_none() && (nd.timeout_after_event.is_some() || nd.timeout_outcome.is_some()) {
+        return Err(bad("a timeout's event or outcome needs timeout_ticks"));
+    }
+    Ok(())
+}
+
+/// A node's invalidation rule (spec 8): `{"when": condition, "states": ["selected" | "active" | "suspended", ..]}`.
+/// With no states the rule applies in all three; a terminal state is not one an occurrence can be invalidated from.
+fn parse_invalidation(nid: &str, v: &Value) -> Result<InvalidationRule> {
+    let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, format!("node {nid}: invalidation {m}"));
+    let when = parse_cond(v.get("when").ok_or_else(|| bad("needs a condition in \"when\"".into()))?)?;
+    let states = match v.get("states") {
+        None | Some(Value::Null) => InvalidationRule::ALL_STATES.to_vec(),
+        Some(Value::List(l)) => l
+            .iter()
+            .map(|x| {
+                let name = x.as_str().ok_or_else(|| bad("states lists occurrence states".into()))?;
+                match OccurrenceStatus::parse(name) {
+                    Some(st) if InvalidationRule::ALL_STATES.contains(&st) => Ok(st),
+                    _ => Err(bad(format!("state {name:?} is not one an occurrence can be invalidated from (selected, active, suspended)"))),
+                }
+            })
+            .collect::<Result<_>>()?,
+        Some(_) => return Err(bad("states must be a list".into())),
+    };
+    Ok(InvalidationRule { when, states })
 }
 
 /// A role definition (spec 11: "entity type, minimum and maximum cardinality, ... binding scope, distinctness

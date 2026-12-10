@@ -1,7 +1,7 @@
 //! Immutable graph, node, edge, role, constraint, obligation, and content-pack definitions (spec 7-17, 25).
 
 use crate::logic::CondExpr;
-use crate::state::ObligationStatus;
+use crate::state::{ObligationStatus, OccurrenceStatus};
 use nexus::{json, QualifiedId, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,6 +168,25 @@ pub struct OutcomeDef {
     pub effects: Vec<NarrativeEffect>,
 }
 
+/// When an occurrence of a node is invalidated (spec 8: "invalidation | Condition expression and applicable
+/// lifecycle states"; 12: "Invalidated | Required condition becomes impossible or invalidation rule succeeds"): the
+/// condition, and the states of an occurrence it applies in. The rule is read in every epoch for each occurrence in
+/// one of those states; only a true condition invalidates (spec 9.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidationRule {
+    pub when: CondExpr,
+    pub states: Vec<OccurrenceStatus>,
+}
+
+impl InvalidationRule {
+    /// The states an occurrence can leave: the rule applies in all of them unless it names some.
+    pub const ALL_STATES: [OccurrenceStatus; 3] = [OccurrenceStatus::Selected, OccurrenceStatus::Active, OccurrenceStatus::Suspended];
+
+    pub fn new(when: CondExpr) -> Self {
+        InvalidationRule { when, states: Self::ALL_STATES.to_vec() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeDef {
     pub id: String,
@@ -175,13 +194,23 @@ pub struct NodeDef {
     pub kind: NodeKind,
     pub roles: Vec<String>,
     pub eligibility: CondExpr,
-    pub invalidation: Option<CondExpr>,
+    pub invalidation: Option<InvalidationRule>,
     pub policy: ControlPolicy,
     pub priority: i64,
     pub cost: i64,
     pub exclusion_keys: Vec<String>,
     pub repeat: RepeatPolicy,
+    /// The logical deadline of an occurrence, in ticks after its selection (the occurrence is active in the epoch
+    /// that selects it, so this is also after its activation), or after `timeout_after_event` (spec 12.2).
     pub timeout_ticks: Option<Tick>,
+    /// The event the deadline counts from: the first event of this type committed at or after the occurrence's
+    /// selection. No deadline until it is (spec 12.2: "Specify a deadline relative to selection, activation, or a
+    /// named event").
+    pub timeout_after_event: Option<String>,
+    /// The disposition the deadline commits (spec 8: "timeout | Logical deadline and permitted disposition"): one of
+    /// the node's outcomes, committed with its effects as the occurrence expires. With none the occurrence expires
+    /// with no outcome.
+    pub timeout_outcome: Option<String>,
     pub start_effects: Vec<NarrativeEffect>,
     pub outcomes: Vec<OutcomeDef>,
     pub visibility_policy: String,
@@ -202,6 +231,8 @@ impl NodeDef {
             exclusion_keys: Vec::new(),
             repeat: RepeatPolicy::default(),
             timeout_ticks: None,
+            timeout_after_event: None,
+            timeout_outcome: None,
             start_effects: Vec::new(),
             outcomes: Vec::new(),
             visibility_policy: crate::vocabulary::PUBLIC_POLICY.into(),

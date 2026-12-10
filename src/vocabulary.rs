@@ -130,6 +130,7 @@ pub enum JournalEventType {
     NodeSelected,
     NodeResolved,
     NodeExpired,
+    NodeInvalidated,
     OutcomeAmbiguous,
     ObligationOpened,
     ObligationEscalated,
@@ -146,12 +147,13 @@ pub enum JournalEventType {
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 18] = [
+    pub const ALL: [JournalEventType; 19] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphResolved,
         JournalEventType::NodeSelected,
         JournalEventType::NodeResolved,
         JournalEventType::NodeExpired,
+        JournalEventType::NodeInvalidated,
         JournalEventType::OutcomeAmbiguous,
         JournalEventType::ObligationOpened,
         JournalEventType::ObligationEscalated,
@@ -174,6 +176,7 @@ impl JournalEventType {
             JournalEventType::NodeSelected => "node.selected",
             JournalEventType::NodeResolved => "node.resolved",
             JournalEventType::NodeExpired => "node.expired",
+            JournalEventType::NodeInvalidated => "node.invalidated",
             JournalEventType::OutcomeAmbiguous => "outcome.ambiguous",
             JournalEventType::ObligationOpened => "obligation.opened",
             JournalEventType::ObligationEscalated => "obligation.escalated",
@@ -201,6 +204,7 @@ impl JournalEventType {
             JournalEventType::NodeSelected => "A development was selected",
             JournalEventType::NodeResolved => "A development ended with a named outcome",
             JournalEventType::NodeExpired => "A development passed its deadline",
+            JournalEventType::NodeInvalidated => "A development's invalidation rule held and it was ended",
             JournalEventType::OutcomeAmbiguous => "Several outcomes matched and none was committed",
             JournalEventType::ObligationOpened => "An obligation was opened",
             JournalEventType::ObligationEscalated => "An open obligation passed an escalation step",
@@ -225,7 +229,8 @@ impl JournalEventType {
             JournalEventType::GraphInstantiated | JournalEventType::GraphResolved => vec![text("graph_id")],
             JournalEventType::NodeSelected => vec![carried("score", "int")],
             JournalEventType::NodeResolved => vec![text("outcome")],
-            JournalEventType::NodeExpired => vec![text("occurrence_id")],
+            JournalEventType::NodeExpired => vec![text("occurrence_id"), carried("deadline_tick", "int"), text("outcome")],
+            JournalEventType::NodeInvalidated => vec![text("occurrence_id"), carried("condition", "list")],
             JournalEventType::OutcomeAmbiguous => vec![text("code")],
             JournalEventType::ObligationOpened => vec![text("obligation_id")],
             JournalEventType::ObligationEscalated => vec![text("obligation_id"), text("step")],
@@ -234,7 +239,7 @@ impl JournalEventType {
             JournalEventType::AssertionEstablished => vec![text("assertion_id"), text("proposition")],
             JournalEventType::AssertionReinterpreted => vec![text("assertion_id")],
             JournalEventType::DisclosureAcknowledged => vec![text("disclosure_id"), text("audience_id")],
-            JournalEventType::RequestLateResult => vec![text("request_id")],
+            JournalEventType::RequestLateResult => vec![text("request_id"), text("status")],
             JournalEventType::RoleHoldRequested | JournalEventType::RoleHoldReleased => vec![text("role"), carried("entity", "entity"), text("hold")],
             JournalEventType::HoldResult => vec![text("request_id"), text("status")],
             JournalEventType::CycleDetected => vec![text("reason")],
@@ -370,8 +375,12 @@ impl Uses {
 
     fn node(&mut self, n: &NodeDef) {
         self.condition(&n.eligibility);
-        if let Some(c) = &n.invalidation {
-            self.condition(c);
+        if let Some(rule) = &n.invalidation {
+            self.condition(&rule.when);
+        }
+        // A deadline counted from a world event names the event.
+        if let Some(event_type) = &n.timeout_after_event {
+            self.name(SymbolKind::Event, event_type);
         }
         n.start_effects.iter().for_each(|e| self.effect(e));
         for o in &n.outcomes {

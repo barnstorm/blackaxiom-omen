@@ -83,6 +83,32 @@ expression, binding scope, distinctness constraints, availability requirements, 
 The selection predicate and ranking expression are a decision message (below), not content (rule 3; D5). Tests:
 `tests/loader.rs`.
 
+## A node's timeout and invalidation
+
+Spec 8 gives a node a `timeout` ("Logical deadline and permitted disposition") and an `invalidation` ("Condition
+expression and applicable lifecycle states"); spec 12 and 12.2 say what they do. In data:
+
+```json
+{"id": "example:ask", "timeout_ticks": 3, "timeout_after_event": "example:alarm", "timeout_outcome": "gave_up",
+ "invalidation": {"when": {"op": "fact_equals", "key": "example:called_off", "value": true}, "states": ["active"]}}
+```
+
+- `timeout_ticks` (positive) counts from the occurrence's selection, which is also its activation (an occurrence is
+  active in the epoch that selects it), or from the first `timeout_after_event` committed at or after its selection;
+  until that event there is no deadline. Its requests carry the deadline.
+- At the first epoch at or after the deadline the occurrence is `expired`: with `timeout_outcome` (one of the node's
+  outcomes, checked at validation) and that outcome's effects, or with no outcome. Its exclusion keys are released
+  and its open requests expire with it (`node.expired`, with the deadline and the outcome). An input committed at the
+  deadline's frontier before the epoch comes first (spec 12.2's default precedence; AT-26).
+- `invalidation` is read in every epoch for each occurrence in one of its `states` (`selected`, `active`,
+  `suspended`; all three when none are named). Only a true condition invalidates: the occurrence is `invalidated`, its
+  keys are released and its open requests become `cancel_requested` (`node.invalidated`, with the condition's leaves).
+  The narrative runner does not list a `cancel_requested` request for sending; `read_pending_requests` still shows it.
+- A result that arrives for an expired or invalidated occurrence is recorded (`request.late_result`) and changes
+  nothing else (AT-25).
+
+Tests: `tests/node_lifecycle.rs`.
+
 ## Who fills a role is a decision message
 
 Spec 11 asks a role for a selection predicate and a ranking expression. Rule 3 and the owner's decision D5 govern

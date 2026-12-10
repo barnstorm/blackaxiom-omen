@@ -85,7 +85,11 @@ impl GraphSubscriptions {
                 volatile |= g.roles.get(role_id).map_or(false, |r| matches!(r.mode, RoleMode::Dynamic | RoleMode::Collective) || r.require_available);
             }
             if let Some(invalidation) = &n.invalidation {
-                s.scan(invalidation, &LeafTarget::StateOnly);
+                s.scan(&invalidation.when, &LeafTarget::StateOnly);
+            }
+            // A deadline that counts from an event reads the tick the event was last committed at.
+            if let Some(event_type) = &n.timeout_after_event {
+                s.leaves.entry(event_type.clone()).or_default().push(EventLeaf { scope: LeafScope::Global, keeps_record: false, target: LeafTarget::StateOnly });
             }
             for o in &n.outcomes {
                 s.scan(&o.when, &LeafTarget::StateOnly);

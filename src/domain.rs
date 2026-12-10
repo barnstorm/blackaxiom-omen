@@ -352,6 +352,25 @@ impl OmenDomain {
                         }
                     }
                 }
+                // The timeout (spec 8, 12.2): a positive deadline, and a disposition that is an outcome of the node.
+                if node.timeout_ticks.map_or(false, |t| t <= 0) || (node.timeout_ticks.is_none() && (node.timeout_outcome.is_some() || node.timeout_after_event.is_some())) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: nid.clone(),
+                        severity: "error".into(),
+                        code: "INVALID_SCHEMA".into(),
+                        message: format!("node {nid}: a timeout needs a positive number of ticks"),
+                    });
+                }
+                if let Some(out) = &node.timeout_outcome {
+                    if !node.outcomes.iter().any(|o| o.id == *out) {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: nid.clone(),
+                            severity: "error".into(),
+                            code: "UNKNOWN_REFERENCE".into(),
+                            message: format!("node {nid}: its timeout commits outcome {out}, which the node does not have"),
+                        });
+                    }
+                }
                 if is_statically_contradictory(&node.eligibility) {
                     diagnostics.push(ValidationDiagnostic {
                         definition_id: nid.clone(),
@@ -655,12 +674,12 @@ impl OmenDomain {
                 self.event_index.touch(&inst_id);
                 if already_terminal {
                     // AT-25: Late result recorded in journal, terminal occurrence unchanged.
-                    self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into())]), vec![], PUBLIC_POLICY);
+                    self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], PUBLIC_POLICY);
                 } else if occ_id.is_empty() {
                     // A request the domain made for itself (a role's world hold): nothing to resolve, but say how it went.
                     self.emit_event(JournalEventType::HoldResult, &inst_id, None, None, Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], PUBLIC_POLICY);
                 } else {
-                    self.resolve_occurrence_from_request(&inst_id, &occ_id, &st_str)?;
+                    self.resolve_occurrence_from_request(&inst_id, &occ_id, &req_id, &st_str)?;
                 }
             }
             Some(InputType::AcknowledgeDisclosure) => {
@@ -690,7 +709,7 @@ impl OmenDomain {
                     });
                 }
                 self.emit_event(JournalEventType::DisclosureAcknowledged, &inst_id, None, Some(&occ_id), Value::map([("disclosure_id", did.as_str().into()), ("audience_id", audience.as_str().into())]), vec![], PUBLIC_POLICY);
-                self.resolve_occurrence_from_request(&inst_id, &occ_id, "completed")?;
+                self.resolve_occurrence_from_request(&inst_id, &occ_id, &req_id, "completed")?;
             }
             Some(InputType::DisposeObligation) => {
                 // AT-29: Authorized non-fulfillment / administrative disposition permits graph completion.
@@ -828,13 +847,17 @@ impl OmenDomain {
         self.emit_event(JournalEventType::RoleHoldReleased, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], PUBLIC_POLICY);
     }
 
-    fn resolve_occurrence_from_request(&mut self, inst_id: &str, occ_id: &str, req_status: &str) -> Result<()> {
+    fn resolve_occurrence_from_request(&mut self, inst_id: &str, occ_id: &str, request_id: &str, req_status: &str) -> Result<()> {
         let (graph_id, node_id, bindings, is_term) = {
             let inst = self.instances.get(inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
             let occ = inst.occurrences.get(occ_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown occurrence {occ_id}")))?;
             (inst.graph_id.clone(), occ.node_id.clone(), occ.bindings.clone(), occ.status.is_terminal())
         };
         if is_term {
+            // A result for an occurrence that has ended (expired, invalidated, cancelled): it stays in the journal and
+            // the occurrence is not changed (spec 16.2: "Late results shall remain in the causal journal ... do not
+            // overwrite a terminal occurrence"; AT-25).
+            self.emit_event(JournalEventType::RequestLateResult, inst_id, Some(&node_id), Some(occ_id), Value::map([("request_id", request_id.into()), ("status", req_status.into())]), vec![], PUBLIC_POLICY);
             return Ok(());
         }
         let node = self.content.graphs[&graph_id].nodes[&node_id].clone();
@@ -879,6 +902,22 @@ impl OmenDomain {
         Ok(())
     }
 
+    /// What an occurrence that has ended without a result holds is let go: its exclusion keys, and its requests that
+    /// are still open take `status` (expired with a deadline; cancel requested when the occurrence is invalidated,
+    /// since what the receiver did is not assumed undone, spec 12.2).
+    fn end_occurrence_holdings(&mut self, occ_id: &str, keys: &[String], requests: &[String], status: RequestStatus) {
+        for k in keys {
+            if self.reservations.get(k).map(String::as_str) == Some(occ_id) {
+                self.reservations.remove(k);
+            }
+        }
+        for r in requests {
+            if let Some(req) = self.outbox.get_mut(r).filter(|req| !req.status.is_terminal()) {
+                req.status = status;
+            }
+        }
+    }
+
     /// Runs one bounded narrative epoch against the committed world frontier (spec 19.1).
     pub fn process_epoch(&mut self, world: &dyn WorldView, work_budget: usize) -> Result<EpochResult> {
         if world.world_id() != self.cfg.world_id {
@@ -917,9 +956,70 @@ impl OmenDomain {
         // has just started receives the batch that started it.
         self.last_epoch_work.routing_checks = self.event_index.route(&self.content, &mut self.instances, &world_events, indexed);
 
+        // Step 4c: the invalidation rules of the occurrences in the states their rules name (spec 8, 12: "Invalidated |
+        // Required condition becomes impossible or invalidation rule succeeds"). Only a true condition invalidates.
+        let tick = self.tick;
+        let mut invalidated: Vec<(String, String, Vec<Value>)> = Vec::new();
+        for (iid, inst) in &self.instances {
+            if inst.status.is_terminal() {
+                continue;
+            }
+            let graph = &self.content.graphs[&inst.graph_id];
+            for o in inst.occurrences.values() {
+                let Some(rule) = graph.nodes.get(&o.node_id).and_then(|n| n.invalidation.as_ref()) else { continue };
+                if o.status.is_terminal() || !rule.states.contains(&o.status) {
+                    continue;
+                }
+                let ev = evaluate_cond(&rule.when, world, inst, &o.bindings, None);
+                self.last_epoch_work.predicates_evaluated += ev.leaves.len();
+                if ev.value == TriBool::True {
+                    let leaves = ev.leaves.iter().map(|l| Value::map([("predicate", l.predicate.as_str().into()), ("value", l.value.as_str().into())])).collect();
+                    invalidated.push((iid.clone(), o.occurrence_id.clone(), leaves));
+                }
+            }
+        }
+        for (iid, oid, leaves) in invalidated {
+            let (node_id, visibility, keys, requests) = {
+                let occ = self.instances.get_mut(&iid).unwrap().occurrences.get_mut(&oid).unwrap();
+                occ.transition(OccurrenceStatus::Invalidated)?;
+                (occ.node_id.clone(), occ.visibility_policy.clone(), occ.exclusion_keys.clone(), occ.request_ids.clone())
+            };
+            self.end_occurrence_holdings(&oid, &keys, &requests, RequestStatus::CancelRequested);
+            self.event_index.touch(&iid);
+            self.revision += 1;
+            self.emit_event(JournalEventType::NodeInvalidated, &iid, Some(&node_id), Some(&oid), Value::map([("occurrence_id", oid.as_str().into()), ("condition", Value::List(leaves))]), vec![], &visibility);
+        }
+
+        // A deadline that counts from an event starts when the event is committed (spec 12.2): the first epoch that
+        // has an event of the type at or after the occurrence's selection sets it, once.
+        let mut event_deadlines: Vec<(String, String, Tick)> = Vec::new();
+        for (iid, inst) in &self.instances {
+            let graph = &self.content.graphs[&inst.graph_id];
+            for o in inst.occurrences.values().filter(|o| !o.status.is_terminal() && o.deadline_tick.is_none()) {
+                let Some(node) = graph.nodes.get(&o.node_id) else { continue };
+                if let (Some(ticks), Some(event_type)) = (node.timeout_ticks, &node.timeout_after_event) {
+                    if let Some(&at) = inst.event_last_tick.get(event_type).filter(|at| **at >= o.selected_tick) {
+                        event_deadlines.push((iid.clone(), o.occurrence_id.clone(), at + ticks));
+                    }
+                }
+            }
+        }
+        for (iid, oid, deadline) in event_deadlines {
+            let requests = {
+                let occ = self.instances.get_mut(&iid).unwrap().occurrences.get_mut(&oid).unwrap();
+                occ.deadline_tick = Some(deadline);
+                occ.request_ids.clone()
+            };
+            for r in requests {
+                if let Some(req) = self.outbox.get_mut(&r) {
+                    req.deadline_tick = Some(deadline);
+                }
+            }
+            self.revision += 1;
+        }
+
         // Step 5: obligation escalations (once per threshold, AT-28), obligation deadlines (once per obligation,
         // spec 17) and the timeouts of active occurrences.
-        let tick = self.tick;
         type Escalation = (String, String, i64, Option<String>, Option<String>);
         let mut due: Vec<(String, Vec<Escalation>, Vec<String>, Vec<String>)> = Vec::new();
         for (iid, inst) in &self.instances {
@@ -997,19 +1097,40 @@ impl OmenDomain {
                     self.emit_event(JournalEventType::ObligationDisposed, iid, None, None, payload, vec![deadline_event], PUBLIC_POLICY);
                 }
             }
-            // Active occurrence timeouts
+            // Occurrence timeouts (spec 12, 12.2): the occurrence expires, with the outcome its node declares for the
+            // deadline and that outcome's effects, or with none; what it held is released and its open requests
+            // expire with it. A result that comes later is a late result (spec 16.2). An input committed at this
+            // frontier came before (the default precedence: "committed input sequence before deadline processing").
             for oid in expired {
-                let keys = {
-                    let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(oid).unwrap();
-                    let _ = occ.transition(OccurrenceStatus::Expired);
-                    occ.exclusion_keys.clone()
+                let (node_id, bindings, deadline, keys, requests, visibility) = {
+                    let occ = &self.instances[iid].occurrences[oid];
+                    (occ.node_id.clone(), occ.bindings.clone(), occ.deadline_tick, occ.exclusion_keys.clone(), occ.request_ids.clone(), occ.visibility_policy.clone())
                 };
-                for k in keys {
-                    if self.reservations.get(&k).map(String::as_str) == Some(oid.as_str()) {
-                        self.reservations.remove(&k);
+                let graph_id = self.instances[iid].graph_id.clone();
+                let node = &self.content.graphs[&graph_id].nodes[&node_id];
+                let outcome = node.timeout_outcome.as_ref().and_then(|id| node.outcomes.iter().find(|o| o.id == *id)).map(|o| (o.id.clone(), o.effects.clone()));
+                {
+                    let inst = self.instances.get_mut(iid).unwrap();
+                    let occ = inst.occurrences.get_mut(oid).unwrap();
+                    occ.transition(OccurrenceStatus::Expired)?;
+                    occ.outcome_id = outcome.as_ref().map(|(id, _)| id.clone());
+                    let repeat_key = occ.repeat_key.clone();
+                    if outcome.is_some() {
+                        *inst.node_terminal_counts.entry(node_id.clone()).or_insert(0) += 1;
+                        *inst.repeat_terminal_counts.entry(repeat_key).or_insert(0) += 1;
                     }
                 }
-                self.emit_event(JournalEventType::NodeExpired, iid, None, Some(oid), Value::map([("occurrence_id", oid.as_str().into())]), vec![], PUBLIC_POLICY);
+                self.end_occurrence_holdings(oid, &keys, &requests, RequestStatus::Expired);
+                if let Some((_, effects)) = &outcome {
+                    self.apply_effects(iid, oid, &node_id, effects, &bindings)?;
+                }
+                self.revision += 1;
+                let payload = Value::map([
+                    ("occurrence_id", oid.as_str().into()),
+                    ("deadline_tick", deadline.map_or(Value::Null, Value::from)),
+                    ("outcome", outcome.as_ref().map_or(Value::Null, |(id, _)| id.as_str().into())),
+                ]);
+                self.emit_event(JournalEventType::NodeExpired, iid, Some(&node_id), Some(oid), payload, vec![], &visibility);
             }
         }
 
@@ -1100,7 +1221,8 @@ impl OmenDomain {
                 let occ_id = self.alloc_id("occurrence");
                 let graph_id = self.instances[&iid].graph_id.clone();
                 let node = self.content.graphs[&graph_id].nodes[&nid].clone();
-                let deadline = node.timeout_ticks.map(|dt| self.tick + dt);
+                // A deadline counted from an event is set when the event is committed (step 5).
+                let deadline = node.timeout_ticks.filter(|_| node.timeout_after_event.is_none()).map(|dt| self.tick + dt);
                 let occ = Occurrence {
                     occurrence_id: occ_id.clone(),
                     instance_id: iid.clone(),
@@ -1417,6 +1539,8 @@ impl OmenDomain {
         bindings: &BTreeMap<String, Vec<String>>,
     ) -> Result<usize> {
         let mut reqs = 0usize;
+        // A request carries its occurrence's deadline (spec 16: "creation tick, deadline").
+        let deadline_tick = self.instances.get(iid).and_then(|i| i.occurrences.get(occ_id)).and_then(|o| o.deadline_tick);
         for ef in effects {
             match ef {
                 NarrativeEffect::EstablishAssertion { proposition, perspective } => {
@@ -1522,7 +1646,7 @@ impl OmenDomain {
                             parameters: params,
                             payload_hash,
                             created_tick: self.tick,
-                            deadline_tick: None,
+                            deadline_tick,
                             correlation_id: occ_id.into(),
                             status: RequestStatus::Pending,
                             result_payload: Value::Null,
@@ -1548,7 +1672,7 @@ impl OmenDomain {
                             parameters: parameters.clone(),
                             payload_hash,
                             created_tick: self.tick,
-                            deadline_tick: None,
+                            deadline_tick,
                             correlation_id: occ_id.into(),
                             status: RequestStatus::Pending,
                             result_payload: Value::Null,
@@ -1579,7 +1703,7 @@ impl OmenDomain {
                             parameters: params,
                             payload_hash,
                             created_tick: self.tick,
-                            deadline_tick: None,
+                            deadline_tick,
                             correlation_id: occ_id.into(),
                             status: RequestStatus::Pending,
                             result_payload: Value::Null,

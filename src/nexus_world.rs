@@ -148,9 +148,13 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
     /// level: the composition reads them there to put a request that names an actor to that actor's decision
     /// authority, and to the world only on its acceptance (NEXUS §14; AUTH-003, AUTH-004). The actor is the one the
     /// node's role bound, kept in the parameters as before; a request naming no actor says `Null`.
+    ///
+    /// A request whose occurrence was invalidated is `cancel_requested`: it is not listed for sending, since the
+    /// development no longer wants it; `read_pending_requests` still shows it to a host that reconciles.
     fn pending_requests(&self) -> Vec<Value> {
         self.read_pending_requests(None)
             .iter()
+            .filter(|r| r.status != crate::state::RequestStatus::CancelRequested)
             .map(|r| {
                 let actor_id = r.parameters.get("actor_id").and_then(Value::as_str).map_or(Value::Null, Value::from);
                 let graph_id = self.instances.get(&r.instance_id).map_or(Value::Null, |i| i.graph_id.as_str().into());

@@ -124,6 +124,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "graph.resolved",
             "hold.result",
             "node.expired",
+            "node.invalidated",
             "node.resolved",
             "node.selected",
             "obligation.deadline_expired",
@@ -139,7 +140,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     // `public` is owned by NEXUS, so OMEN declares no observer policies of its own.
     assert!(of(SymbolKind::ObserverPolicy).is_empty());
     // OMEN defines no entity type, fact, relationship or resource: those belong to whoever fills the world slot.
-    assert_eq!(v.len(), 9 + 18);
+    assert_eq!(v.len(), 9 + 19);
 
     // An action says what it takes; an event says what it carries.
     let field_names = |k: SymbolKind, id: &str, list: &str| -> Vec<String> {
@@ -588,10 +589,10 @@ fn every_place_a_pack_can_name_a_shared_symbol_is_collected_with_its_kind() {
 
 #[test]
 fn a_definition_built_in_code_is_collected_like_one_loaded_from_data() {
-    // The loader does not read a node's invalidation condition; a pack built in code can still carry one.
+    // A pack built in code carries a node's invalidation rule as one loaded from data does.
     let mut pack = scenario::inquiry_pack();
     let graph = pack.graphs.get_mut("example:inquiry").unwrap();
-    graph.nodes.get_mut("example:close_inquiry").unwrap().invalidation = Some(CondExpr::EventOccurred { event_type: "example:inquiry_abandoned".into() });
+    graph.nodes.get_mut("example:close_inquiry").unwrap().invalidation = Some(omen::InvalidationRule::new(CondExpr::EventOccurred { event_type: "example:inquiry_abandoned".into() }));
     let at_close: Vec<(&str, String)> = pack.references().into_iter().filter(|r| r.at.ends_with("/nodes/example:close_inquiry")).map(|r| (r.kind.as_str(), r.id)).collect();
     assert_eq!(at_close, [("event", "example:inquiry_abandoned".to_string()), ("observer_policy", "public".to_string())]);
 
