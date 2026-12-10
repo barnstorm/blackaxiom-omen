@@ -2719,7 +2719,8 @@ impl OmenDomain {
                     None => Ok(ents),
                 }
             };
-            // A fixed or context role names its entity; it binds only one of the role's type (spec 11, 11.1 step 4).
+            // A fixed or context role names its entity; it binds only one of the role's type (spec 11, 11.1 step 4),
+            // checked after its availability (an entity the world does not hold is reported unavailable).
             let typed = |kind: &str, ent: &str| -> Result<()> {
                 match wrong_entity_type(world, rdef, ent) {
                     Some(why) => Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{kind} role {role_id} entity {ent} {why}"))),
@@ -2728,10 +2729,10 @@ impl OmenDomain {
             };
             let assigned = match &rdef.mode {
                 RoleMode::Fixed(ent) => {
-                    typed("fixed", ent)?;
                     if rdef.require_available && world.entity_available(ent) != Some(true) {
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("fixed role {role_id} entity {ent} unavailable")));
                     }
+                    typed("fixed", ent)?;
                     not_forbidden(vec![ent.clone()])?
                 }
                 RoleMode::Context(key) => {
@@ -2740,10 +2741,10 @@ impl OmenDomain {
                         .get(key)
                         .and_then(Value::as_str)
                         .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("missing context key {key}")))?;
-                    typed("context", ent)?;
                     if rdef.require_available && world.entity_available(ent) != Some(true) {
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("context role {role_id} entity {ent} unavailable")));
                     }
+                    typed("context", ent)?;
                     not_forbidden(vec![ent.to_string()])?
                 }
                 RoleMode::Inherited { from_node, role_id: src_role } => {
@@ -3255,12 +3256,12 @@ impl OmenDomain {
                             refusal = Some(format!("ROLE_CONSTRAINT: missing context key {ckey} for role {rid}"));
                             break;
                         };
-                        if let Some(why) = wrong_entity_type(world, rdef, ent) {
-                            refusal = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} {why}"));
-                            break;
-                        }
                         if rdef.require_available && world.entity_available(ent) != Some(true) {
                             refusal = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} unavailable"));
+                            break;
+                        }
+                        if let Some(why) = wrong_entity_type(world, rdef, ent) {
+                            refusal = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} {why}"));
                             break;
                         }
                         if let Some(fact) = &rdef.required_fact {
