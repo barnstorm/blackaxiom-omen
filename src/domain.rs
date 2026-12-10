@@ -1614,7 +1614,17 @@ impl OmenDomain {
                         roles,
                     },
                 );
-                self.emit_event(JournalEventType::NodeSelected, &iid, Some(&nid), Some(&occ_id), Value::map([("score", score.into())]), vec![], &node.visibility_policy);
+                // The historical events this selection answers are consumed in their scopes and are its causes
+                // (spec 9.3, AT-07).
+                let consumed = {
+                    let inst = self.instances.get_mut(&iid).unwrap();
+                    let consumed = crate::logic::events_to_consume(&node.eligibility, inst, &bindings);
+                    for (scope, event_id) in &consumed {
+                        inst.consumed_events.entry(scope.clone()).or_default().insert(event_id.clone());
+                    }
+                    consumed.into_iter().map(|(_, e)| e).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+                };
+                self.emit_event(JournalEventType::NodeSelected, &iid, Some(&nid), Some(&occ_id), Value::map([("score", score.into())]), consumed, &node.visibility_policy);
 
                 // Activate occurrence & apply start effects
                 self.instances.get_mut(&iid).unwrap().occurrences.get_mut(&occ_id).unwrap().transition(OccurrenceStatus::Active)?;

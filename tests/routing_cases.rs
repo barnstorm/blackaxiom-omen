@@ -325,7 +325,7 @@ fn an_event_reaches_the_constraints_and_the_completion_that_name_it() {
     let mut g = graph("example:g", vec![node("example:walk", NodeKind::Observe, CondExpr::Lit(TriBool::True)), node("example:talk", NodeKind::Observe, CondExpr::Lit(TriBool::True))]);
     g.add_constraint(ConstraintDef { id: "example:until_dawn".into(), target_node: None, condition: not_before("example:dawn"), hard: true, soft_penalty: 0, reason_code: "NIGHT".into() });
     g.add_constraint(ConstraintDef { id: "example:until_clear".into(), target_node: Some("example:walk".into()), condition: not_before("example:all_clear"), hard: true, soft_penalty: 0, reason_code: "NOT_CLEAR".into() });
-    g.completion_condition = CondExpr::EventMatched { event_type: "example:curtain".into(), scope: EventScope::Instance, role_id: None, payload_equals: BTreeMap::new() };
+    g.completion_condition = CondExpr::EventMatched { event_type: "example:curtain".into(), scope: EventScope::Instance, role_id: None, payload_equals: BTreeMap::new(), consume: None };
     let mut p = Pair::new(vec![g]);
     let (a, b) = (p.start("example:g", "person:a"), p.start("example:g", "person:b"));
     assert_eq!(p.tick(), names(&[]), "tick 1: night for both");
@@ -364,7 +364,7 @@ fn an_event_only_an_outcome_condition_names_is_kept_for_when_the_outcome_is_read
     // still has to have them when the host's answer makes the engine read the outcomes.
     let mut ask = host_task("example:ask", CondExpr::Lit(TriBool::True));
     let done = || CondExpr::RequestResultIs { expected: "completed".into() };
-    let about_me = CondExpr::EventMatched { event_type: "example:interruption".into(), scope: EventScope::Instance, role_id: None, payload_equals: BTreeMap::new() };
+    let about_me = CondExpr::EventMatched { event_type: "example:interruption".into(), scope: EventScope::Instance, role_id: None, payload_equals: BTreeMap::new(), consume: None };
     ask.outcomes = vec![
         OutcomeDef { id: "interrupted".into(), when: CondExpr::All(vec![done(), about_me]), order: Some(1), effects: vec![] },
         OutcomeDef { id: "hurried".into(), when: CondExpr::All(vec![done(), CondExpr::EventWithin { event_type: "example:bell".into(), ticks: 5 }]), order: Some(2), effects: vec![] },
@@ -448,7 +448,7 @@ fn an_obligation_deadline_makes_the_candidates_of_its_instance_stale_with_no_eve
 
 #[test]
 fn a_suspended_instance_is_not_evaluated_and_has_what_arrived_for_it_when_it_is_resumed() {
-    let waits = node("example:waits", NodeKind::Observe, CondExpr::EventMatched { event_type: "example:ping".into(), scope: EventScope::Instance, role_id: None, payload_equals: BTreeMap::new() });
+    let waits = node("example:waits", NodeKind::Observe, CondExpr::EventMatched { event_type: "example:ping".into(), scope: EventScope::Instance, role_id: None, payload_equals: BTreeMap::new(), consume: None });
     let mut p = Pair::new(vec![graph("example:g", vec![waits])]);
     let (a, b) = (p.start("example:g", "person:a"), p.start("example:g", "person:b"));
     assert_eq!(p.tick(), names(&[]), "tick 1");

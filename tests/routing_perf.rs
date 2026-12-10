@@ -38,6 +38,7 @@ fn matched(event_type: &str, scope: EventScope, role: Option<&str>, payload: &[(
         scope,
         role_id: role.map(str::to_string),
         payload_equals: payload.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect(),
+        consume: None,
     }
 }
 

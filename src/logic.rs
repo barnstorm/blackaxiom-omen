@@ -89,6 +89,10 @@ pub enum CondExpr {
         scope: EventScope,
         role_id: Option<String>,
         payload_equals: BTreeMap<String, Value>,
+        /// The consumption scope, when the condition is a historical trigger (spec 9.3: "store the event ID and
+        /// consumption scope"): an event that authorized a selection is recorded under this name in the instance and
+        /// does not satisfy the condition again. With none, the condition reads whether a matching event was seen.
+        consume: Option<String>,
     },
     /// A world event of this type was seen within the last `ticks` ticks (0: at the current world tick). The
     /// time-window predicate a recurring node needs: "a hanging this week", not "a hanging ever" (spec 9.2, 10).
@@ -146,6 +150,60 @@ pub fn evaluate_cond(
     let mut leaves = Vec::new();
     let val = eval_rec(expr, world, inst, bindings, request_status, &mut leaves);
     EvalResult { value: val, leaves }
+}
+
+/// The recorded events an `event_matched` condition matches, in the order they were recorded, less those already
+/// consumed under `consume`; `None` when the role it reads is not bound.
+fn matching_events<'a>(
+    event_type: &'a str,
+    scope: EventScope,
+    role_id: Option<&'a str>,
+    payload_equals: &'a BTreeMap<String, Value>,
+    consume: Option<&'a str>,
+    inst: &'a GraphInstance,
+    bindings: &'a BTreeMap<String, Vec<String>>,
+) -> Option<impl Iterator<Item = &'a crate::state::MatchedEvent> + 'a> {
+    let entities: Option<Vec<&str>> = match scope {
+        EventScope::Global => Some(Vec::new()),
+        EventScope::Instance => Some(instance_event_targets(inst).collect()),
+        EventScope::Role => {
+            let list: Option<Vec<&str>> = role_id.and_then(|rid| {
+                bindings
+                    .get(rid)
+                    .map(|v| v.iter().map(String::as_str).collect::<Vec<_>>())
+                    .or_else(|| inst.bindings.get(rid).map(|b| b.entities.iter().map(String::as_str).collect::<Vec<_>>()))
+            });
+            Some(list.filter(|l| !l.is_empty())?)
+        }
+    };
+    let entities = entities?;
+    let consumed = consume.and_then(|c| inst.consumed_events.get(c));
+    Some(inst.matched_events.iter().filter(move |ev| {
+        ev.event_type == event_type
+            && payload_equals.iter().all(|(k, expected)| ev.payload.get(k) == Some(expected))
+            && (scope == EventScope::Global || entities.iter().any(|e| event_mentions(ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload, e)))
+            && consumed.map_or(true, |c| !c.contains(&ev.event_id))
+    }))
+}
+
+/// What a selection on `expr` consumes (spec 9.3, AT-07): for each `event_matched` condition with a consumption scope
+/// that holds outside a negation, its scope and the earliest matching event not yet consumed there. The caller
+/// records them, so that each event authorizes one selection in its scope.
+pub fn events_to_consume(expr: &CondExpr, inst: &GraphInstance, bindings: &BTreeMap<String, Vec<String>>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    fn walk(e: &CondExpr, inst: &GraphInstance, bindings: &BTreeMap<String, Vec<String>>, out: &mut Vec<(String, String)>) {
+        match e {
+            CondExpr::All(xs) | CondExpr::Any(xs) => xs.iter().for_each(|x| walk(x, inst, bindings, out)),
+            CondExpr::EventMatched { event_type, scope, role_id, payload_equals, consume: Some(c) } => {
+                if let Some(first) = matching_events(event_type, *scope, role_id.as_deref(), payload_equals, Some(c), inst, bindings).and_then(|mut it| it.next()) {
+                    out.push((c.clone(), first.event_id.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(expr, inst, bindings, &mut out);
+    out
 }
 
 fn role_first<'a>(bindings: &'a BTreeMap<String, Vec<String>>, role: &str) -> Option<&'a str> {
@@ -228,53 +286,14 @@ fn eval_rec(
             leaves.push(LeafTrace { predicate: format!("event({event_type})"), value: v, reason: format!("event seen = {}", v.as_str()) });
             v
         }
-        CondExpr::EventMatched { event_type, scope, role_id, payload_equals } => {
-            let payload_ok = |ev: &crate::state::MatchedEvent| -> bool {
-                payload_equals.iter().all(|(k, expected)| ev.payload.get(k) == Some(expected))
-            };
-            let mentions = |ev: &crate::state::MatchedEvent, entity: &str| -> bool {
-                event_mentions(ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload, entity)
-            };
-            let v = match scope {
-                EventScope::Global => {
-                    let hit = inst
-                        .matched_events
-                        .iter()
-                        .any(|ev| ev.event_type == *event_type && payload_ok(ev))
-                        || (payload_equals.is_empty() && inst.seen_event_types.contains(event_type));
-                    if hit { TriBool::True } else { TriBool::False }
-                }
-                EventScope::Instance => {
-                    let hit = inst.matched_events.iter().any(|ev| {
-                        ev.event_type == *event_type
-                            && payload_ok(ev)
-                            && instance_event_targets(inst).any(|t| mentions(ev, t))
-                    });
-                    if hit { TriBool::True } else { TriBool::False }
-                }
-                EventScope::Role => {
-                    let ents: Option<Vec<&str>> = role_id.as_deref().and_then(|rid| {
-                        bindings
-                            .get(rid)
-                            .map(|v| v.iter().map(String::as_str).collect::<Vec<_>>())
-                            .or_else(|| {
-                                inst.bindings
-                                    .get(rid)
-                                    .map(|b| b.entities.iter().map(String::as_str).collect::<Vec<_>>())
-                            })
-                    });
-                    match ents {
-                        None => TriBool::Unknown,
-                        Some(list) if list.is_empty() => TriBool::Unknown,
-                        Some(list) => {
-                            let hit = inst.matched_events.iter().any(|ev| {
-                                ev.event_type == *event_type
-                                    && payload_ok(ev)
-                                    && list.iter().any(|e| mentions(ev, e))
-                            });
-                            if hit { TriBool::True } else { TriBool::False }
-                        }
-                    }
+        CondExpr::EventMatched { event_type, scope, role_id, payload_equals, consume } => {
+            let v = match matching_events(event_type, *scope, role_id.as_deref(), payload_equals, consume.as_deref(), inst, bindings) {
+                None => TriBool::Unknown,
+                Some(mut hits) => {
+                    // A seen type stands for an event of it when nothing narrows the match; a consumed scope counts
+                    // events by id, so only a record will do.
+                    let seen = *scope == EventScope::Global && payload_equals.is_empty() && consume.is_none() && inst.seen_event_types.contains(event_type);
+                    if hits.next().is_some() || seen { TriBool::True } else { TriBool::False }
                 }
             };
             leaves.push(LeafTrace {

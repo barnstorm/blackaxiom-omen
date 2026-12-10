@@ -357,6 +357,9 @@ pub struct GraphInstance {
     /// Node id -> the suspension tokens a `suspends` edge put on the node and no `resumes` edge has taken off. A node
     /// with a token starts no occurrence (spec 10: "Multiple suspension tokens shall remain independent").
     pub node_suspensions: BTreeMap<String, BTreeSet<String>>,
+    /// Consumption scope -> the ids of the world events a selection consumed under it (spec 9.3: "For a historical
+    /// event trigger, store the event ID and consumption scope"; AT-07).
+    pub consumed_events: BTreeMap<String, BTreeSet<String>>,
     pub terminal_outcome: Option<String>,
 }
 
@@ -385,6 +388,7 @@ impl GraphInstance {
             matched_events: Vec::new(),
             processed_edge_keys: BTreeSet::new(),
             node_suspensions: BTreeMap::new(),
+            consumed_events: BTreeMap::new(),
             terminal_outcome: None,
         }
     }
@@ -753,6 +757,12 @@ impl GraphInstance {
                 m.insert("node_suspensions".into(), Value::Map(suspended));
             }
         }
+        // Likewise only when an event has been consumed.
+        if !self.consumed_events.is_empty() {
+            if let Value::Map(m) = &mut val {
+                m.insert("consumed_events".into(), Value::Map(self.consumed_events.iter().map(|(c, ids)| (c.clone(), strs(ids.iter().cloned()))).collect()));
+            }
+        }
         val
     }
 
@@ -793,6 +803,11 @@ impl GraphInstance {
                 None => BTreeMap::new(),
                 Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), str_set(x)?))).collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"node_suspensions\" must be a map")),
+            },
+            consumed_events: match v.get("consumed_events") {
+                None => BTreeMap::new(),
+                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), str_set(x)?))).collect::<Result<_>>()?,
+                Some(_) => return Err(bad("field \"consumed_events\" must be a map")),
             },
             terminal_outcome: opt_str(v, "terminal_outcome")?,
         })

@@ -25,6 +25,7 @@ fn role_scoped_graph() -> GraphDef {
         scope: EventScope::Role,
         role_id: Some("example:witness".into()),
         payload_equals: BTreeMap::from([("severity".into(), Value::from("high"))]),
+        consume: None,
     };
     react.outcomes.push(OutcomeDef {
         id: "noticed".into(),
@@ -44,6 +45,7 @@ fn role_scoped_graph() -> GraphDef {
         scope: EventScope::Instance,
         role_id: None,
         payload_equals: BTreeMap::new(),
+        consume: None,
     };
     inst_react.outcomes.push(OutcomeDef {
         id: "pinged".into(),
@@ -231,7 +233,7 @@ fn an_event_about_whoever_holds_a_role_now_satisfies_it_whenever_it_arrived() {
         g.add_role(witness);
         let mut heard = NodeDef::new("example:heard", "arc", NodeKind::Observe);
         heard.roles = vec!["example:witness".into()];
-        heard.eligibility = CondExpr::EventMatched { event_type: "example:report_found".into(), scope: EventScope::Role, role_id: Some("example:witness".into()), payload_equals: BTreeMap::new() };
+        heard.eligibility = CondExpr::EventMatched { event_type: "example:report_found".into(), scope: EventScope::Role, role_id: Some("example:witness".into()), payload_equals: BTreeMap::new(), consume: None };
         heard.repeat = RepeatPolicy { scope: RepeatScope::Binding { roles: vec!["example:witness".into()] }, max_count: 1, cooldown_ticks: 0, count_on_select: true };
         heard.outcomes.push(OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] });
         g.add_node(heard);
@@ -329,6 +331,7 @@ fn globally_scoped_conditions_still_receive_global_events_and_survive_restore() 
         scope: EventScope::Global,
         role_id: None,
         payload_equals: BTreeMap::new(),
+        consume: None,
     };
     global_node.outcomes.push(OutcomeDef {
         id: "heard".into(),
@@ -416,6 +419,7 @@ fn a_contextual_event_condition_is_loaded_from_data_under_one_name() {
         scope,
         role_id: role_id.map(str::to_string),
         payload_equals: payload_equals.clone(),
+        consume: None,
     };
     assert_eq!(node(&graph(by_role).unwrap()), matched(EventScope::Role, Some("example:witness"), &high));
     assert_eq!(node(&graph(by_instance).unwrap()), matched(EventScope::Instance, None, &BTreeMap::new()));

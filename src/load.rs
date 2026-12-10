@@ -514,7 +514,12 @@ fn parse_event_matched(v: &Value, event_type: String) -> Result<CondExpr> {
         Some(Value::Map(m)) => m.clone(),
         Some(_) => return Err(bad("payload_equals must be an object of field and value".into())),
     };
-    Ok(CondExpr::EventMatched { event_type, scope, role_id, payload_equals })
+    let consume = match v.get("consume") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(c)) => Some(c.clone()),
+        Some(_) => return Err(bad("consume names the consumption scope, a string".into())),
+    };
+    Ok(CondExpr::EventMatched { event_type, scope, role_id, payload_equals, consume })
 }
 
 fn obligation_status(v: &Value) -> Result<ObligationStatus> {
