@@ -6,13 +6,13 @@ use omen::provider::{ReferenceNarrativeWorld, WorldView};
 use omen::{load, DomainConfig, OmenDomain};
 use std::collections::BTreeMap;
 
-/// A repeatable node woken by a report. With `consume` each report is answered once; without it the report, once
-/// seen, keeps the node eligible until its repeat limit.
+/// A repeatable node woken by a report, at most once a tick. With `consume` each report is answered once; without it
+/// the report, once seen, keeps the node eligible until its repeat limit.
 fn pack(consume: &str) -> String {
     format!(
         r#"{{"pack_id": "t:pack", "graphs": {{"t:g": {{
         "nodes": [
-            {{"id": "t:answer", "repeat": {{"max_count": 5}},
+            {{"id": "t:answer", "repeat": {{"max_count": 5, "cooldown_ticks": 1}},
               "eligibility": {{"op": "event_matched", "event_type": "t:report" {consume}}},
               "outcomes": [{{"id": "answered", "when": {{"op": "lit", "value": "true"}}}}]}},
             {{"id": "t:file", "repeat": {{"max_count": 5}},
@@ -82,8 +82,8 @@ fn without_a_consumption_scope_a_seen_event_keeps_its_node_eligible() {
         dom.process_epoch(&w, 10).unwrap();
         w.advance_tick(1);
     }
-    // The node reads the current state, a report having been seen, so it runs to its repeat limit.
-    assert_eq!(count(&dom, &inst, "t:answer"), 5);
+    // The node reads the current state, a report having been seen, so it recurs at each later tick.
+    assert_eq!(count(&dom, &inst, "t:answer"), 3);
     assert_eq!(count(&dom, &inst, "t:file"), 1);
 }
 

@@ -364,6 +364,30 @@ pub struct GraphInstance {
 }
 
 impl GraphInstance {
+    /// What the story of this instance is, without how often or when it got there (spec 21, AT-34): its status,
+    /// bindings, gates, active assertions, obligations by definition and status, suspension tokens, consumed events,
+    /// disclosures, the repeat keys it has selected and the nodes it has in flight. Two moments with the same
+    /// semantic state are equivalent; counters, ids and ticks are not part of it.
+    pub fn semantic_state(&self) -> Value {
+        let mut obligations: Vec<Value> = self.obligations.values().map(|o| Value::List(vec![o.definition_id.as_str().into(), o.status.as_str().into()])).collect();
+        obligations.sort_by_key(nexus::json::encode);
+        let assertions: BTreeSet<(String, String)> = self.assertions.values().filter(|a| a.active).map(|a| (a.proposition.clone(), a.perspective.clone())).collect();
+        let in_flight: BTreeSet<&str> = self.occurrences.values().filter(|o| !o.status.is_terminal()).map(|o| o.node_id.as_str()).collect();
+        let disclosures: BTreeSet<(&str, &str)> = self.disclosures.iter().map(|d| (d.audience_id.as_str(), d.content_ref.as_str())).collect();
+        Value::map([
+            ("status", self.status.as_str().into()),
+            ("bindings", Value::Map(self.bindings.iter().map(|(r, b)| (r.clone(), strs(b.entities.iter().cloned()))).collect())),
+            ("gates", strs(self.active_gates.iter().cloned())),
+            ("assertions", Value::List(assertions.into_iter().map(|(p, v)| Value::List(vec![p.into(), v.into()])).collect())),
+            ("obligations", Value::List(obligations)),
+            ("suspensions", Value::Map(self.node_suspensions.iter().map(|(n, t)| (n.clone(), strs(t.iter().cloned()))).collect())),
+            ("consumed", Value::Map(self.consumed_events.iter().map(|(c, ids)| (c.clone(), strs(ids.iter().cloned()))).collect())),
+            ("disclosures", Value::List(disclosures.into_iter().map(|(a, c)| Value::List(vec![a.into(), c.into()])).collect())),
+            ("repeat_keys", strs(self.repeat_selected_counts.keys().cloned())),
+            ("in_flight", strs(in_flight.into_iter().map(str::to_string))),
+        ])
+    }
+
     pub fn new(instance_id: &str, graph_id: &str, context: BTreeMap<String, Value>) -> Self {
         GraphInstance {
             instance_id: instance_id.into(),

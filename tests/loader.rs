@@ -77,8 +77,15 @@ fn an_inherited_role_loaded_from_data_binds_whom_the_latest_occurrence_of_the_na
             {"id": "t:same_witness", "entity_type": "person", "mode": "inherited", "from_node": "t:interview", "from_role": "t:witness"}
         ],
         "nodes": [
-            {"id": "t:filler", "repeat": {"max_count": 9},
-             "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_1", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_2", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_3", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_4", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_5", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_6", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_7", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_8", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:zz_filler_9", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
             {"id": "t:interview", "roles": ["t:witness"], "repeat": {"max_count": 3, "cooldown_ticks": 1},
              "eligibility": {"op": "not", "arg": {"op": "tick_at_least", "tick": 2}},
              "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
@@ -95,7 +102,7 @@ fn an_inherited_role_loaded_from_data_binds_whom_the_latest_occurrence_of_the_na
     // Tick 0: the first interview binds p:a; nine fillers take occurrence ids up to two digits. The follow-up has
     // nothing to inherit yet (and is not eligible).
     dom.process_epoch(&w, 64).unwrap();
-    assert_eq!(dom.instances[&inst].occurrences.values().filter(|o| o.node_id == "t:filler").count(), 9);
+    assert_eq!(dom.instances[&inst].occurrences.values().filter(|o| o.node_id.starts_with("t:zz_filler")).count(), 9);
     // Tick 1: p:a is gone, so the second interview binds p:b. Its occurrence id has two digits and sorts before the
     // first's as text.
     w.set_available("p:a", false);

@@ -1472,20 +1472,33 @@ impl OmenDomain {
         // Whether something a candidate depends on has changed since the candidates were last evaluated: true until
         // the first round evaluates, and again after every selection.
         let mut stale = true;
-        let mut seen_zero_time_revisions: BTreeSet<u64> = BTreeSet::new();
+        // AT-34: the semantic states each instance's zero-time chain has passed through in this epoch, and how many
+        // occurrences it had when last looked at.
+        let mut chain_states: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut occurrence_counts: BTreeMap<String, usize> = self.instances.iter().map(|(i, x)| (i.clone(), x.occurrences.len())).collect();
 
         for _round in 0..self.cfg.max_zero_time_cycles {
             if selected_count >= max_sel {
                 break;
             }
-            // AT-34: a zero-time chain that returns to a state it was in is stopped. The state carries the
-            // revision, and a round goes on to the next only after a selection, which raises it: a state can repeat
-            // only where the revision does. The revision is compared, so the whole state is not hashed in every
-            // round of every epoch.
-            if !seen_zero_time_revisions.insert(self.revision) {
-                let dom_id = self.cfg.domain_id.clone();
-                self.emit_event(JournalEventType::CycleDetected, &dom_id, None, None, Value::map([("reason", "ZERO_TIME_CYCLE".into())]), vec![], PUBLIC_POLICY);
-                break;
+            // Spec 21: "Detect repeated equivalent semantic states in a zero-time reaction chain. Suspend the
+            // offending chain and record a cycle diagnostic." An instance the last round selected in is looked at;
+            // one whose semantic state is one it was in earlier in this epoch, at this tick, is suspended. A changed
+            // repeat key or a new trigger is a different state; a later tick is a later epoch.
+            let moved: Vec<(String, usize)> = self
+                .instances
+                .iter()
+                .filter(|(i, x)| x.status == InstanceStatus::Running && occurrence_counts.get(*i).copied().unwrap_or(0) != x.occurrences.len())
+                .map(|(i, x)| (i.clone(), x.occurrences.len()))
+                .collect();
+            for (iid, n) in moved {
+                occurrence_counts.insert(iid.clone(), n);
+                let state = json::hash(&self.instances[&iid].semantic_state());
+                if !chain_states.entry(iid.clone()).or_default().insert(state) {
+                    self.instances.get_mut(&iid).unwrap().status = InstanceStatus::Suspended;
+                    self.revision += 1;
+                    self.emit_event(JournalEventType::CycleDetected, &iid, None, None, Value::map([("reason", "ZERO_TIME_CYCLE".into())]), vec![], PUBLIC_POLICY);
+                }
             }
 
             // Spec 15.2 step 1: "Enumerate dirty candidates and retain still-valid candidates from the current
