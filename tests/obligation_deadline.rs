@@ -217,9 +217,10 @@ fn an_obligation_disposed_of_before_its_deadline_has_no_deadline() {
     assert_eq!(events(&dom, "obligation.disposed").len(), 1);
 }
 
-/// Nothing is declared for the deadline, neither a disposition nor an escalation step due by then. The engine
-/// still does not close the obligation: it records the deadline, the obligation stays open and the graph cannot
-/// complete.
+/// Nothing is declared for the deadline, neither a disposition nor an escalation step due by then. The validator
+/// reports it (spec 17: "An expired deadline shall trigger escalation or a declared disposition"; 25.1 step 9), as
+/// a warning or as an error by the configured rule. Run anyway, the engine still does not close the obligation: it
+/// records the deadline, the obligation stays open and the graph cannot complete.
 const NOTHING_DECLARED: &str = r#"{
   "nodes": [{"id": "example:lend", "kind": "narrative", "outcomes": [{"id": "ok", "order": 1}]}],
   "obligations": [
@@ -231,11 +232,32 @@ const NOTHING_DECLARED: &str = r#"{
 }"#;
 
 #[test]
-fn a_deadline_the_content_declares_nothing_for_is_recorded_and_the_obligation_stays_open() {
-    for content in [NOTHING_DECLARED, LAPSES, PRESSED] {
+fn a_deadline_the_content_declares_nothing_for_is_reported_and_recorded_and_the_obligation_stays_open() {
+    for content in [LAPSES, PRESSED] {
         let report = OmenDomain::validate_content(&pack(content));
         assert!(report.valid && report.diagnostics.is_empty(), "{:?}", report.diagnostics);
     }
+    // The default rule: a warning at the obligation, and the content is valid.
+    let report = OmenDomain::validate_content(&pack(NOTHING_DECLARED));
+    let found: Vec<(&str, &str, &str)> = report.diagnostics.iter().map(|d| (d.definition_id.as_str(), d.severity.as_str(), d.code.as_str())).collect();
+    assert_eq!(found, vec![("example:debt", "warning", "NOTHING_DECLARED")]);
+    assert!(report.diagnostics[0].message.contains("deadline"), "{:?}", report.diagnostics[0]);
+    assert!(report.valid);
+    // Configured as an error: the content is invalid and a domain refuses it.
+    let mut rules = omen::ValidationRules::default();
+    rules.severities.insert("NOTHING_DECLARED".into(), "error".into());
+    let report = OmenDomain::validate_content_with(&pack(NOTHING_DECLARED), &rules);
+    assert_eq!(report.diagnostics.iter().map(|d| (d.severity.as_str(), d.code.as_str())).collect::<Vec<_>>(), vec![("error", "NOTHING_DECLARED")]);
+    assert!(!report.valid);
+    let world = ReferenceNarrativeWorld::new("world:loan");
+    let mut cfg = DomainConfig::new("dom:loan", "world:loan", 1);
+    cfg.validation = rules;
+    let refused = OmenDomain::create_domain(cfg, pack(NOTHING_DECLARED), &world.capabilities).err().expect("refused by the configured rule");
+    assert_eq!(refused.code, nexus::ErrorCode::InvalidSchema);
+    assert!(refused.message.contains("example:debt"), "{}", refused.message);
+    // An escalation step due exactly at the deadline is enough.
+    let due_at_deadline = NOTHING_DECLARED.replace(r#""after_ticks": 9"#, r#""after_ticks": 2"#);
+    assert!(OmenDomain::validate_content(&pack(&due_at_deadline)).diagnostics.is_empty());
 
     let (mut world, mut dom, instance) = domain(NOTHING_DECLARED);
     for _ in 1..=6 {

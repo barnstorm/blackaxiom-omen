@@ -22,7 +22,7 @@ pub use domain::{
     ActivationDecision, CandidateExplanation, CandidateStatus, DomainConfig, EpochResult, EpochWork,
     OmenDomain, RankedCandidate, ReachabilityClass, ReachabilityReport, ScoreTerms, SelectionExplanation, ValidationDiagnostic,
     BINDING_SEARCH_LIMIT, REBOUND_UNAVAILABLE,
-    ValidationReport,
+    ValidationReport, ValidationRules,
 };
 pub use decision::{DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
 pub use logic::{CondExpr, EvalResult, EventScope, TriBool};

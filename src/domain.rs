@@ -50,6 +50,27 @@ pub struct DomainConfig {
     /// evaluated in every round. Both leave the same state and select the same occurrences (AT-06,
     /// `tests/routing_perf.rs`); the full scan is kept to verify that.
     pub indexed_routing: bool,
+    /// The configured rules that classify the validator's non-fatal diagnostics (spec 25.1: "Classify other
+    /// diagnostics as warnings or informational findings according to configured rules"). `create_domain` validates
+    /// with them, so a code configured as an error refuses the content.
+    pub validation: ValidationRules,
+}
+
+/// The severity of each non-fatal diagnostic code, by configuration (spec 25.1). A code not named takes its default
+/// severity; the values are `"error"`, `"warning"` and `"info"`. The codes it classifies:
+///
+/// - `NOTHING_DECLARED` (default `warning`): an obligation whose deadline neither a declared disposition nor an
+///   escalation step due by then answers (spec 17: "An expired deadline shall trigger escalation or a declared
+///   disposition; it shall not silently close an obligation"; 25.1 step 9).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValidationRules {
+    pub severities: BTreeMap<String, String>,
+}
+
+impl ValidationRules {
+    fn severity(&self, code: &str, default: &str) -> String {
+        self.severities.get(code).cloned().unwrap_or_else(|| default.to_string())
+    }
 }
 
 impl DomainConfig {
@@ -62,6 +83,7 @@ impl DomainConfig {
             max_zero_time_cycles: 16,
             max_occurrences_per_epoch: 64,
             indexed_routing: true,
+            validation: ValidationRules::default(),
         }
     }
 }
@@ -319,8 +341,16 @@ impl Clone for OmenDomain {
 }
 
 impl OmenDomain {
-    /// Static content pack validation (spec 25.1, AT-01, AT-02, AT-35).
+    /// Static content pack validation (spec 25.1, AT-01, AT-02, AT-35), with the default rules for the severity of
+    /// the non-fatal diagnostics.
     pub fn validate_content(pack: &ContentPack) -> ValidationReport {
+        Self::validate_content_with(pack, &ValidationRules::default())
+    }
+
+    /// Static content pack validation, the non-fatal diagnostics classified by `rules` (spec 25.1: "Reject a graph
+    /// when validation identifies a fatal schema or dependency error. Classify other diagnostics as warnings or
+    /// informational findings according to configured rules").
+    pub fn validate_content_with(pack: &ContentPack, rules: &ValidationRules) -> ValidationReport {
         let mut diagnostics = Vec::new();
         if !ContentPack::is_valid_id(&pack.pack_id) {
             diagnostics.push(ValidationDiagnostic {
@@ -491,6 +521,19 @@ impl OmenDomain {
                         message: format!("obligation {oid} opens on unknown node {}", ob.open_on),
                     });
                 }
+                // Spec 17: "An expired deadline shall trigger escalation or a declared disposition". A step is due by
+                // the deadline when its threshold is at or before it (both count from the obligation's opening).
+                if !g.deadline_dispositions.contains_key(oid) && !ob.escalation.iter().any(|step| step.after_ticks <= ob.deadline_ticks) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: oid.clone(),
+                        severity: rules.severity("NOTHING_DECLARED", "warning"),
+                        code: "NOTHING_DECLARED".into(),
+                        message: format!(
+                            "obligation {oid}: its deadline ({} ticks after it opens) triggers neither a declared deadline disposition nor an escalation step due by then",
+                            ob.deadline_ticks
+                        ),
+                    });
+                }
             }
             // What a deadline disposes of an obligation with: an obligation of the graph, a disposition it
             // permits, and a state that ends it (spec 17: "Map each authored disposition to a terminal state").
@@ -535,9 +578,9 @@ impl OmenDomain {
     }
 
     pub fn create_domain(cfg: DomainConfig, content: ContentPack, world_caps: &BTreeSet<String>) -> Result<Self> {
-        let rep = Self::validate_content(&content);
+        let rep = Self::validate_content_with(&content, &cfg.validation);
         if !rep.valid {
-            let msg = rep.diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join("; ");
+            let msg = rep.diagnostics.iter().filter(|d| d.severity == "error").map(|d| d.message.as_str()).collect::<Vec<_>>().join("; ");
             return Err(NexusError::new(ErrorCode::InvalidSchema, format!("invalid content pack: {msg}")));
         }
         // AT-46: Missing required provider capability prevents activation
