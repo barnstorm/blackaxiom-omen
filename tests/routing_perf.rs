@@ -495,6 +495,8 @@ fn workload_pack() -> ContentPack {
 
 struct Run {
     latencies_us: Vec<u64>,
+    /// `(tick, bytes)`: the size of the domain's encoded canonical state after the epochs of the ticks asked for.
+    state_bytes: Vec<(usize, usize)>,
     selected: usize,
     work: Work,
     journal_len: usize,
@@ -514,6 +516,11 @@ impl Run {
 /// nodes; one in a hundred is the phase the node waits for), then one epoch. The world keeps only the tick's own
 /// events, so the epoch's time is the domain's and not the reference world's scan of its whole journal.
 fn run_workload(indexed: bool, ticks: usize) -> Run {
+    run_workload_sampled(indexed, ticks, &[])
+}
+
+/// The workload, with the size of the domain's state taken after the epochs of the ticks in `samples`.
+fn run_workload_sampled(indexed: bool, ticks: usize, samples: &[usize]) -> Run {
     let mut world = ReferenceNarrativeWorld::new("world:workload");
     for i in 0..INSTANCES {
         world.add_entity(&format!("ent:{i}"), "thing", true);
@@ -525,7 +532,7 @@ fn run_workload(indexed: bool, ticks: usize) -> Run {
         dom.instantiate_graph(&format!("example:watch_{}", i % 10), BTreeMap::from([("subject".to_string(), Value::from(format!("ent:{i}")))]), &format!("start:{i}")).unwrap();
     }
     let mut rng = Lcg(28);
-    let mut run = Run { latencies_us: Vec::with_capacity(ticks), selected: 0, work: Work::default(), journal_len: 0, state_hash: String::new(), total_ms: 0.0 };
+    let mut run = Run { latencies_us: Vec::with_capacity(ticks), state_bytes: Vec::new(), selected: 0, work: Work::default(), journal_len: 0, state_hash: String::new(), total_ms: 0.0 };
     let started = Instant::now();
     for _ in 0..ticks {
         world.advance_tick(1);
@@ -541,6 +548,9 @@ fn run_workload(indexed: bool, ticks: usize) -> Run {
         assert_eq!(r.events_processed, EVENTS_PER_TICK);
         run.selected += r.occurrences_selected;
         run.work.add(work_of(&dom));
+        if samples.contains(&run.latencies_us.len()) {
+            run.state_bytes.push((run.latencies_us.len(), nexus::json::encode(&dom.canonical_state()).len()));
+        }
     }
     run.total_ms = started.elapsed().as_secs_f64() * 1000.0;
     run.journal_len = dom.journal.len();
@@ -636,5 +646,48 @@ fn the_section_28_routing_workload_meets_its_budget() {
     assert!(indexed.percentile(95) <= BUDGET_P95_US, "95th-percentile epoch {} us exceeds the budget {BUDGET_P95_US} us", indexed.percentile(95));
     if let Some(peak) = peak {
         assert!(peak <= BUDGET_PEAK_WORKING_SET_BYTES, "peak working set {peak} bytes exceeds the budget {BUDGET_PEAK_WORKING_SET_BYTES} bytes");
+    }
+}
+
+fn median(us: &[u64]) -> u64 {
+    let mut sorted = us.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
+/// The budgets of `audit/ba-car-001/BUDGETS.md`, "OM-03.T3, fix round 1", set from the measurements made before the
+/// bound was implemented (D9: 1.5 times the baseline; the specification gives no number): the epoch median over the
+/// last thousand ticks of the 10,000-tick run at most 1.5 times the 1,000-tick run's median; the state at tick 10,000
+/// at most 1.5 times the state at tick 1,000; the peak working set at most 1.5 times the 1,000-tick run's.
+const BUDGET_LATE_MEDIAN_US: u64 = 3_337;
+const BUDGET_PEAK_10000_BYTES: u64 = 567_988_224;
+
+/// OM-03.T3, the bound (spec 28: "Bound memory use with paged journal storage and indexes"; 9.3: "For a historical
+/// event trigger, store the event ID and consumption scope"): the section 28 workload run to 10,000 ticks on the
+/// indexed path keeps a flat epoch median and a bounded state. Release only: `cargo test --release --test
+/// routing_perf -- --ignored --nocapture`.
+#[test]
+#[ignore = "the release measurement of BUDGETS.md OM-03.T3 (fix round 1); run with --release -- --ignored"]
+fn the_section_28_workload_stays_flat_and_bounded_to_10000_ticks() {
+    let ticks = 10_000;
+    let run = run_workload_sampled(true, ticks, &[1_000, 10_000]);
+    let peak = peak_working_set_bytes();
+    let (early, late) = (median(&run.latencies_us[..1_000]), median(&run.latencies_us[ticks - 1_000..]));
+    let state = |at: usize| run.state_bytes.iter().find(|(t, _)| *t == at).unwrap().1;
+    println!(
+        "indexed, {ticks} ticks: total {:.1} ms; epoch median ticks 1-1,000 {early} us, ticks 9,001-10,000 {late} us; p95 {} us; worst {} us; selected {}; journal {} events; state {} bytes at tick 1,000 and {} bytes at tick 10,000; peak working set {peak:?} bytes",
+        run.total_ms,
+        run.percentile(95),
+        run.latencies_us.iter().max().unwrap(),
+        run.selected,
+        run.journal_len,
+        state(1_000),
+        state(10_000),
+    );
+    assert!(late <= BUDGET_LATE_MEDIAN_US, "the epoch median of the last thousand ticks, {late} us, exceeds the budget {BUDGET_LATE_MEDIAN_US} us");
+    assert!(late * 2 <= early * 3, "the epoch median grows with history: {early} us at first, {late} us at the end");
+    assert!(state(10_000) * 2 <= state(1_000) * 3, "the state grows with history: {} bytes at tick 1,000, {} at tick 10,000", state(1_000), state(10_000));
+    if let Some(peak) = peak {
+        assert!(peak <= BUDGET_PEAK_10000_BYTES, "peak working set {peak} bytes exceeds the budget {BUDGET_PEAK_10000_BYTES} bytes");
     }
 }

@@ -23,6 +23,16 @@
 //!   role-scoped condition keeps every event of its type, unless nothing can rebind the role (a fixed or context
 //!   role that forbids replacement), when only events about its one entity are kept.
 //!
+//!   A record is kept for each event a consuming condition (`consume`) could take: its type, its context and the
+//!   payload the condition asks for are the event's. Each such event authorizes a selection of its own (spec 9.3,
+//!   AT-07): it is pending work until it is consumed. Any other event is kept only if the instance has no record yet
+//!   that the conditions cannot tell it from: the same type, actor and subjects, and the same values of the payload
+//!   fields an `event_matched` condition of the graph on the type reads, and of the fields that name the entity an
+//!   event is about. A condition that does not consume reads only whether a matching event exists, so one record of
+//!   each such kind answers it as every one would. This is what bounds an instance's history by what its conditions
+//!   can tell apart and not by how many events it has seen (spec 9.3: "For a historical event trigger, store the
+//!   event ID and consumption scope"; 28: "Bound memory use with paged journal storage and indexes").
+//!
 //! An instance that has ended keeps what it has and takes no tick and no record.
 
 use crate::logic::{event_mentions, instance_event_targets, CondExpr, EventScope, MENTION_PAYLOAD_KEYS};
@@ -58,6 +68,9 @@ pub(crate) struct EventLeaf {
     pub scope: LeafScope,
     /// The leaf reads the events kept in `matched_events` (`event_matched`).
     pub keeps_record: bool,
+    /// For a consuming `event_matched`, the payload it asks for: an event with that payload is kept as its own
+    /// record. `None` for a leaf that consumes nothing.
+    pub consume_filter: Option<BTreeMap<String, Value>>,
     pub target: LeafTarget,
 }
 
@@ -73,6 +86,9 @@ pub(crate) struct GraphSubscriptions {
     /// information").
     pub volatile_nodes: BTreeSet<String>,
     pub completion_volatile: bool,
+    /// Event type -> the payload fields an `event_matched` condition on it reads (`payload_equals`): with the
+    /// fields that name the entity an event is about, what tells two events of the type apart.
+    pub payload_keys: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl GraphSubscriptions {
@@ -89,7 +105,7 @@ impl GraphSubscriptions {
             }
             // A deadline that counts from an event reads the tick the event was last committed at.
             if let Some(event_type) = &n.timeout_after_event {
-                s.leaves.entry(event_type.clone()).or_default().push(EventLeaf { scope: LeafScope::Global, keeps_record: false, target: LeafTarget::StateOnly });
+                s.leaves.entry(event_type.clone()).or_default().push(EventLeaf { scope: LeafScope::Global, keeps_record: false, consume_filter: None, target: LeafTarget::StateOnly });
             }
             for o in &n.outcomes {
                 s.scan(&o.when, &LeafTarget::StateOnly);
@@ -119,27 +135,28 @@ impl GraphSubscriptions {
     /// Records the event leaves of a condition for `target`. Returns whether the condition reads the world or the
     /// clock.
     fn scan(&mut self, c: &CondExpr, target: &LeafTarget) -> bool {
-        let leaf = |s: &mut Self, event_type: &String, scope: LeafScope, keeps_record: bool| {
-            s.leaves.entry(event_type.clone()).or_default().push(EventLeaf { scope, keeps_record, target: target.clone() });
+        let leaf = |s: &mut Self, event_type: &String, scope: LeafScope, keeps_record: bool, consume_filter: Option<BTreeMap<String, Value>>| {
+            s.leaves.entry(event_type.clone()).or_default().push(EventLeaf { scope, keeps_record, consume_filter, target: target.clone() });
         };
         match c {
             CondExpr::All(args) | CondExpr::Any(args) => args.iter().fold(false, |volatile, a| self.scan(a, target) || volatile),
             CondExpr::Not(inner) => self.scan(inner, target),
             CondExpr::EventOccurred { event_type } => {
-                leaf(self, event_type, LeafScope::Global, false);
+                leaf(self, event_type, LeafScope::Global, false, None);
                 false
             }
             CondExpr::EventWithin { event_type, .. } => {
-                leaf(self, event_type, LeafScope::Global, false);
+                leaf(self, event_type, LeafScope::Global, false, None);
                 true
             }
-            CondExpr::EventMatched { event_type, scope, role_id, .. } => {
+            CondExpr::EventMatched { event_type, scope, role_id, payload_equals, consume } => {
                 let scope = match scope {
                     EventScope::Global => LeafScope::Global,
                     EventScope::Instance => LeafScope::Instance,
                     EventScope::Role => LeafScope::Role(role_id.clone().unwrap_or_default()),
                 };
-                leaf(self, event_type, scope, true);
+                self.payload_keys.entry(event_type.clone()).or_default().extend(payload_equals.keys().cloned());
+                leaf(self, event_type, scope, true, consume.as_ref().map(|_| payload_equals.clone()));
                 false
             }
             CondExpr::EntityAvailable { .. }
@@ -201,18 +218,58 @@ fn leaf_reached(leaf: &EventLeaf, graph: &GraphDef, inst: &GraphInstance, ev: &E
     }
 }
 
-/// The rule: what `ev` leaves in a live instance, beside its type. `kept` holds the ids of the events the
-/// instance has a record of (an event is recorded once, spec 19.1 step 3). `stale` is told each target the event
-/// reached.
-fn deliver(inst: &mut GraphInstance, graph: &GraphDef, subs: &GraphSubscriptions, ev: &Event, kept: &mut BTreeSet<String>, mut stale: impl FnMut(&LeafTarget)) {
+/// The records an instance keeps, by event id (an event is recorded once, spec 19.1 step 3) and by what its
+/// conditions can tell of an event ([`signature`]). Derived from `matched_events`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeptRecords {
+    ids: BTreeSet<String>,
+    signatures: BTreeSet<String>,
+}
+
+impl KeptRecords {
+    fn of(subs: Option<&GraphSubscriptions>, inst: &GraphInstance) -> Self {
+        let mut kept = KeptRecords::default();
+        for m in &inst.matched_events {
+            kept.ids.insert(m.event_id.clone());
+            if let Some(subs) = subs {
+                kept.signatures.insert(signature(subs, &m.event_type, m.actor_id.as_deref(), &m.subject_ids, &m.payload));
+            }
+        }
+        kept
+    }
+}
+
+/// What the conditions of a graph can tell of an event of a type: its type, actor and subjects, and the values of
+/// the payload fields they read and of those that name the entity an event is about. Two events with the same
+/// signature satisfy the same non-consuming conditions.
+fn signature(subs: &GraphSubscriptions, event_type: &str, actor: Option<&str>, subjects: &[String], payload: &Value) -> String {
+    let read = subs.payload_keys.get(event_type);
+    let fields: BTreeMap<String, Value> = MENTION_PAYLOAD_KEYS
+        .iter()
+        .map(|k| k.to_string())
+        .chain(read.into_iter().flatten().cloned())
+        .filter_map(|k| payload.get(&k).map(|v| (k, v.clone())))
+        .collect();
+    nexus::json::encode(&Value::List(vec![
+        event_type.into(),
+        actor.map_or(Value::Null, Value::from),
+        Value::List(subjects.iter().map(|s| s.as_str().into()).collect()),
+        Value::Map(fields),
+    ]))
+}
+
+/// The rule: what `ev` leaves in a live instance, beside its type. `kept` holds what the instance has a record of.
+/// `stale` is told each target the event reached.
+fn deliver(inst: &mut GraphInstance, graph: &GraphDef, subs: &GraphSubscriptions, ev: &Event, kept: &mut KeptRecords, mut stale: impl FnMut(&LeafTarget)) {
     let Some(leaves) = subs.leaves.get(&ev.event_type) else {
         return;
     };
-    let (mut tick, mut record) = (false, false);
+    let (mut tick, mut record, mut consumable) = (false, false, false);
     for leaf in leaves {
         if leaf_reached(leaf, graph, inst, ev) {
             tick |= leaf.scope == LeafScope::Global;
             record |= leaf.keeps_record;
+            consumable |= leaf.consume_filter.as_ref().map_or(false, |wanted| wanted.iter().all(|(k, v)| ev.payload.get(k) == Some(v)));
             stale(&leaf.target);
         }
     }
@@ -224,7 +281,14 @@ fn deliver(inst: &mut GraphInstance, graph: &GraphDef, subs: &GraphSubscriptions
             }
         }
     }
-    if record && kept.insert(ev.event_id.clone()) {
+    if !record || kept.ids.contains(&ev.event_id) {
+        return;
+    }
+    let sig = signature(subs, &ev.event_type, ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload);
+    // An event no consuming condition can take, of a kind the instance has a record of already, adds nothing.
+    let new_kind = kept.signatures.insert(sig);
+    if consumable || new_kind {
+        kept.ids.insert(ev.event_id.clone());
         inst.matched_events.push(MatchedEvent {
             event_id: ev.event_id.clone(),
             event_type: ev.event_type.clone(),
@@ -261,8 +325,8 @@ pub(crate) struct EventIndex {
     known: Vec<String>,
     /// Event type -> how many of `known` have it in `seen_event_types`: all before this position do.
     type_seen_by: BTreeMap<String, usize>,
-    /// Instance -> the ids of the events it has a record of.
-    kept_event_ids: BTreeMap<String, BTreeSet<String>>,
+    /// Instance -> the records it keeps.
+    kept_event_ids: BTreeMap<String, KeptRecords>,
     /// Instances all of whose candidates are stale: their own state changed.
     dirty_all: BTreeSet<String>,
     /// Instance -> the nodes whose candidates are stale: an event reached a condition of theirs, or they were left
@@ -345,7 +409,7 @@ impl EventIndex {
         if subs.completion_volatile {
             self.volatile_completions.insert(iid.clone());
         }
-        self.kept_event_ids.insert(iid.clone(), inst.matched_events.iter().map(|m| m.event_id.clone()).collect());
+        self.kept_event_ids.insert(iid.clone(), KeptRecords::of(self.subs.get(&inst.graph_id), inst));
         self.touch(iid);
     }
 
