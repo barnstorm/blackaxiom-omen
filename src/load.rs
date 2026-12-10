@@ -602,6 +602,7 @@ fn parse_failure_policy(nid: &str, v: &Value) -> Result<FailurePolicy> {
             Some(o) => Ok(FailurePolicy::Resolve { outcome: o.into() }),
             None => bad("resolve needs the outcome it commits".into()),
         },
+        "substitute" => Err(NexusError::new(ErrorCode::Unsupported, format!("node {nid}: failure_policy substitute is specified (spec 8) and not built"))),
         other => bad(format!("{other:?} is not fail, retry, resolve, suspend or invalidate")),
     }
 }

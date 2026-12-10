@@ -10,12 +10,26 @@ cargo run --release --bin omen -- scenario
 cargo run --release --bin omen -- analyze
 ```
 
-## Implemented (full specification coverage)
+## What is built
 
-- **Three-Valued Logic & Predicates (`omen::logic`)**: Kleene `TriBool` (`True`, `False`, `Unknown`), typed `CondExpr` evaluation with leaf traces, unknown never authorizing selection, and static contradiction detection (`AT-03`, `AT-04`, `AT-35`).
-- **Graph Schema & Validation (`omen::schema`, `omen::domain`)**: `ContentPack` with stable manifest hashing, `GraphDef`, `NodeDef` (`observe`, `world_action`, `host_task`, `disclose`, `narrative`), `EdgeDef` (all 9 semantic edge types, acting at run time; see "Edges"), `RoleDef` (fixed, context, dynamic, inherited, collective), `ConstraintDef` (hard vs soft), `ObligationDef` with once-per-threshold escalations, `OutcomeGroupDef`, and full §25.1 validation (`AT-01`, `AT-02`, `AT-46`, `AT-48`).
-- **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded 10-step epochs, history-gap detection (`AT-33`), role resolution with `BINDING_SEARCH_LIMIT` (`AT-10`..`12`), deterministic scoring with its terms recorded (`AT-13`; see "How competing candidates are arbitrated"), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` detection (`AT-19`), durable idempotent outbox (`AT-20`..`25`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), confidentiality (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection (`AT-34`), bounded reachability analysis (`AT-36`), counterfactual branching (`AT-38`), checkpoint export and restore through `nexus::Checkpoint`, locked to the content pack a checkpoint was made from (`OmenDomain::export_checkpoint`, `OmenDomain::restore_checkpoint`, `validate_checkpoint_compatibility`; `AT-39`, `AT-40`, `AT-47`; `tests/restore.rs`), and all 10 §30.1 invariants (`check_invariants`).
+Every acceptance test of spec 30 (AT-01 to AT-48) is asserted by a named test that runs the domain; the index at the
+top of `tests/omen_acceptance.rs` says which test asserts which. The ten invariants of spec 30.1 are checked by
+`check_invariants`, each failure naming its number, and in development and test builds after every committed input
+and epoch (`tests/invariants.rs`).
+
+- **Three-Valued Logic & Predicates (`omen::logic`)**: Kleene `TriBool` (`True`, `False`, `Unknown`), typed `CondExpr` evaluation with leaf traces, unknown never authorizing selection, static contradiction detection, and historical event triggers consumed once per named consumption scope (`AT-03`, `AT-04`, `AT-07`, `AT-35`).
+- **Graph Schema & Validation (`omen::schema`, `omen::domain`)**: `ContentPack` with a manifest hash over each graph's whole definition, `GraphDef`, `NodeDef` (`observe`, `world_action`, `host_task`, `disclose`, `narrative`; timeout, invalidation and failure policy), `EdgeDef` (all 9 semantic edge types, acting at run time; see "Edges"), `RoleDef` (fixed, context, dynamic, inherited, collective, with cardinality, distinctness, availability and replacement policy), `ConstraintDef` (hard vs soft), `ObligationDef` with once-per-threshold escalations, `OutcomeGroupDef`, and §25.1 validation (`AT-01`, `AT-02`, `AT-46`, `AT-48`).
+- **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded epochs, history-gap detection (`AT-33`), role resolution with a bounded search that reports `BINDING_SEARCH_LIMIT` and incompleteness (`AT-10`..`12`), deterministic scoring with its terms recorded (`AT-13`; see "How competing candidates are arbitrated"), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` suspending resolution (`AT-19`), a durable idempotent outbox with attempt numbers and failure policies (fail, retry, resolve, suspend, invalidate; `AT-20`..`25`), deadlines (`AT-26`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), observer-scoped queries, journal records and traces (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection on equivalent semantic states (`AT-34`), bounded reachability analysis (`AT-36`), replay (`AT-37`), counterfactual branching (`AT-38`), checkpoint export and restore through `nexus::Checkpoint`, locked to the content pack a checkpoint was made from (`AT-39`, `AT-40`, `AT-47`; `tests/restore.rs`), and the world adapter loop through a NEXUS composition (`AT-43`; `tests/adapter_loop.rs`).
 - **Reference Scenario (`omen::scenario`)**: Complete `example:inquiry` graph with all three regression paths (`cooperation succeeds`, `substitute witness succeeds`, `deadline resolves impossible`) verified standalone (`AT-44`).
+
+## Specified and not built
+
+- The `substitute` failure policy (spec 8): the loader refuses it. Fail, retry, resolve, suspend and invalidate are built.
+- Binding scopes (spec 11: "stable within its scope"): a binding is the instance's; invariant 7 checks cardinality, distinctness, replacement policy and history, not a scope.
+- Using a valid assignment from a partial binding search where a graph permits it (spec 11.1): a partial search is never used.
+- Request fields spec 16 lists that the outbox does not carry: binding references, schema version, expected provider revision. A configurable late-result disposition (16.2): a late result is always journaled and changes nothing.
+- An archived reference policy (invariant 1): every reference must resolve.
+- Property-based tests and fault injection at every outbox boundary (spec 30.1, last paragraph).
 
 ## Conditions the world answers
 

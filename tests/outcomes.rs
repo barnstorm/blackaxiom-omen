@@ -170,6 +170,7 @@ fn a_failure_policy_is_content_and_one_the_runtime_does_not_know_is_refused() {
         (r#", "failure_policy": "shrug""#, ErrorCode::InvalidSchema),
         (r#", "failure_policy": {"kind": "retry", "max_attempts": 0}"#, ErrorCode::InvalidSchema),
         (r#", "failure_policy": {"kind": "resolve"}"#, ErrorCode::InvalidSchema),
+        (r#", "failure_policy": "substitute""#, ErrorCode::Unsupported),
     ] {
         let err = load::content_pack(&nexus::json::parse(&pack(extra, CAME)).unwrap()).unwrap_err();
         assert_eq!(err.code, code, "{extra}: {}", err.message);
