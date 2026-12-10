@@ -2208,8 +2208,16 @@ impl OmenDomain {
                     None => Ok(ents),
                 }
             };
+            // A fixed or context role names its entity; it binds only one of the role's type (spec 11, 11.1 step 4).
+            let typed = |kind: &str, ent: &str| -> Result<()> {
+                match wrong_entity_type(world, rdef, ent) {
+                    Some(why) => Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{kind} role {role_id} entity {ent} {why}"))),
+                    None => Ok(()),
+                }
+            };
             let assigned = match &rdef.mode {
                 RoleMode::Fixed(ent) => {
+                    typed("fixed", ent)?;
                     if rdef.require_available && world.entity_available(ent) != Some(true) {
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("fixed role {role_id} entity {ent} unavailable")));
                     }
@@ -2221,6 +2229,7 @@ impl OmenDomain {
                         .get(key)
                         .and_then(Value::as_str)
                         .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("missing context key {key}")))?;
+                    typed("context", ent)?;
                     if rdef.require_available && world.entity_available(ent) != Some(true) {
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("context role {role_id} entity {ent} unavailable")));
                     }
@@ -2735,6 +2744,10 @@ impl OmenDomain {
                             refusal = Some(format!("ROLE_CONSTRAINT: missing context key {ckey} for role {rid}"));
                             break;
                         };
+                        if let Some(why) = wrong_entity_type(world, rdef, ent) {
+                            refusal = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} {why}"));
+                            break;
+                        }
                         if rdef.require_available && world.entity_available(ent) != Some(true) {
                             refusal = Some(format!("ROLE_CONSTRAINT: context role {rid} entity {ent} unavailable"));
                             break;
@@ -3560,6 +3573,17 @@ pub const AMBIGUOUS_OUTCOME: &str = "AMBIGUOUS_OUTCOME";
 pub const FAILURE_POLICY_TOKEN: &str = "failure_policy";
 
 /// The number of a domain id (`occurrence:12` is 12), for the order in which ids were allocated.
+
+/// Why `entity` may not fill `role` for its type (spec 11: "A role definition shall specify entity type"; 11.1 step 4),
+/// or `None` when it is of the role's type. A world that cannot say does not establish the type (spec 9.1).
+fn wrong_entity_type(world: &dyn WorldView, role: &crate::schema::RoleDef, entity: &str) -> Option<String> {
+    match world.entity_is_of_type(entity, &role.entity_type) {
+        Some(true) => None,
+        Some(false) => Some(format!("is of the wrong entity type; the role takes {}", role.entity_type)),
+        None => Some(format!("has an entity type the world cannot give; the role takes {}", role.entity_type)),
+    }
+}
+
 pub(crate) fn id_number(id: &str) -> u64 {
     id.rsplit(':').next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)
 }

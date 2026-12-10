@@ -62,6 +62,9 @@ impl Provider for TinyWorld {
         let items = match SharedQuery::try_from_value(q)?.expect("shared query") {
             SharedQuery::EntityAttr { entity_id, key } => self.attrs.iter().filter(|(e, k, _)| e == &entity_id && k == &key).map(|(_, _, v)| Value::map([("value", v.clone())])).collect(),
             SharedQuery::EntityAvailable { entity_id } => vec![Value::map([("available", (entity_id == "individual:7").into())])],
+            SharedQuery::EntitiesOfType { entity_type } if entity_type == "individual" && self.events.iter().any(|e| e.subject_ids.iter().any(|s| s == "individual:7")) => {
+                vec![Value::map([("id", "individual:7".into()), ("entity_type", "individual".into())])]
+            }
             _ => vec![],
         };
         Ok(ProjectionPage { frontier: self.frontier(), items })

@@ -23,6 +23,12 @@ pub trait WorldView {
     fn entity_available(&self, entity_id: &str) -> Option<bool>;
     fn entity_attr(&self, entity_id: &str, key: &str) -> Option<Value>;
     fn entities_of_type(&self, entity_type: &str) -> Vec<String>;
+    /// Whether the entity is of the type (spec 11: "A role definition shall specify entity type"; 11.1 step 4: "Apply
+    /// type, availability, and eligibility predicates"). `None` when the world cannot say. The default asks for the
+    /// entities of the type; a world that knows an entity's type answers it directly.
+    fn entity_is_of_type(&self, entity_id: &str, entity_type: &str) -> Option<bool> {
+        Some(self.entities_of_type(entity_type).iter().any(|e| e == entity_id))
+    }
     fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64>;
     fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool>;
     fn fact(&self, key: &str) -> Option<Value>;
@@ -215,6 +221,9 @@ impl WorldView for ReferenceNarrativeWorld {
     }
     fn entities_of_type(&self, entity_type: &str) -> Vec<String> {
         self.entities.values().filter(|e| e.etype == entity_type).map(|e| e.id.clone()).collect()
+    }
+    fn entity_is_of_type(&self, entity_id: &str, entity_type: &str) -> Option<bool> {
+        self.entities.get(entity_id).map(|e| e.etype == entity_type)
     }
     fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64> {
         self.relationships.get(&(src.into(), dst.into(), dimension.into())).copied()

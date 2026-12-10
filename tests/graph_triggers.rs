@@ -579,8 +579,12 @@ fn each_role_constraint_refuses_an_activation_and_the_trace_says_which() {
     world.set_belief("person:alice", "example:saw_the_theft", true);
     let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:constraints", "world:constraints", 1), pack, &world.capabilities).unwrap();
 
-    let cases: [(Option<&str>, &str, Option<&str>, &str); 6] = [
+    let cases: [(Option<&str>, &str, Option<&str>, &str); 8] = [
         (None, "person:alice", Some("loc:market"), "ROLE_CONSTRAINT: missing context key accuser for role example:accuser"),
+        // Spec 11: "A role definition shall specify entity type". A place named as the suspect, or a person as the
+        // place, is the wrong entity type, whatever else holds of it.
+        (Some("person:guard"), "loc:market", Some("loc:market"), "ROLE_CONSTRAINT: context role example:suspect entity loc:market is of the wrong entity type; the role takes person"),
+        (Some("person:guard"), "person:alice", Some("person:bystander"), "ROLE_CONSTRAINT: context role example:place entity person:bystander is of the wrong entity type; the role takes location"),
         (Some("person:guard"), "person:alice", None, "ROLE_CONSTRAINT: missing context key place for role example:place"),
         (Some("person:guard"), "person:gone", Some("loc:market"), "ROLE_CONSTRAINT: context role example:suspect entity person:gone unavailable"),
         (Some("person:bystander"), "person:alice", Some("loc:market"), "ROLE_CONSTRAINT: context role example:accuser entity person:bystander lacks fact example:saw_the_theft"),
@@ -636,4 +640,46 @@ fn an_instance_started_late_for_budget_has_the_event_that_started_it() {
         assert!(late.seen_event_types.contains("example:theft_committed") && late.occurrences.len() == 1, "indexed: {indexed}");
         dom.check_invariants().unwrap();
     }
+}
+
+/// OM-01.T1 (spec 11: "A role definition shall specify entity type"; 11.1 step 4: "Apply type, availability, and
+/// eligibility predicates"): a context role binds only an entity of its type. A trigger whose event names a place as
+/// the suspect starts no instance, and its decision says why; an instance a host starts with a place as the suspect
+/// binds nobody to the role, and the node waits with the reason.
+#[test]
+fn a_context_entity_of_the_wrong_type_is_not_bound_and_starts_nothing() {
+    let mut context_map = BTreeMap::new();
+    context_map.insert("suspect".to_string(), "$subject".to_string());
+    context_map.insert("place".to_string(), "location".to_string());
+    let trigger = GraphTrigger { id: "trigger:theft".into(), event_type: Some("example:theft_committed".into()), condition: None, context_map, max_instances: None, cooldown_ticks: 0, dedup_key: vec!["suspect".into()], priority: 0 };
+    let mut pack = ContentPack::new("example:types", "1");
+    pack.add_graph(inquiry_template_with_trigger(trigger));
+    let mut world = ReferenceNarrativeWorld::new("world:types");
+    world.add_entity("person:alice", "person", true);
+    world.add_entity("loc:market", "location", true);
+    world.add_entity("loc:docks", "location", true);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:types", "world:types", 1), pack, &world.capabilities).unwrap();
+
+    world.advance_tick(1);
+    world.emit_event_with("example:theft_committed", None, vec!["loc:docks".into()], Value::map([("location", "loc:market".into())]));
+    dom.process_epoch(&world, 16).unwrap();
+    assert!(dom.instances.is_empty(), "no instance starts for a location as the suspect");
+    let decision = dom.activation_trace().last().unwrap();
+    assert!(!decision.activated);
+    assert_eq!(decision.reason, "ROLE_CONSTRAINT: context role example:suspect entity loc:docks is of the wrong entity type; the role takes person");
+
+    // Started by a host, with the same context: the role is not bound and the node is not selected.
+    let ctx = BTreeMap::from([("suspect".to_string(), Value::from("loc:docks")), ("place".to_string(), Value::from("loc:market"))]);
+    let inst = dom.instantiate_graph("example:triggered_inquiry", ctx, "cmd:start").unwrap();
+    let r = dom.process_epoch(&world, 16).unwrap();
+    assert_eq!(r.occurrences_selected, 0);
+    assert!(dom.instances[&inst].occurrences.is_empty());
+    assert!(dom.instances[&inst].bindings.get("example:suspect").is_none());
+    let why = r.deferred.iter().find(|(i, n, _)| *i == inst && n == "example:open_case").map(|(_, _, w)| w.clone()).unwrap();
+    assert_eq!(why, "BINDING_UNAVAILABLE: context role example:suspect entity loc:docks is of the wrong entity type; the role takes person");
+    // The right type binds.
+    let ctx = BTreeMap::from([("suspect".to_string(), Value::from("person:alice")), ("place".to_string(), Value::from("loc:market"))]);
+    let good = dom.instantiate_graph("example:triggered_inquiry", ctx, "cmd:good").unwrap();
+    dom.process_epoch(&world, 16).unwrap();
+    assert_eq!(dom.instances[&good].bindings["example:suspect"].entities, vec!["person:alice".to_string()]);
 }

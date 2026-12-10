@@ -47,9 +47,9 @@ fn every_reason() -> GraphDef {
     g.add_node(nobody);
     // A condition that is false, and one the world cannot answer.
     g.add_node(node("example:not_yet", NodeKind::Observe, CondExpr::EventOccurred { event_type: "example:never".into() }));
-    let mut unknown = node("example:unknown", NodeKind::Observe, CondExpr::EntityAvailable { role: "example:subject".into() });
-    unknown.roles = vec!["example:subject".into()];
-    g.add_node(unknown);
+    // (A world fact the world does not have: a role's entity the world does not know is not bound at all, since
+    // its entity type cannot be established; spec 11.1 step 4.)
+    g.add_node(node("example:unknown", NodeKind::Observe, CondExpr::WorldFactEquals { key: "example:stranger_here".into(), value: Value::Bool(true) }));
     // A hard constraint, with the reason code its author gave it.
     g.add_node(node("example:forbidden", NodeKind::Observe, CondExpr::Lit(TriBool::True)));
     g.add_constraint(ConstraintDef { id: "example:curfew".into(), target_node: Some("example:forbidden".into()), condition: CondExpr::Lit(TriBool::True), hard: true, soft_penalty: 0, reason_code: "CURFEW".into() });
@@ -152,6 +152,7 @@ fn every_unselected_candidate_is_listed(indexed: bool) {
     // epoch that evaluated. The world now has the person and a ghost.
     world.advance_tick(1);
     world.add_entity("person:stranger", "person", false);
+    world.set_fact("example:stranger_here", Value::Bool(false));
     world.add_entity("ghost:1", "ghost", true);
     let r = dom.process_epoch(&world, 0).unwrap();
     assert_eq!(r.occurrences_selected, 0);
