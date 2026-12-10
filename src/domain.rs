@@ -24,6 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// checksum }`, the checksum over the body.
 pub const CHECKPOINT_FORMAT_VERSION: i64 = 1;
 
+/// The cause recorded when the scheduler binds a role again because the entity bound to it no longer meets the
+/// role's requirements and its replacement policy allows a change (spec 11).
+pub const REBOUND_UNAVAILABLE: &str = "BINDING_NO_LONGER_HELD";
+
 #[derive(Clone, Debug)]
 pub struct DomainConfig {
     pub domain_id: String,
@@ -365,6 +369,32 @@ impl OmenDomain {
                         severity: "error".into(),
                         code: "POLICY_VIOLATION".into(),
                         message: format!("observational node {nid} cannot request world-changing actions"),
+                    });
+                }
+            }
+            // Roles (spec 25.1 steps 2 and 3): the roles a role must be distinct from and the node and role it
+            // inherits from exist; its cardinality binds at least one entity and no fewer at most than at least.
+            for (rid, role) in &g.roles {
+                let mut unknown = |message: String| diagnostics.push(ValidationDiagnostic { definition_id: rid.clone(), severity: "error".into(), code: "UNKNOWN_REFERENCE".into(), message });
+                for other in &role.distinct_from {
+                    if !g.roles.contains_key(other) {
+                        unknown(format!("role {rid} must be distinct from unknown role {other}"));
+                    }
+                }
+                if let RoleMode::Inherited { from_node, role_id: from_role } = &role.mode {
+                    if !g.nodes.contains_key(from_node) {
+                        unknown(format!("role {rid} inherits from unknown node {from_node}"));
+                    }
+                    if !g.roles.contains_key(from_role) {
+                        unknown(format!("role {rid} inherits unknown role {from_role}"));
+                    }
+                }
+                if role.max_cardinality == 0 || role.min_cardinality > role.max_cardinality {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: rid.clone(),
+                        severity: "error".into(),
+                        code: "INVALID_SCHEMA".into(),
+                        message: format!("role {rid} has cardinality {}..{}", role.min_cardinality, role.max_cardinality),
                     });
                 }
             }
@@ -1089,24 +1119,36 @@ impl OmenDomain {
                 for k in &excl_keys {
                     self.reservations.insert(k.clone(), occ_id.clone());
                 }
-                // A role bound for the first time asks the world to hold whoever fills it, if the role says so.
-                let newly_bound: Vec<(String, Vec<String>)> =
-                    bindings.iter().filter(|(r, _)| !self.instances[&iid].bindings.contains_key(*r)).map(|(r, e)| (r.clone(), e.clone())).collect();
-                for (r, ents) in newly_bound {
-                    if let Some(h) = self.content.graphs[&self.instances[&iid].graph_id].roles.get(&r).and_then(|d| d.hold.clone()) {
-                        for e in &ents {
-                            self.place_hold(&iid, &r, e, &h);
+                // A role bound for the first time asks the world to hold whoever fills it, if the role says so. A role
+                // whose binding no longer held and that the scheduler bound again (its replacement policy allows it)
+                // moves its hold, and the replacement is recorded with its cause (spec 11: "Record the old and new
+                // references and the cause of each replacement").
+                let changed: Vec<(String, Vec<String>, Vec<String>)> = bindings
+                    .iter()
+                    .filter_map(|(r, e)| {
+                        let old = self.instances[&iid].bindings.get(r).map(|b| b.entities.clone()).unwrap_or_default();
+                        (old != *e).then(|| (r.clone(), old, e.clone()))
+                    })
+                    .collect();
+                for (r, old, ents) in &changed {
+                    for e in old.iter().filter(|e| !ents.contains(e)) {
+                        self.release_hold(&iid, r, e);
+                    }
+                    if let Some(h) = self.content.graphs[&self.instances[&iid].graph_id].roles.get(r).and_then(|d| d.hold.clone()) {
+                        for e in ents {
+                            self.place_hold(&iid, r, e, &h);
                         }
                     }
                 }
                 {
+                    let tick = self.tick;
                     let inst = self.instances.get_mut(&iid).unwrap();
-                    for (r, ents) in &bindings {
-                        inst.bindings.entry(r.clone()).or_insert_with(|| BindingRecord {
-                            role_id: r.clone(),
-                            entities: ents.clone(),
-                            replacement_history: Vec::new(),
-                        });
+                    for (r, old, ents) in changed {
+                        let rec = inst.bindings.entry(r.clone()).or_insert_with(|| BindingRecord { role_id: r.clone(), entities: Vec::new(), replacement_history: Vec::new() });
+                        if !old.is_empty() {
+                            rec.replacement_history.push((old, ents.clone(), REBOUND_UNAVAILABLE.into(), tick));
+                        }
+                        rec.entities = ents;
                     }
                     *inst.node_selected_counts.entry(nid.clone()).or_insert(0) += 1;
                     inst.node_last_tick.insert(nid.clone(), self.tick);
@@ -1616,7 +1658,8 @@ impl OmenDomain {
                 .roles
                 .get(role_id)
                 .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown role {role_id}")))?;
-            // Reuse existing stable instance binding if still valid
+            // Reuse existing stable instance binding if still valid (spec 11: "A binding shall remain stable within
+            // its scope unless the replacement policy authorizes a change").
             if let Some(existing) = inst.bindings.get(role_id) {
                 if !existing.entities.is_empty()
                     && (!rdef.require_available || existing.entities.iter().all(|e| world.entity_available(e) == Some(true)))
@@ -1624,13 +1667,35 @@ impl OmenDomain {
                     out.insert(role_id.clone(), existing.entities.clone());
                     continue;
                 }
+                if !existing.entities.is_empty() && !rdef.replacement_allowed {
+                    return Err(NexusError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!("role {role_id} is bound to {} and forbids replacement; the binding no longer holds", existing.entities.join("+")),
+                    ));
+                }
             }
+            // Distinctness (spec 11.1 step 5) holds both ways: the entities of every role this role must differ from,
+            // or that must differ from it, as bound for this node or, if not yet, for the instance.
+            let forbidden: BTreeSet<String> = graph
+                .roles
+                .values()
+                .filter(|other| other.id != *role_id && (rdef.distinct_from.contains(&other.id) || other.distinct_from.contains(role_id)))
+                .filter_map(|other| out.get(&other.id).or_else(|| inst.bindings.get(&other.id).map(|b| &b.entities)))
+                .flatten()
+                .cloned()
+                .collect();
+            let not_forbidden = |ents: Vec<String>| -> Result<Vec<String>> {
+                match ents.iter().find(|e| forbidden.contains(*e)) {
+                    Some(e) => Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{}: role {role_id} would bind {e}, who fills a role it must be distinct from", reason::DISTINCT_FROM))),
+                    None => Ok(ents),
+                }
+            };
             let assigned = match &rdef.mode {
                 RoleMode::Fixed(ent) => {
                     if rdef.require_available && world.entity_available(ent) != Some(true) {
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("fixed role {role_id} entity {ent} unavailable")));
                     }
-                    vec![ent.clone()]
+                    not_forbidden(vec![ent.clone()])?
                 }
                 RoleMode::Context(key) => {
                     let ent = inst
@@ -1641,23 +1706,29 @@ impl OmenDomain {
                     if rdef.require_available && world.entity_available(ent) != Some(true) {
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("context role {role_id} entity {ent} unavailable")));
                     }
-                    vec![ent.to_string()]
+                    not_forbidden(vec![ent.to_string()])?
                 }
                 RoleMode::Inherited { from_node, role_id: src_role } => {
+                    // The latest occurrence of the node: the one selected last (spec 10: "latest matching
+                    // occurrence"), not the one whose id sorts last as text.
                     let prev = inst
                         .occurrences
                         .values()
-                        .rev()
-                        .find(|o| o.node_id == *from_node)
+                        .filter(|o| o.node_id == *from_node)
+                        .max_by_key(|o| (o.selected_tick, id_number(&o.occurrence_id)))
                         .and_then(|o| o.bindings.get(src_role))
                         .cloned()
                         .ok_or_else(|| NexusError::new(ErrorCode::PreconditionFailed, format!("no prior binding for {from_node}.{src_role}")))?;
-                    prev
+                    if rdef.require_available {
+                        if let Some(e) = prev.iter().find(|e| world.entity_available(e) != Some(true)) {
+                            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("inherited role {role_id} entity {e} unavailable")));
+                        }
+                    }
+                    not_forbidden(prev)?
                 }
                 RoleMode::Dynamic | RoleMode::Collective => {
                     let mut cands = world.entities_of_type(&rdef.entity_type);
                     cands.sort(); // canonical ID order: the default order
-                    let forbidden: BTreeSet<String> = rdef.distinct_from.iter().filter_map(|other| out.get(other)).flatten().cloned().collect();
                     let mut eligible = Vec::new();
                     let mut rejected: Vec<RejectedCandidate> = Vec::new();
                     for c in cands {
@@ -2592,6 +2663,11 @@ impl nexus::Provider for OmenDomain {
             .map(|s| s.receipt.clone())
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))
     }
+}
+
+/// The number of a domain id (`occurrence:12` is 12), for the order in which ids were allocated.
+pub(crate) fn id_number(id: &str) -> u64 {
+    id.rsplit(':').next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)
 }
 
 trait ErrorCodeExt {

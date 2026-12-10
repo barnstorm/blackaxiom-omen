@@ -1,0 +1,255 @@
+//! What the loader reads of a role and a node, and that what it reads acts at run time (spec 8, 11, 11.1, 12.2,
+//! 25.1 step 3). Every graph here is loaded from data, as a host or SCRIBE's export gives it.
+
+use nexus::{json, ErrorCode, Value};
+use omen::provider::{ReferenceNarrativeWorld, WorldView};
+use omen::{load, ContentPack, DomainConfig, OmenDomain, RoleMode};
+use std::collections::BTreeMap;
+
+fn pack(graph: &str) -> nexus::Result<ContentPack> {
+    let text = format!(r#"{{"pack_id": "t:pack", "graphs": {{"t:g": {graph}}}}}"#);
+    load::content_pack(&json::parse(&text).expect("test JSON parses"))
+}
+
+fn world(people: &[(&str, bool)]) -> ReferenceNarrativeWorld {
+    let mut w = ReferenceNarrativeWorld::new("w");
+    for (id, available) in people {
+        w.add_entity(id, "person", *available);
+    }
+    w
+}
+
+fn domain(p: ContentPack, w: &ReferenceNarrativeWorld) -> OmenDomain {
+    OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p, &w.capabilities()).expect("the pack is valid")
+}
+
+fn start(dom: &mut OmenDomain) -> String {
+    dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:start").unwrap()
+}
+
+/// The entities bound to `role` in the occurrence of `node`.
+fn bound(dom: &OmenDomain, inst: &str, node: &str, role: &str) -> Option<Vec<String>> {
+    dom.instances[inst].occurrences.values().find(|o| o.node_id == node).map(|o| o.bindings.get(role).cloned().unwrap_or_default())
+}
+
+fn deferred<'a>(r: &'a omen::EpochResult, node: &str) -> Option<&'a str> {
+    r.deferred.iter().find(|(_, n, _)| n == node).map(|(_, _, why)| why.as_str())
+}
+
+fn s(x: &str) -> Value {
+    x.into()
+}
+
+#[test]
+fn a_role_mode_the_loader_does_not_know_is_refused_and_each_known_mode_is_read() {
+    let role = |mode: &str| format!(r#"{{"roles": [{{"id": "t:r", "entity_type": "person", "mode": "{mode}", "entity": "p:1", "context_key": "who", "from_node": "t:n", "from_role": "t:r"}}], "nodes": [{{"id": "t:n", "roles": ["t:r"]}}]}}"#);
+    let err = pack(&role("dynamc")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "an unknown mode is not silently dynamic: {}", err.message);
+    assert!(err.message.contains("dynamc"), "the error names the mode: {}", err.message);
+
+    let mode = |m: &str| pack(&role(m)).unwrap().graphs["t:g"].roles["t:r"].mode.clone();
+    assert_eq!(mode("dynamic"), RoleMode::Dynamic);
+    assert_eq!(mode("fixed"), RoleMode::Fixed("p:1".into()));
+    assert_eq!(mode("context"), RoleMode::Context("who".into()));
+    assert_eq!(mode("collective"), RoleMode::Collective);
+    assert_eq!(mode("inherited"), RoleMode::Inherited { from_node: "t:n".into(), role_id: "t:r".into() });
+
+    // An inherited role names the node and the role it inherits from.
+    let missing = pack(r#"{"roles": [{"id": "t:r", "mode": "inherited", "from_role": "t:r"}], "nodes": []}"#).unwrap_err();
+    assert_eq!(missing.code, ErrorCode::InvalidSchema, "{}", missing.message);
+    let missing = pack(r#"{"roles": [{"id": "t:r", "mode": "inherited", "from_node": "t:n"}], "nodes": []}"#).unwrap_err();
+    assert_eq!(missing.code, ErrorCode::InvalidSchema, "{}", missing.message);
+
+    // What it names must exist: the validator refuses an unknown node or role and activation with it (spec 25.1 step 2).
+    let p = pack(r#"{"roles": [{"id": "t:r", "entity_type": "person"}, {"id": "t:later", "mode": "inherited", "from_node": "t:nowhere", "from_role": "t:nobody"}], "nodes": [{"id": "t:n", "roles": ["t:r"]}]}"#).unwrap();
+    let report = OmenDomain::validate_content(&p);
+    assert!(!report.valid);
+    let unknown: Vec<&str> = report.diagnostics.iter().filter(|d| d.code == "UNKNOWN_REFERENCE").map(|d| d.definition_id.as_str()).collect();
+    assert_eq!(unknown, vec!["t:later", "t:later"], "{:?}", report.diagnostics);
+}
+
+#[test]
+fn an_inherited_role_loaded_from_data_binds_whom_the_latest_occurrence_of_the_named_node_bound() {
+    let p = pack(
+        r#"{
+        "roles": [
+            {"id": "t:witness", "entity_type": "person", "mode": "dynamic"},
+            {"id": "t:same_witness", "entity_type": "person", "mode": "inherited", "from_node": "t:interview", "from_role": "t:witness"}
+        ],
+        "nodes": [
+            {"id": "t:filler", "repeat": {"max_count": 9},
+             "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:interview", "roles": ["t:witness"], "repeat": {"max_count": 3, "cooldown_ticks": 1},
+             "eligibility": {"op": "not", "arg": {"op": "tick_at_least", "tick": 2}},
+             "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:follow_up", "roles": ["t:same_witness"], "eligibility": {"op": "tick_at_least", "tick": 2},
+             "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]}
+        ],
+        "completion_condition": {"op": "lit", "value": "false"}
+    }"#,
+    )
+    .unwrap();
+    let mut w = world(&[("p:a", true), ("p:b", true)]);
+    let mut dom = domain(p, &w);
+    let inst = start(&mut dom);
+    // Tick 0: the first interview binds p:a; nine fillers take occurrence ids up to two digits. The follow-up has
+    // nothing to inherit yet (and is not eligible).
+    dom.process_epoch(&w, 64).unwrap();
+    assert_eq!(dom.instances[&inst].occurrences.values().filter(|o| o.node_id == "t:filler").count(), 9);
+    // Tick 1: p:a is gone, so the second interview binds p:b. Its occurrence id has two digits and sorts before the
+    // first's as text.
+    w.set_available("p:a", false);
+    w.advance_tick(1);
+    dom.process_epoch(&w, 64).unwrap();
+    let mut interviews: Vec<_> = dom.instances[&inst].occurrences.values().filter(|o| o.node_id == "t:interview").collect();
+    interviews.sort_by_key(|o| o.selected_tick);
+    let who: Vec<Vec<String>> = interviews.iter().map(|o| o.bindings["t:witness"].clone()).collect();
+    assert_eq!(who, vec![vec!["p:a".to_string()], vec!["p:b".to_string()]]);
+    assert!(interviews[1].occurrence_id.as_str() < interviews[0].occurrence_id.as_str(), "the fixture puts the latest occurrence first in id order");
+    // Tick 2: p:a is back; the follow-up inherits whom the latest interview bound, p:b.
+    w.set_available("p:a", true);
+    w.advance_tick(1);
+    dom.process_epoch(&w, 64).unwrap();
+    assert_eq!(bound(&dom, &inst, "t:follow_up", "t:same_witness"), Some(vec!["p:b".to_string()]));
+}
+
+#[test]
+fn cardinality_and_distinctness_loaded_from_data_bind_a_bounded_distinct_set() {
+    let graph = |min: i64, max: i64| {
+        format!(
+            r#"{{
+        "roles": [
+            {{"id": "t:crew", "entity_type": "person", "mode": "collective", "min_cardinality": {min}, "max_cardinality": {max}, "distinct_from": ["t:leader"]}},
+            {{"id": "t:leader", "entity_type": "person", "mode": "dynamic"}},
+            {{"id": "t:deputy", "entity_type": "person", "mode": "dynamic", "distinct_from": ["t:crew", "t:leader"]}}
+        ],
+        "nodes": [
+            {{"id": "t:muster", "roles": ["t:crew", "t:leader", "t:deputy"],
+              "outcomes": [{{"id": "done", "when": {{"op": "lit", "value": "true"}}}}]}}
+        ]
+    }}"#
+        )
+    };
+    let p = pack(&graph(2, 3)).unwrap();
+    let r = &p.graphs["t:g"].roles["t:crew"];
+    assert_eq!((r.min_cardinality, r.max_cardinality, r.distinct_from.clone()), (2, 3, vec!["t:leader".to_string()]));
+
+    // Six people: the crew is resolved first and takes three (its maximum) in id order; the leader, declared after
+    // it but named in its distinct_from, is not one of them; the deputy is neither (spec 11.1 step 5).
+    let w = world(&[("p:1", true), ("p:2", true), ("p:3", true), ("p:4", true), ("p:5", true), ("p:6", true)]);
+    let mut dom = domain(p, &w);
+    let inst = start(&mut dom);
+    dom.process_epoch(&w, 10).unwrap();
+    let crew = bound(&dom, &inst, "t:muster", "t:crew").unwrap();
+    let leader = bound(&dom, &inst, "t:muster", "t:leader").unwrap();
+    let deputy = bound(&dom, &inst, "t:muster", "t:deputy").unwrap();
+    assert_eq!(crew, vec!["p:1", "p:2", "p:3"]);
+    assert_eq!(leader, vec!["p:4"]);
+    assert_eq!(deputy, vec!["p:5"]);
+
+    // Three people: a crew of two and a leader leave nobody for the deputy: no binding, and the reason says so.
+    let w = world(&[("p:1", true), ("p:2", true), ("p:3", true)]);
+    let mut dom = domain(pack(&graph(2, 2)).unwrap(), &w);
+    let inst = start(&mut dom);
+    let r = dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(r.occurrences_selected, 0);
+    assert!(deferred(&r, "t:muster").unwrap().starts_with("BINDING_UNAVAILABLE"), "{r:?}");
+    assert!(dom.instances[&inst].occurrences.is_empty());
+
+    // Cardinality is checked at load: a minimum above the maximum, or a maximum of none.
+    for (min, max) in [(3, 2), (0, 0), (-1, 2)] {
+        let err = pack(&graph(min, max)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "{min}..{max}: {}", err.message);
+    }
+    // A role named in distinct_from that the graph does not have is an unknown reference (spec 25.1 step 2).
+    let p = pack(r#"{"roles": [{"id": "t:a", "entity_type": "person", "distinct_from": ["t:ghost"]}], "nodes": [{"id": "t:n", "roles": ["t:a"]}]}"#).unwrap();
+    let report = OmenDomain::validate_content(&p);
+    assert!(report.diagnostics.iter().any(|d| d.code == "UNKNOWN_REFERENCE" && d.definition_id == "t:a" && d.message.contains("t:ghost")), "{:?}", report.diagnostics);
+    assert!(!report.valid);
+}
+
+#[test]
+fn a_fixed_role_and_a_context_role_that_must_be_distinct_are_not_bound_to_one_entity() {
+    let p = pack(
+        r#"{
+        "roles": [
+            {"id": "t:judge", "entity_type": "person", "mode": "fixed", "entity": "p:1"},
+            {"id": "t:accused", "entity_type": "person", "mode": "context", "context_key": "accused", "distinct_from": ["t:judge"]}
+        ],
+        "nodes": [{"id": "t:trial", "roles": ["t:judge", "t:accused"], "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]}]
+    }"#,
+    )
+    .unwrap();
+    let w = world(&[("p:1", true), ("p:2", true)]);
+    let mut dom = domain(p, &w);
+    let same = dom.instantiate_graph("t:g", BTreeMap::from([("accused".to_string(), s("p:1"))]), "cmd:1").unwrap();
+    let other = dom.instantiate_graph("t:g", BTreeMap::from([("accused".to_string(), s("p:2"))]), "cmd:2").unwrap();
+    let r = dom.process_epoch(&w, 10).unwrap();
+    assert!(dom.instances[&same].occurrences.is_empty());
+    assert!(r.deferred.iter().any(|(i, n, why)| *i == same && n == "t:trial" && why.contains("DISTINCT_FROM")), "{r:?}");
+    assert_eq!(bound(&dom, &other, "t:trial", "t:accused"), Some(vec!["p:2".to_string()]));
+}
+
+#[test]
+fn require_available_loaded_from_data_decides_whether_an_unavailable_entity_is_bound() {
+    let graph = |require: &str| {
+        format!(
+            r#"{{"roles": [{{"id": "t:keeper", "entity_type": "person", "mode": "fixed", "entity": "p:1"{require}}}],
+             "nodes": [{{"id": "t:n", "roles": ["t:keeper"], "outcomes": [{{"id": "done", "when": {{"op": "lit", "value": "true"}}}}]}}]}}"#
+        )
+    };
+    let w = world(&[("p:1", false)]);
+    // The default requires the entity to be available.
+    let mut dom = domain(pack(&graph("")).unwrap(), &w);
+    let inst = start(&mut dom);
+    let r = dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(r.occurrences_selected, 0);
+    assert!(deferred(&r, "t:n").unwrap().starts_with("BINDING_UNAVAILABLE"));
+    assert!(dom.instances[&inst].occurrences.is_empty());
+    // Declared false, the unavailable keeper is bound.
+    let p = pack(&graph(r#", "require_available": false"#)).unwrap();
+    assert!(!p.graphs["t:g"].roles["t:keeper"].require_available);
+    let mut dom = domain(p, &w);
+    let inst = start(&mut dom);
+    assert_eq!(dom.process_epoch(&w, 10).unwrap().occurrences_selected, 1);
+    assert_eq!(bound(&dom, &inst, "t:n", "t:keeper"), Some(vec!["p:1".to_string()]));
+    // A value that is not a boolean is not content.
+    assert_eq!(pack(&graph(r#", "require_available": "no""#)).unwrap_err().code, ErrorCode::InvalidSchema);
+}
+
+#[test]
+fn replacement_allowed_loaded_from_data_decides_whether_a_role_may_be_given_to_another() {
+    let graph = |allowed: &str| {
+        format!(
+            r#"{{"roles": [{{"id": "t:heir", "entity_type": "person", "mode": "dynamic"{allowed}}}],
+             "nodes": [{{"id": "t:n", "roles": ["t:heir"]}}], "completion_condition": {{"op": "lit", "value": "false"}}}}"#
+        )
+    };
+    let w = world(&[("p:1", true), ("p:2", true)]);
+    let replace = |dom: &mut OmenDomain, inst: &str| {
+        dom.submit_input(
+            "cmd:replace",
+            "core:replace_binding",
+            None,
+            Value::map([("instance_id", s(inst)), ("role_id", s("t:heir")), ("entity_id", s("p:2")), ("cause", s("abdication"))]),
+        )
+    };
+    let p = pack(&graph(r#", "replacement_allowed": false"#)).unwrap();
+    assert!(!p.graphs["t:g"].roles["t:heir"].replacement_allowed);
+    let mut dom = domain(p, &w);
+    let inst = start(&mut dom);
+    dom.process_epoch(&w, 10).unwrap();
+    let before = dom.state_hash();
+    assert_eq!(replace(&mut dom, &inst).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(dom.state_hash(), before, "a refused replacement changes nothing");
+    assert_eq!(dom.instances[&inst].bindings["t:heir"].entities, vec!["p:1"]);
+
+    let mut dom = domain(pack(&graph("")).unwrap(), &w);
+    let inst = start(&mut dom);
+    dom.process_epoch(&w, 10).unwrap();
+    replace(&mut dom, &inst).unwrap();
+    let b = &dom.instances[&inst].bindings["t:heir"];
+    assert_eq!(b.entities, vec!["p:2"]);
+    assert_eq!(b.replacement_history, vec![(vec!["p:1".to_string()], vec!["p:2".to_string()], "abdication".to_string(), 0)]);
+    assert_eq!(pack(&graph(r#", "replacement_allowed": 0"#)).unwrap_err().code, ErrorCode::InvalidSchema);
+}

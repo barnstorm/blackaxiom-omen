@@ -56,6 +56,33 @@ node's, as before. With a binding scope it is each entity's:
 
 Tests: `tests/repeat_binding.rs`.
 
+## A role in data
+
+Spec 11: "A role definition shall specify entity type, minimum and maximum cardinality, selection predicate, ranking
+expression, binding scope, distinctness constraints, availability requirements, and replacement policy." The loader
+(`omen::load`) reads every one of these a role has in OMEN:
+
+```json
+{"id": "example:crew", "entity_type": "individual", "mode": "collective",
+ "min_cardinality": 2, "max_cardinality": 3, "distinct_from": ["example:leader"],
+ "require_available": true, "replacement_allowed": true}
+```
+
+- `mode` is `dynamic` (the default), `fixed` (with `entity`), `context` (with `context_key`), `inherited` (with
+  `from_node` and `from_role`: whom the latest occurrence of that node bound to that role) or `collective`. A mode
+  the loader does not know is `INVALID_SCHEMA`, never read as `dynamic`.
+- Cardinality is one to one unless said; a minimum above the maximum or a maximum of none is refused.
+- `distinct_from` holds both ways, for every mode: a fixed, context or inherited role whose entity fills a role it
+  must differ from is not bound (`DISTINCT_FROM`). The validator refuses a `distinct_from` role, or an inherited
+  role's node or role, that the graph does not have (`UNKNOWN_REFERENCE`).
+- `require_available` and `replacement_allowed` are `true` unless the data says `false`. When an entity bound to a
+  role no longer meets it, a role that allows replacement is bound again and the replacement is recorded in the
+  binding's history with the cause `BINDING_NO_LONGER_HELD` (`omen::REBOUND_UNAVAILABLE`); a role that forbids it
+  is left unbound and its nodes are deferred. `core:replace_binding` on such a role is `NOT_AUTHORISED`.
+
+The selection predicate and ranking expression are a decision message (below), not content (rule 3; D5). Tests:
+`tests/loader.rs`.
+
 ## Who fills a role is a decision message
 
 Spec 11 asks a role for a selection predicate and a ranking expression. Rule 3 and the owner's decision D5 govern

@@ -112,9 +112,18 @@ fn the_cooldown_and_the_count_are_kept_per_repeat_key() {
     let r = dom.process_epoch(&w, 10).unwrap();
     assert_eq!(r.occurrences_selected, 0);
     assert_eq!(r.deferred.iter().find(|d| d.1 == INTERVIEW).map(|d| d.2.as_str()), Some("REPEAT_EXHAUSTED"), "a's cooldown is a's");
+    // The role was given to b when a left (spec 11: the replacement is recorded); b leaves now, so the role is a's
+    // again, and a is interviewed again once a's cooldown is over.
+    w.set_available("person:b", false);
     w.advance_tick(3);
     dom.process_epoch(&w, 10).unwrap();
     assert_eq!(witnesses_of(&dom, &inst), vec!["person:a", "person:b", "person:a"], "a again once a's cooldown is over");
+    let history: Vec<(Vec<String>, Vec<String>, String, i64)> = dom.instances[&inst].bindings["example:witness"].replacement_history.clone();
+    let cause = omen::REBOUND_UNAVAILABLE.to_string();
+    assert_eq!(
+        history,
+        vec![(vec!["person:a".to_string()], vec!["person:b".to_string()], cause.clone(), 0), (vec!["person:b".to_string()], vec!["person:a".to_string()], cause, 3)]
+    );
     let keys: Vec<(&String, &u32)> = dom.instances[&inst].repeat_selected_counts.iter().collect();
     assert_eq!(keys, vec![(&format!("{INTERVIEW}|example:witness=person:a"), &2), (&format!("{INTERVIEW}|example:witness=person:b"), &1)]);
 }

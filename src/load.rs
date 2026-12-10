@@ -108,28 +108,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     }
     if let Some(roles) = v.get("roles").and_then(Value::as_list) {
         for r in roles {
-            let rid = nexus::message::req_str(r, "id")?;
-            let etype = r.get("entity_type").and_then(Value::as_str).unwrap_or("individual");
-            let mut rd = RoleDef::dynamic(&rid, etype);
-            if let Some(mode) = r.get("mode").and_then(Value::as_str) {
-                rd.mode = match mode {
-                    "fixed" => RoleMode::Fixed(nexus::message::req_str(r, "entity")?),
-                    "context" => RoleMode::Context(nexus::message::req_str(r, "context_key")?),
-                    "collective" => RoleMode::Collective,
-                    _ => RoleMode::Dynamic,
-                };
-            }
-            if let Some(fact) = r.get("required_fact").and_then(Value::as_str) {
-                rd.required_fact = Some(fact.into());
-            }
-            if let Some(h) = r.get("hold").filter(|h| **h != Value::Null) {
-                let refuses: Vec<String> = h.get("refuses").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                if refuses.is_empty() {
-                    return Err(nexus::NexusError::new(nexus::ErrorCode::InvalidSchema, format!("role {rid}: a hold must refuse at least one operation")));
-                }
-                rd.hold = Some(crate::schema::RoleHold { refuses, reason: h.get("reason").and_then(Value::as_str).unwrap_or("").to_string() });
-            }
-            g.add_role(rd);
+            g.add_role(parse_role(r)?);
         }
     }
     if let Some(nodes) = v.get("nodes").and_then(Value::as_list) {
@@ -325,6 +304,75 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
         }
     }
     Ok(g)
+}
+
+/// A role definition (spec 11: "entity type, minimum and maximum cardinality, ... binding scope, distinctness
+/// constraints, availability requirements, and replacement policy"):
+///
+/// `{"id", "entity_type", "mode": "dynamic" | "fixed" | "context" | "inherited" | "collective", "entity" (fixed),
+/// "context_key" (context), "from_node", "from_role" (inherited), "min_cardinality", "max_cardinality",
+/// "distinct_from": [role ids], "require_available", "replacement_allowed", "required_fact", "hold"}`.
+///
+/// The mode is `dynamic` when the data names none; a mode the loader does not know is refused, never read as
+/// `dynamic`. Cardinality is one to one unless said; a minimum above the maximum, a negative minimum or a maximum of
+/// none is refused. An entity must be available and a role may be given to another unless the data says `false`.
+fn parse_role(r: &Value) -> Result<RoleDef> {
+    let rid = nexus::message::req_str(r, "id")?;
+    let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, format!("role {rid}: {m}"));
+    let etype = r.get("entity_type").and_then(Value::as_str).unwrap_or("individual");
+    let mut rd = RoleDef::dynamic(&rid, etype);
+    rd.mode = match r.get("mode") {
+        None | Some(Value::Null) => RoleMode::Dynamic,
+        Some(Value::Str(mode)) => match mode.as_str() {
+            "dynamic" => RoleMode::Dynamic,
+            "fixed" => RoleMode::Fixed(nexus::message::req_str(r, "entity")?),
+            "context" => RoleMode::Context(nexus::message::req_str(r, "context_key")?),
+            "inherited" => RoleMode::Inherited {
+                from_node: nexus::message::req_str(r, "from_node").map_err(|_| bad("an inherited role names the node it inherits from in \"from_node\"".into()))?,
+                role_id: nexus::message::req_str(r, "from_role").map_err(|_| bad("an inherited role names the role it inherits in \"from_role\"".into()))?,
+            },
+            "collective" => RoleMode::Collective,
+            other => return Err(bad(format!("unknown role mode {other:?}; the modes are dynamic, fixed, context, inherited and collective"))),
+        },
+        Some(_) => return Err(bad("mode must be a string".into())),
+    };
+    let count = |key: &str, default: usize| -> Result<usize> {
+        match r.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Int(n)) if *n >= 0 => Ok(*n as usize),
+            Some(other) => Err(bad(format!("{key} must be a whole number of entities, not {other:?}"))),
+        }
+    };
+    rd.min_cardinality = count("min_cardinality", 1)?;
+    rd.max_cardinality = count("max_cardinality", rd.min_cardinality.max(1))?;
+    if rd.max_cardinality == 0 || rd.min_cardinality > rd.max_cardinality {
+        return Err(bad(format!("cardinality {}..{} binds no entity or more at least than at most", rd.min_cardinality, rd.max_cardinality)));
+    }
+    let flag = |key: &str, default: bool| -> Result<bool> {
+        match r.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(other) => Err(bad(format!("{key} must be true or false, not {other:?}"))),
+        }
+    };
+    rd.require_available = flag("require_available", true)?;
+    rd.replacement_allowed = flag("replacement_allowed", true)?;
+    rd.distinct_from = match r.get("distinct_from") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::List(l)) => l.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad("distinct_from lists role ids".into()))).collect::<Result<_>>()?,
+        Some(_) => return Err(bad("distinct_from must be a list of role ids".into())),
+    };
+    if let Some(fact) = r.get("required_fact").and_then(Value::as_str) {
+        rd.required_fact = Some(fact.into());
+    }
+    if let Some(h) = r.get("hold").filter(|h| **h != Value::Null) {
+        let refuses: Vec<String> = h.get("refuses").and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        if refuses.is_empty() {
+            return Err(bad("a hold must refuse at least one operation".into()));
+        }
+        rd.hold = Some(crate::schema::RoleHold { refuses, reason: h.get("reason").and_then(Value::as_str).unwrap_or("").to_string() });
+    }
+    Ok(rd)
 }
 
 pub fn parse_cond(v: &Value) -> Result<CondExpr> {
