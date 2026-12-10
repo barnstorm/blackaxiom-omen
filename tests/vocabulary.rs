@@ -120,13 +120,16 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "assertion.reinterpreted",
             "diagnostic.cycle_detected",
             "disclosure.acknowledged",
+            "edge.processed",
             "graph.instantiated",
             "graph.resolved",
             "hold.result",
             "node.expired",
             "node.invalidated",
             "node.resolved",
+            "node.resumed",
             "node.selected",
+            "node.suspended",
             "obligation.deadline_expired",
             "obligation.disposed",
             "obligation.escalated",
@@ -140,7 +143,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     // `public` is owned by NEXUS, so OMEN declares no observer policies of its own.
     assert!(of(SymbolKind::ObserverPolicy).is_empty());
     // OMEN defines no entity type, fact, relationship or resource: those belong to whoever fills the world slot.
-    assert_eq!(v.len(), 9 + 19);
+    assert_eq!(v.len(), 9 + 22);
 
     // An action says what it takes; an event says what it carries.
     let field_names = |k: SymbolKind, id: &str, list: &str| -> Vec<String> {

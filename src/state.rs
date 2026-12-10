@@ -347,7 +347,13 @@ pub struct GraphInstance {
     pub event_last_tick: BTreeMap<String, Tick>,
     /// Contextual matched world event records delivered to this instance (spec 9.3, OM-03.T1).
     pub matched_events: Vec<MatchedEvent>,
+    /// The idempotency keys of the effect edges processed for this instance, `edge id|source occurrence id` (spec
+    /// 10: "Process effect edges once for each matching committed source occurrence and edge ID. Record their
+    /// idempotency keys").
     pub processed_edge_keys: BTreeSet<String>,
+    /// Node id -> the suspension tokens a `suspends` edge put on the node and no `resumes` edge has taken off. A node
+    /// with a token starts no occurrence (spec 10: "Multiple suspension tokens shall remain independent").
+    pub node_suspensions: BTreeMap<String, BTreeSet<String>>,
     pub terminal_outcome: Option<String>,
 }
 
@@ -375,6 +381,7 @@ impl GraphInstance {
             event_last_tick: BTreeMap::new(),
             matched_events: Vec::new(),
             processed_edge_keys: BTreeSet::new(),
+            node_suspensions: BTreeMap::new(),
             terminal_outcome: None,
         }
     }
@@ -734,6 +741,13 @@ impl GraphInstance {
                 m.insert("matched_events".into(), Value::List(self.matched_events.iter().map(MatchedEvent::to_value).collect()));
             }
         }
+        // Written only when a node holds a token, so an instance with none has the form it always had.
+        let suspended: BTreeMap<String, Value> = self.node_suspensions.iter().filter(|(_, t)| !t.is_empty()).map(|(n, t)| (n.clone(), strs(t.iter().cloned()))).collect();
+        if !suspended.is_empty() {
+            if let Value::Map(m) = &mut val {
+                m.insert("node_suspensions".into(), Value::Map(suspended));
+            }
+        }
         val
     }
 
@@ -770,6 +784,11 @@ impl GraphInstance {
                 Some(_) => records(v, "matched_events", MatchedEvent::from_value)?,
             },
             processed_edge_keys: str_set(req(v, "processed_edge_keys")?)?,
+            node_suspensions: match v.get("node_suspensions") {
+                None => BTreeMap::new(),
+                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), str_set(x)?))).collect::<Result<_>>()?,
+                Some(_) => return Err(bad("field \"node_suspensions\" must be a map")),
+            },
             terminal_outcome: opt_str(v, "terminal_outcome")?,
         })
     }

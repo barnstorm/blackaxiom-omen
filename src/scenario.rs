@@ -79,6 +79,7 @@ pub fn inquiry_pack() -> ContentPack {
         kind: EdgeKind::Requires,
         token: None,
         urgency_delta: 0,
+        obligation_status: None,
     });
 
     // 3. reveal_report (WorldAction)
@@ -122,6 +123,7 @@ pub fn inquiry_pack() -> ContentPack {
         kind: EdgeKind::Requires,
         token: None,
         urgency_delta: 0,
+        obligation_status: None,
     });
 
     // 4. publish_findings (Disclose — gated on audience acknowledgment, AT-30)

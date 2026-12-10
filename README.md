@@ -13,7 +13,7 @@ cargo run --release --bin omen -- analyze
 ## Implemented (full specification coverage)
 
 - **Three-Valued Logic & Predicates (`omen::logic`)**: Kleene `TriBool` (`True`, `False`, `Unknown`), typed `CondExpr` evaluation with leaf traces, unknown never authorizing selection, and static contradiction detection (`AT-03`, `AT-04`, `AT-35`).
-- **Graph Schema & Validation (`omen::schema`, `omen::domain`)**: `ContentPack` with stable manifest hashing, `GraphDef`, `NodeDef` (`observe`, `world_action`, `host_task`, `disclose`, `narrative`), `EdgeDef` (all 9 semantic edge types), `RoleDef` (fixed, context, dynamic, inherited, collective), `ConstraintDef` (hard vs soft), `ObligationDef` with once-per-threshold escalations, `OutcomeGroupDef`, and full §25.1 validation (`AT-01`, `AT-02`, `AT-46`, `AT-48`).
+- **Graph Schema & Validation (`omen::schema`, `omen::domain`)**: `ContentPack` with stable manifest hashing, `GraphDef`, `NodeDef` (`observe`, `world_action`, `host_task`, `disclose`, `narrative`), `EdgeDef` (all 9 semantic edge types, acting at run time; see "Edges"), `RoleDef` (fixed, context, dynamic, inherited, collective), `ConstraintDef` (hard vs soft), `ObligationDef` with once-per-threshold escalations, `OutcomeGroupDef`, and full §25.1 validation (`AT-01`, `AT-02`, `AT-46`, `AT-48`).
 - **Runtime, Scheduling, Outbox & Obligations (`omen::domain`, `omen::state`)**: Bounded 10-step epochs, history-gap detection (`AT-33`), role resolution with `BINDING_SEARCH_LIMIT` (`AT-10`..`12`), deterministic scoring with its terms recorded (`AT-13`; see "How competing candidates are arbitrated"), hard exclusion reservations (`AT-09`), repeat/cooldown limits (`AT-16`, `AT-17`), lifecycle validation (`AT-18`), `AMBIGUOUS_OUTCOME` detection (`AT-19`), durable idempotent outbox (`AT-20`..`25`), obligations & escalation (`AT-27`..`29`), audience disclosure gating (`AT-30`), confidentiality (`AT-31`), assertion reinterpretation (`AT-32`), zero-time cycle detection (`AT-34`), bounded reachability analysis (`AT-36`), counterfactual branching (`AT-38`), checkpoint export and restore through `nexus::Checkpoint`, locked to the content pack a checkpoint was made from (`OmenDomain::export_checkpoint`, `OmenDomain::restore_checkpoint`, `validate_checkpoint_compatibility`; `AT-39`, `AT-40`, `AT-47`; `tests/restore.rs`), and all 10 §30.1 invariants (`check_invariants`).
 - **Reference Scenario (`omen::scenario`)**: Complete `example:inquiry` graph with all three regression paths (`cooperation succeeds`, `substitute witness succeeds`, `deadline resolves impossible`) verified standalone (`AT-44`).
 
@@ -108,6 +108,28 @@ expression and applicable lifecycle states"); spec 12 and 12.2 say what they do.
   nothing else (AT-25).
 
 Tests: `tests/node_lifecycle.rs`.
+
+## Edges
+
+Spec 10: "Evaluate dependency edges as conditions. Process effect edges once for each matching committed source
+occurrence and edge ID. Record their idempotency keys." An edge is `{"id", "kind", "source", "target",
+"source_outcome", "token", "urgency_delta", "status"}`; `source_outcome`, when given, must be an outcome of the source.
+
+| Kind | What it does |
+|---|---|
+| `requires` | The target is `DEPENDENCY_BLOCKED` until the source is resolved with the outcome named. |
+| `enables` | The target is `DEPENDENCY_BLOCKED` until each activation gate its `enables` edges name (`token`, or the target's id) has one source committed with the outcome named. |
+| `excludes` | Both ends reserve the key `edge:<instance>:<edge>` while in flight, so they never run at once; once the source has achieved the outcome named, the target is not started (`EXCLUDED_BY_EDGE: <edge>`). Mutual exclusion is an edge each way. |
+| `invalidates` | The target's open occurrences are `invalidated` (`node.invalidated` with the edge). |
+| `suspends` | The token (`token`, or the target's id) is put on the target: its active occurrences are `suspended` and it starts none (`SUSPENDED: <tokens>`). Tokens are independent. |
+| `resumes` | The token is taken off; an occurrence with no token left is active again and takes a result that came while it was suspended. |
+| `escalates` | `urgency_delta` is added to the target's urgency. |
+| `resolves` | The oldest open obligation named by `token` is disposed of with the source outcome (which it must permit) and `status` (a terminal obligation status, `fulfilled` by default), with the edge as its cause. |
+| `recontextualizes` | With a `token`, a new assertion of that proposition supersedes the one the target's latest occurrence established, which is kept, inactive; with none, the source's own outcome is the new interpretation and the edge records the link. Either way the record names the target's event. |
+
+An effect edge acts once for each source occurrence: its key `edge id|occurrence id` is kept in the instance's
+`processed_edge_keys` (checkpointed), and each action is journaled as `edge.processed` with the outcome's event as its
+cause. Tests: `tests/edges.rs`.
 
 ## Who fills a role is a decision message
 

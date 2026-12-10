@@ -218,6 +218,13 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 "recontextualizes" => EdgeKind::Recontextualizes,
                 other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown edge kind {other:?}"))),
             };
+            let obligation_status = match e.get("status").and_then(Value::as_str) {
+                None => None,
+                Some(st) => match ObligationStatus::parse(st).filter(|s| s.is_terminal()) {
+                    Some(s) => Some(s),
+                    None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("edge {eid}: status {st:?} is not a terminal obligation status"))),
+                },
+            };
             g.add_edge(EdgeDef {
                 id: eid,
                 source_node: src,
@@ -226,6 +233,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 kind,
                 token: e.get("token").and_then(Value::as_str).map(str::to_string),
                 urgency_delta: e.get("urgency_delta").and_then(Value::as_int).unwrap_or(0),
+                obligation_status,
             });
         }
     }

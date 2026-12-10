@@ -28,6 +28,11 @@ pub const CHECKPOINT_FORMAT_VERSION: i64 = 1;
 /// role's requirements and its replacement policy allows a change (spec 11).
 pub const REBOUND_UNAVAILABLE: &str = "BINDING_NO_LONGER_HELD";
 
+/// The reason a node is not a candidate while a `suspends` edge holds a token on it, followed by the tokens.
+pub const SUSPENDED: &str = "SUSPENDED";
+/// The reason a node is not a candidate when an `excludes` edge keeps it from an outcome, followed by the edge.
+pub const EXCLUDED_BY_EDGE: &str = "EXCLUDED_BY_EDGE";
+
 #[derive(Clone, Debug)]
 pub struct DomainConfig {
     pub domain_id: String,
@@ -232,7 +237,7 @@ impl StoredInputReceipt {
 /// What the scheduler finds for one node of one instance at a frontier.
 enum NodeVerdict {
     /// Eligible, with a valid provisional binding set (spec 4, "Candidate") and the terms of its score.
-    Candidate { terms: ScoreTerms, bindings: BTreeMap<String, Vec<String>>, roles: Vec<RoleChoice> },
+    Candidate { terms: ScoreTerms, bindings: BTreeMap<String, Vec<String>>, roles: Vec<RoleChoice>, keys: Vec<String> },
     /// Not a candidate, or one that cannot be selected now: the reason code.
     Left(String),
 }
@@ -425,6 +430,29 @@ impl OmenDomain {
                         code: "UNKNOWN_REFERENCE".into(),
                         message: format!("edge {} references unknown node {} -> {}", e.id, e.source_node, e.target_node),
                     });
+                }
+                // Spec 10: the source outcome filter names an outcome of the source; a `resolves` edge names an
+                // obligation of the graph and disposes of it with its source outcome, which the obligation permits
+                // (spec 17: "Map each authored disposition to a terminal state").
+                let mut problem = |code: &str, message: String| diagnostics.push(ValidationDiagnostic { definition_id: e.id.clone(), severity: "error".into(), code: code.into(), message });
+                if let (Some(out), Some(src)) = (&e.source_outcome, g.nodes.get(&e.source_node)) {
+                    if !src.outcomes.iter().any(|o| o.id == *out) {
+                        problem("UNKNOWN_REFERENCE", format!("edge {} filters on outcome {out}, which node {} does not have", e.id, e.source_node));
+                    }
+                }
+                if e.kind == EdgeKind::Resolves {
+                    match (e.token.as_ref().map(|t| (t, g.obligations.get(t))), &e.source_outcome) {
+                        (None, _) => problem("INVALID_SCHEMA", format!("resolves edge {} names no obligation in its token", e.id)),
+                        (Some((t, None)), _) => problem("UNKNOWN_REFERENCE", format!("resolves edge {} names unknown obligation {t}", e.id)),
+                        (Some(_), None) => problem("INVALID_SCHEMA", format!("resolves edge {} disposes with its source outcome and names none", e.id)),
+                        (Some((t, Some(ob))), Some(out)) if !ob.permitted_dispositions.contains(out) => {
+                            problem("UNKNOWN_REFERENCE", format!("resolves edge {}: obligation {t} does not permit the disposition {out}", e.id))
+                        }
+                        _ => {}
+                    }
+                    if e.obligation_status.map_or(false, |st| !st.is_terminal()) {
+                        problem("INVALID_SCHEMA", format!("resolves edge {} maps its disposition to a state that does not end the obligation", e.id));
+                    }
                 }
             }
             for (oid, ob) in &g.obligations {
@@ -860,6 +888,11 @@ impl OmenDomain {
             self.emit_event(JournalEventType::RequestLateResult, inst_id, Some(&node_id), Some(occ_id), Value::map([("request_id", request_id.into()), ("status", req_status.into())]), vec![], PUBLIC_POLICY);
             return Ok(());
         }
+        // A suspended occurrence keeps the result on its request and takes it when it is resumed (spec 12: a
+        // suspended occurrence goes back to active before it resolves).
+        if self.instances[inst_id].occurrences[occ_id].status == OccurrenceStatus::Suspended {
+            return Ok(());
+        }
         let node = self.content.graphs[&graph_id].nodes[&node_id].clone();
         // Match outcomes against request_status (AT-19: detect ambiguous matching outcomes without declared order)
         let dummy_world = crate::provider::ReferenceNarrativeWorld::new(&self.cfg.world_id);
@@ -897,7 +930,178 @@ impl OmenDomain {
                 }
             }
             self.apply_effects(inst_id, occ_id, &node_id, &effects, &bindings)?;
-            self.emit_event(JournalEventType::NodeResolved, inst_id, Some(&node_id), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
+            let resolved = self.emit_event(JournalEventType::NodeResolved, inst_id, Some(&node_id), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
+            self.process_effect_edges(inst_id, occ_id, &resolved)?;
+        }
+        Ok(())
+    }
+
+    /// The effect edges from a committed outcome (spec 10: "Process effect edges once for each matching committed
+    /// source occurrence and edge ID. Record their idempotency keys."): each edge whose source is the occurrence's
+    /// node and whose outcome filter its outcome matches, once under `edge id|occurrence id`, recorded as
+    /// `edge.processed` with `cause` (the event that committed the outcome) and what it changed after it.
+    fn process_effect_edges(&mut self, iid: &str, occ_id: &str, cause: &str) -> Result<()> {
+        let (graph_id, node_id, outcome) = {
+            let inst = &self.instances[iid];
+            let occ = &inst.occurrences[occ_id];
+            (inst.graph_id.clone(), occ.node_id.clone(), occ.outcome_id.clone())
+        };
+        let edges: Vec<crate::schema::EdgeDef> = self.content.graphs[&graph_id]
+            .edges
+            .iter()
+            .filter(|e| e.kind.is_effect() && e.source_node == node_id && e.source_outcome.as_ref().map_or(true, |so| outcome.as_ref() == Some(so)))
+            .cloned()
+            .collect();
+        for e in edges {
+            let key = format!("{}|{occ_id}", e.id);
+            if !self.instances.get_mut(iid).unwrap().processed_edge_keys.insert(key) {
+                continue;
+            }
+            self.event_index.touch(iid);
+            self.revision += 1;
+            // The target's latest occurrence that committed an outcome, and the event that committed it: what a
+            // recontextualization links to.
+            let target_resolved = {
+                let inst = &self.instances[iid];
+                inst.occurrences
+                    .values()
+                    .filter(|o| o.node_id == e.target_node && o.status.is_terminal() && o.outcome_id.is_some())
+                    .max_by_key(|o| (o.selected_tick, id_number(&o.occurrence_id)))
+                    .map(|o| o.occurrence_id.clone())
+            };
+            let target_event = target_resolved.as_ref().and_then(|o| {
+                self.journal.iter().rev().find(|ev| ev.occurrence_id.as_deref() == Some(o.as_str()) && matches!(ev.event_type.as_str(), "node.resolved" | "node.expired")).map(|ev| ev.event_id.clone())
+            });
+            let mut causes = vec![cause.to_string()];
+            if e.kind == EdgeKind::Recontextualizes {
+                causes.extend(target_event.clone());
+            }
+            let payload = Value::map([
+                ("edge_id", e.id.as_str().into()),
+                ("kind", e.kind.as_str().into()),
+                ("source_occurrence_id", occ_id.into()),
+                ("target_node", e.target_node.as_str().into()),
+            ]);
+            let processed = self.emit_event(JournalEventType::EdgeProcessed, iid, Some(&e.target_node), None, payload, causes, PUBLIC_POLICY);
+            let open_targets: Vec<String> = self.instances[iid].occurrences.values().filter(|o| o.node_id == e.target_node && !o.status.is_terminal()).map(|o| o.occurrence_id.clone()).collect();
+            match e.kind {
+                EdgeKind::Escalates => {
+                    *self.instances.get_mut(iid).unwrap().urgency_adjustments.entry(e.target_node.clone()).or_insert(0) += e.urgency_delta;
+                }
+                EdgeKind::Invalidates => {
+                    for t in open_targets {
+                        let (keys, requests, visibility) = {
+                            let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(&t).unwrap();
+                            occ.transition(OccurrenceStatus::Invalidated)?;
+                            (occ.exclusion_keys.clone(), occ.request_ids.clone(), occ.visibility_policy.clone())
+                        };
+                        self.end_occurrence_holdings(&t, &keys, &requests, RequestStatus::CancelRequested);
+                        let payload = Value::map([("occurrence_id", t.as_str().into()), ("edge_id", e.id.as_str().into())]);
+                        self.emit_event(JournalEventType::NodeInvalidated, iid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], &visibility);
+                    }
+                }
+                EdgeKind::Suspends => {
+                    let token = e.token_or_target().to_string();
+                    let inst = self.instances.get_mut(iid).unwrap();
+                    inst.node_suspensions.entry(e.target_node.clone()).or_default().insert(token.clone());
+                    let mut suspended = Vec::new();
+                    for t in &open_targets {
+                        let occ = inst.occurrences.get_mut(t).unwrap();
+                        occ.suspension_tokens.insert(token.clone());
+                        if occ.status == OccurrenceStatus::Active {
+                            occ.transition(OccurrenceStatus::Suspended)?;
+                            suspended.push(t.clone());
+                        }
+                    }
+                    for t in suspended {
+                        let payload = Value::map([("occurrence_id", t.as_str().into()), ("token", token.as_str().into())]);
+                        self.emit_event(JournalEventType::NodeSuspended, iid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], PUBLIC_POLICY);
+                    }
+                }
+                EdgeKind::Resumes => {
+                    let token = e.token_or_target().to_string();
+                    let inst = self.instances.get_mut(iid).unwrap();
+                    if let Some(tokens) = inst.node_suspensions.get_mut(&e.target_node) {
+                        tokens.remove(&token);
+                        if tokens.is_empty() {
+                            inst.node_suspensions.remove(&e.target_node);
+                        }
+                    }
+                    let mut resumed = Vec::new();
+                    for t in &open_targets {
+                        let occ = inst.occurrences.get_mut(t).unwrap();
+                        occ.suspension_tokens.remove(&token);
+                        if occ.status == OccurrenceStatus::Suspended && occ.suspension_tokens.is_empty() {
+                            occ.transition(OccurrenceStatus::Active)?;
+                            resumed.push(t.clone());
+                        }
+                    }
+                    for t in resumed {
+                        let payload = Value::map([("occurrence_id", t.as_str().into()), ("token", token.as_str().into())]);
+                        self.emit_event(JournalEventType::NodeResumed, iid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], PUBLIC_POLICY);
+                        // A result that came while it was suspended is taken now.
+                        let answered = self.instances[iid].occurrences[&t]
+                            .request_ids
+                            .iter()
+                            .filter_map(|r| self.outbox.get(r))
+                            .find(|r| matches!(r.status, RequestStatus::Completed | RequestStatus::Failed))
+                            .map(|r| (r.request_id.clone(), r.status.as_str().to_string()));
+                        if let Some((request_id, status)) = answered {
+                            self.resolve_occurrence_from_request(iid, &t, &request_id, &status)?;
+                        }
+                    }
+                }
+                EdgeKind::Resolves => {
+                    // Validation holds the edge to an obligation of the graph and a source outcome it permits.
+                    let (Some(ob_def), Some(disposition)) = (e.token.clone(), e.source_outcome.clone()) else { continue };
+                    let status = e.obligation_status.unwrap_or(ObligationStatus::Fulfilled);
+                    let inst = self.instances.get_mut(iid).unwrap();
+                    let target = inst
+                        .obligations
+                        .values()
+                        .filter(|o| o.definition_id == ob_def && !o.status.is_terminal())
+                        .min_by_key(|o| (o.created_tick, id_number(&o.obligation_id)))
+                        .map(|o| o.obligation_id.clone());
+                    if let Some(ob_id) = target {
+                        let ob = inst.obligations.get_mut(&ob_id).unwrap();
+                        ob.status = status;
+                        ob.disposition = Some(disposition.clone());
+                        inst.terminal_outcome = Some(disposition.clone());
+                        let payload = Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disposition.as_str().into())]);
+                        self.emit_event(JournalEventType::ObligationDisposed, iid, None, None, payload, vec![processed.clone()], PUBLIC_POLICY);
+                    }
+                }
+                EdgeKind::Recontextualizes => {
+                    // With a token the edge makes the new interpretation itself, linked to the one the target's
+                    // occurrence established; the earlier one is kept, no longer current (spec 18: "A new
+                    // interpretation shall reference the previous assertion"). With none, the interpretation is
+                    // the source's own, and the edge records the link to the target's event.
+                    let Some(proposition) = e.token.clone() else { continue };
+                    let previous = target_resolved.as_ref().and_then(|t| {
+                        let established: Vec<String> = self
+                            .journal
+                            .iter()
+                            .filter(|ev| ev.occurrence_id.as_deref() == Some(t.as_str()) && matches!(ev.event_type.as_str(), "assertion.established" | "assertion.reinterpreted"))
+                            .filter_map(|ev| ev.payload.get("assertion_id").and_then(Value::as_str).map(str::to_string))
+                            .collect();
+                        established.into_iter().rev().find(|a| self.instances[iid].assertions.get(a).map_or(false, |r| r.active))
+                    });
+                    let aid = self.alloc_id("assertion");
+                    let tick = self.tick;
+                    let inst = self.instances.get_mut(iid).unwrap();
+                    if let Some(prev) = &previous {
+                        inst.assertions.get_mut(prev).unwrap().active = false;
+                    }
+                    inst.assertions.insert(
+                        aid.clone(),
+                        AssertionRecord { assertion_id: aid.clone(), proposition: proposition.clone(), perspective: "narrator".into(), active: true, created_tick: tick, supersedes: previous },
+                    );
+                    let mut why = vec![processed.clone()];
+                    why.extend(target_event);
+                    self.emit_event(JournalEventType::AssertionReinterpreted, iid, Some(&node_id), Some(occ_id), Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), why, PUBLIC_POLICY);
+                }
+                EdgeKind::Requires | EdgeKind::Enables | EdgeKind::Excludes => {}
+            }
         }
         Ok(())
     }
@@ -1130,7 +1334,10 @@ impl OmenDomain {
                     ("deadline_tick", deadline.map_or(Value::Null, Value::from)),
                     ("outcome", outcome.as_ref().map_or(Value::Null, |(id, _)| id.as_str().into())),
                 ]);
-                self.emit_event(JournalEventType::NodeExpired, iid, Some(&node_id), Some(oid), payload, vec![], &visibility);
+                let expired_event = self.emit_event(JournalEventType::NodeExpired, iid, Some(&node_id), Some(oid), payload, vec![], &visibility);
+                if outcome.is_some() {
+                    self.process_effect_edges(iid, oid, &expired_event)?;
+                }
             }
         }
 
@@ -1177,9 +1384,9 @@ impl OmenDomain {
                     // fixed order (spec 11; rule 3; D5).
                     let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
                     match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, point, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
-                        NodeVerdict::Candidate { terms, bindings, roles } => {
+                        NodeVerdict::Candidate { terms, bindings, roles, keys } => {
                             self.event_index.clear_reason(iid, nid);
-                            candidates.push((terms.score(), iid.clone(), nid.clone(), bindings, node.exclusion_keys.clone(), roles, terms));
+                            candidates.push((terms.score(), iid.clone(), nid.clone(), bindings, keys, roles, terms));
                         }
                         // Another occurrence holds the key: the node is eligible, and is looked at again whenever
                         // a round is, since nothing in its own instance changes when the key is released.
@@ -1442,6 +1649,13 @@ impl OmenDomain {
         if !Self::requires_met(graph, inst, nid) {
             return NodeVerdict::Left("DEPENDENCY_BLOCKED".into());
         }
+        // A node a `suspends` edge holds a token on starts nothing (spec 10).
+        if let Some(tokens) = inst.node_suspensions.get(nid).filter(|t| !t.is_empty()) {
+            return NodeVerdict::Left(format!("{SUSPENDED}: {}", tokens.iter().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(edge) = Self::excluded_by(graph, inst, nid) {
+            return NodeVerdict::Left(format!("{EXCLUDED_BY_EDGE}: {edge}"));
+        }
         // Resolve provisional bindings (AT-10, AT-12).
         let (bindings, roles) = match Self::resolve_roles(cfg, point, world, graph, inst, node) {
             Ok(resolved) => resolved,
@@ -1472,7 +1686,8 @@ impl OmenDomain {
             }
         }
         // Check shared exclusion keys (AT-09)
-        if node.exclusion_keys.iter().any(|k| reservations.contains_key(k)) {
+        let keys = Self::exclusion_keys_of(graph, &inst.instance_id, node);
+        if keys.iter().any(|k| reservations.contains_key(k)) {
             return NodeVerdict::Left(EXCLUSION_RESERVED.into());
         }
         // The reference score (spec 15.1, AT-13), with its terms.
@@ -1483,7 +1698,7 @@ impl OmenDomain {
             recurrence_penalty: (inst.node_selected_counts.get(nid).copied().unwrap_or(0) as i64) * 10,
             cost_penalty: node.cost,
         };
-        NodeVerdict::Candidate { terms, bindings, roles }
+        NodeVerdict::Candidate { terms, bindings, roles, keys }
     }
 
     fn evaluate_immediate_outcomes(
@@ -1525,7 +1740,8 @@ impl OmenDomain {
                 }
             }
             self.apply_effects(iid, occ_id, nid, &effects, bindings)?;
-            self.emit_event(JournalEventType::NodeResolved, iid, Some(nid), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
+            let resolved = self.emit_event(JournalEventType::NodeResolved, iid, Some(nid), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
+            self.process_effect_edges(iid, occ_id, &resolved)?;
         }
         Ok(())
     }
@@ -2008,9 +2224,17 @@ impl OmenDomain {
         };
         let mut reason = "evaluated".to_string();
         let mut exclusion_owners = Vec::new();
+        let suspended = inst.node_suspensions.get(node_id).filter(|t| !t.is_empty());
+        let excluded = Self::excluded_by(graph, inst, node_id);
         if dependency_blocked {
             status = CandidateStatus::Blocked;
             reason = "DEPENDENCY_BLOCKED".to_string();
+        } else if let Some(tokens) = suspended {
+            status = CandidateStatus::Blocked;
+            reason = format!("{SUSPENDED}: {}", tokens.iter().cloned().collect::<Vec<_>>().join(", "));
+        } else if let Some(edge) = excluded {
+            status = CandidateStatus::Blocked;
+            reason = format!("{EXCLUDED_BY_EDGE}: {edge}");
         } else if status == CandidateStatus::Eligible {
             let forbidding = graph
                 .constraints
@@ -2021,7 +2245,7 @@ impl OmenDomain {
                 status = CandidateStatus::Blocked;
                 reason = constraint.reason_code.clone();
             } else {
-                exclusion_owners = node.exclusion_keys.iter().filter_map(|k| self.reservations.get(k).map(|owner| (k.clone(), owner.clone()))).collect();
+                exclusion_owners = Self::exclusion_keys_of(graph, instance_id, node).into_iter().filter_map(|k| self.reservations.get(&k).map(|owner| (k.clone(), owner.clone()))).collect();
                 if !exclusion_owners.is_empty() {
                     status = CandidateStatus::Deferred;
                     reason = EXCLUSION_RESERVED.to_string();
@@ -2031,15 +2255,50 @@ impl OmenDomain {
         Ok(CandidateExplanation { instance_id: instance_id.into(), node_id: node_id.into(), status, eval, reason, bindings, roles, exclusion_owners })
     }
 
-    /// Whether every `requires` edge into the node has its source resolved, with the outcome the edge names (AT-08).
+    /// The dependency edges into the node, evaluated as conditions (spec 10; AT-08): every `requires` edge has its
+    /// source resolved with the outcome the edge names, and every activation gate the node's `enables` edges name
+    /// (an edge's token, or the node) has at least one of its edges' sources committed with the outcome it names.
     fn requires_met(graph: &GraphDef, inst: &GraphInstance, node_id: &str) -> bool {
-        graph.edges.iter().filter(|e| e.target_node == node_id && e.kind == EdgeKind::Requires).all(|e| {
+        let achieved = |e: &crate::schema::EdgeDef, resolved_only: bool| {
             inst.occurrences.values().any(|o| {
                 o.node_id == e.source_node
-                    && o.status == OccurrenceStatus::Resolved
+                    && (if resolved_only { o.status == OccurrenceStatus::Resolved } else { o.status.is_terminal() && o.outcome_id.is_some() })
                     && e.source_outcome.as_ref().map_or(true, |so| o.outcome_id.as_deref() == Some(so.as_str()))
             })
-        })
+        };
+        let requires = graph.edges.iter().filter(|e| e.target_node == node_id && e.kind == EdgeKind::Requires).all(|e| achieved(e, true));
+        let mut gates: BTreeMap<&str, bool> = BTreeMap::new();
+        for e in graph.edges.iter().filter(|e| e.target_node == node_id && e.kind == EdgeKind::Enables) {
+            *gates.entry(e.token_or_target()).or_insert(false) |= achieved(e, false);
+        }
+        requires && gates.values().all(|open| *open)
+    }
+
+    /// The first `excludes` edge that keeps the node from an outcome now (spec 10: "Source and target cannot both
+    /// achieve specified outcomes within the same scope"): one into the node whose source has achieved the outcome
+    /// the edge names (any outcome, when it names none). While neither has, the edge's key keeps the two from running
+    /// at once (`exclusion_keys_of`). Content that excludes both ways writes an edge each way.
+    fn excluded_by<'g>(graph: &'g GraphDef, inst: &GraphInstance, node_id: &str) -> Option<&'g str> {
+        graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Excludes && e.target_node == node_id)
+            .find(|e| {
+                inst.occurrences.values().any(|o| {
+                    o.node_id == e.source_node && o.status.is_terminal() && o.outcome_id.is_some() && e.source_outcome.as_ref().map_or(true, |out| o.outcome_id.as_ref() == Some(out))
+                })
+            })
+            .map(|e| e.id.as_str())
+    }
+
+    /// The exclusion keys an occurrence of the node reserves (spec 10, 15.2 step 6): the node's own, and one for each
+    /// `excludes` edge it is an end of, in the instance ("Reserve the exclusion key before execution").
+    fn exclusion_keys_of(graph: &GraphDef, inst_id: &str, node: &NodeDef) -> Vec<String> {
+        let mut keys = node.exclusion_keys.clone();
+        for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Excludes && (e.source_node == node.id || e.target_node == node.id)) {
+            keys.push(format!("edge:{inst_id}:{}", e.id));
+        }
+        keys
     }
 
     pub fn explain_selection(&self, occurrence_id: &str) -> Option<&SelectionExplanation> {

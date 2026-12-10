@@ -247,8 +247,42 @@ pub struct EdgeDef {
     pub target_node: String,
     pub source_outcome: Option<String>,
     pub kind: EdgeKind,
+    /// What the edge names: the activation gate of `enables`, the suspension token of `suspends` and `resumes` (the
+    /// target node's id when none), the obligation of `resolves`, the new proposition of `recontextualizes`.
     pub token: Option<String>,
     pub urgency_delta: i64,
+    /// For `resolves`: the terminal state the disposition maps to (spec 17), `fulfilled` when none.
+    pub obligation_status: Option<ObligationStatus>,
+}
+
+impl EdgeKind {
+    /// Whether the edge acts when a matching source outcome commits (spec 10: "Process effect edges once for each
+    /// matching committed source occurrence"), as opposed to a dependency or an exclusion evaluated as a condition.
+    pub fn is_effect(self) -> bool {
+        matches!(self, EdgeKind::Invalidates | EdgeKind::Suspends | EdgeKind::Resumes | EdgeKind::Escalates | EdgeKind::Resolves | EdgeKind::Recontextualizes)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeKind::Requires => "requires",
+            EdgeKind::Enables => "enables",
+            EdgeKind::Excludes => "excludes",
+            EdgeKind::Invalidates => "invalidates",
+            EdgeKind::Suspends => "suspends",
+            EdgeKind::Resumes => "resumes",
+            EdgeKind::Escalates => "escalates",
+            EdgeKind::Resolves => "resolves",
+            EdgeKind::Recontextualizes => "recontextualizes",
+        }
+    }
+}
+
+impl EdgeDef {
+    /// The suspension token of a `suspends` or `resumes` edge, or the gate of an `enables` edge: its token, or the
+    /// target node's id.
+    pub fn token_or_target(&self) -> &str {
+        self.token.as_deref().unwrap_or(&self.target_node)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
