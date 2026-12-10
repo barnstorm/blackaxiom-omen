@@ -597,6 +597,11 @@ impl OmenDomain {
         causes: Vec<String>,
         visibility: &str,
     ) -> String {
+        // A record about a node's work is as visible as the node (spec 8 "visibility_policy"; AT-31): one written as
+        // public takes the policy of the occurrence it names, of the source occurrence or the obligation its payload
+        // names, or of its node.
+        let visibility = if visibility == PUBLIC_POLICY { self.visibility_of(instance_id, node_id, occurrence_id, &payload) } else { visibility.to_string() };
+        let visibility = visibility.as_str();
         let seq = self.next_event_seq;
         self.next_event_seq += 1;
         let eid = format!("cng:event:{seq}");
@@ -2447,8 +2452,104 @@ impl OmenDomain {
         keys
     }
 
+    /// The policy a journal record about this work is written under (AT-31): the first restricted one of the
+    /// occurrence it names, the source occurrence or the obligation's opening occurrence its payload names, and its
+    /// node; public when all are.
+    fn visibility_of(&self, instance_id: &str, node_id: Option<&str>, occurrence_id: Option<&str>, payload: &Value) -> String {
+        let Some(inst) = self.instances.get(instance_id) else { return PUBLIC_POLICY.into() };
+        let of_occ = |o: &str| inst.occurrences.get(o).map(|o| o.visibility_policy.clone());
+        let named = |k: &str| payload.get(k).and_then(Value::as_str);
+        let candidates = [
+            occurrence_id.and_then(of_occ),
+            named("source_occurrence_id").and_then(of_occ),
+            named("obligation_id").and_then(|ob| inst.obligations.get(ob)).and_then(|ob| of_occ(&ob.opening_occurrence_id)),
+            node_id.and_then(|n| self.content.graphs.get(&inst.graph_id)?.nodes.get(n)).map(|n| n.visibility_policy.clone()),
+        ];
+        candidates.into_iter().flatten().find(|v| v != PUBLIC_POLICY).unwrap_or_else(|| PUBLIC_POLICY.into())
+    }
+
+    /// What an observer may see of the domain (spec 8 "visibility_policy | Observer and audience access controls";
+    /// AT-31): each instance with the occurrences of nodes whose visibility the observer may read, the bindings,
+    /// requests, reservations, obligations, assertions and disclosures that came of them, and nothing of the rest;
+    /// no internal counters, receipts or copies of world events (the world answers for those under its own policy).
+    pub fn observer_view(&self, observer: &Observer) -> Value {
+        let journal_visibility: BTreeMap<&str, &str> = self
+            .journal
+            .iter()
+            .filter(|e| matches!(e.event_type.as_str(), "assertion.established" | "assertion.reinterpreted"))
+            .filter_map(|e| e.payload.get("assertion_id").and_then(Value::as_str).map(|a| (a, e.visibility.as_str())))
+            .collect();
+        let mut visible_occurrences = BTreeSet::new();
+        let mut instances = BTreeMap::new();
+        for (iid, inst) in &self.instances {
+            let occurrences: Vec<&Occurrence> = inst.occurrences.values().filter(|o| observer.may_read(&o.visibility_policy)).collect();
+            visible_occurrences.extend(occurrences.iter().map(|o| o.occurrence_id.clone()));
+            let hidden_roles: BTreeSet<&String> = inst.occurrences.values().filter(|o| !observer.may_read(&o.visibility_policy)).flat_map(|o| o.bindings.keys()).collect();
+            let shown_roles: BTreeSet<&String> = occurrences.iter().flat_map(|o| o.bindings.keys()).collect();
+            let bindings = inst.bindings.iter().filter(|(r, _)| !hidden_roles.contains(r) || shown_roles.contains(r)).map(|(r, b)| (r.clone(), b.to_value())).collect();
+            let shown = |o: &str| occurrences.iter().any(|x| x.occurrence_id == o);
+            let obligations = inst.obligations.values().filter(|ob| shown(&ob.opening_occurrence_id)).map(|ob| ob.to_value()).collect();
+            let assertions = inst
+                .assertions
+                .values()
+                .filter(|a| journal_visibility.get(a.assertion_id.as_str()).map_or(false, |v| observer.may_read(v)))
+                .map(|a| a.to_value())
+                .collect();
+            let disclosures = inst.disclosures.iter().filter(|d| self.outbox.get(&d.request_id).map_or(false, |r| shown(&r.occurrence_id))).map(|d| d.to_value()).collect();
+            instances.insert(
+                iid.clone(),
+                Value::map([
+                    ("id", iid.as_str().into()),
+                    ("graph_id", inst.graph_id.as_str().into()),
+                    ("status", inst.status.as_str().into()),
+                    ("context", Value::Map(inst.context.clone())),
+                    ("bindings", Value::Map(bindings)),
+                    ("occurrences", Value::List(occurrences.iter().map(|o| o.to_value()).collect())),
+                    ("obligations", Value::List(obligations)),
+                    ("assertions", Value::List(assertions)),
+                    ("disclosures", Value::List(disclosures)),
+                ]),
+            );
+        }
+        let outbox = self.outbox.iter().filter(|(_, r)| visible_occurrences.contains(&r.occurrence_id)).map(|(id, r)| (id.clone(), r.to_value())).collect();
+        let reservations = self.reservations.iter().filter(|(_, o)| visible_occurrences.contains(*o)).map(|(k, o)| (k.clone(), o.as_str().into())).collect();
+        Value::map([
+            ("domain_id", self.cfg.domain_id.as_str().into()),
+            ("world_id", self.cfg.world_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("revision", (self.revision as i64).into()),
+            ("observer", observer.id.as_str().into()),
+            ("instances", Value::Map(instances)),
+            ("outbox", Value::Map(outbox)),
+            ("reservations", Value::Map(reservations)),
+        ])
+    }
+
     pub fn explain_selection(&self, occurrence_id: &str) -> Option<&SelectionExplanation> {
         self.selection_traces.get(occurrence_id)
+    }
+
+    /// The selection trace, for an observer: none for an occurrence of a node whose visibility the observer may not
+    /// read (AT-31).
+    pub fn explain_selection_as(&self, occurrence_id: &str, observer: &Observer) -> Option<&SelectionExplanation> {
+        let visible = self.instances.values().filter_map(|i| i.occurrences.get(occurrence_id)).any(|o| observer.may_read(&o.visibility_policy));
+        self.selection_traces.get(occurrence_id).filter(|_| visible)
+    }
+
+    /// The candidate explanation, for an observer (AT-31): refused as NOT_AUTHORISED for a node whose visibility the
+    /// observer may not read. The trace reads the world through `world`, which shows what the observer may see of it
+    /// (a `ProviderView` carries its observer).
+    pub fn explain_candidate_as(&self, instance_id: &str, node_id: &str, world: &dyn WorldView, observer: &Observer) -> Result<CandidateExplanation> {
+        let visibility = self
+            .instances
+            .get(instance_id)
+            .and_then(|i| self.content.graphs.get(&i.graph_id))
+            .and_then(|g| g.nodes.get(node_id))
+            .map(|n| n.visibility_policy.as_str());
+        if let Some(v) = visibility.filter(|v| !observer.may_read(v)) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observer {} may not read {v}", observer.id)));
+        }
+        self.explain_candidate(instance_id, node_id, world)
     }
 
     pub fn activation_trace(&self) -> &[ActivationDecision] {
@@ -3356,14 +3457,17 @@ impl nexus::Provider for OmenDomain {
         })
     }
 
-    fn query_at(&self, frontier: Option<&nexus::Frontier>, _query: &Value, _observer: &Observer) -> Result<nexus::provider::ProjectionPage> {
+    /// The domain's state as the observer may see it: all of it for an unrestricted observer, else the observer's
+    /// projection (`observer_view`, AT-31).
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, _query: &Value, observer: &Observer) -> Result<nexus::provider::ProjectionPage> {
         let f = self.get_frontier("omen")?;
         if let Some(req_f) = frontier {
             if *req_f != f {
                 return Err(NexusError::new(ErrorCode::StaleCursor, "historical frontier unavailable"));
             }
         }
-        Ok(nexus::provider::ProjectionPage { frontier: f, items: vec![self.canonical_state()] })
+        let state = if observer.unrestricted { self.canonical_state() } else { self.observer_view(observer) };
+        Ok(nexus::provider::ProjectionPage { frontier: f, items: vec![state] })
     }
 
     /// The narrative journal (NEXUS §10), read through the contract (NEXUS §8).
