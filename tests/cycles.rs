@@ -1,4 +1,4 @@
-//! A zero-time reaction chain that returns to an equivalent semantic state is detected and suspended (spec 21:
+//! A zero-time reaction chain that returns to an equivalent semantic state is detected and suspended (spec 19.2:
 //! "Detect repeated equivalent semantic states in a zero-time reaction chain. Suspend the offending chain and record
 //! a cycle diagnostic. Intentional recurrence shall require a changed repeat key, a new trigger, or a later tick.";
 //! AT-34).

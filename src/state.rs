@@ -364,7 +364,7 @@ pub struct GraphInstance {
 }
 
 impl GraphInstance {
-    /// What the story of this instance is, without how often or when it got there (spec 21, AT-34): its status,
+    /// What the story of this instance is, without how often or when it got there (spec 19.2, AT-34): its status,
     /// bindings, gates, active assertions, obligations by definition and status, suspension tokens, consumed events,
     /// disclosures, the repeat keys it has selected and the nodes it has in flight. Two moments with the same
     /// semantic state are equivalent; counters, ids and ticks are not part of it.

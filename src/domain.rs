@@ -1481,7 +1481,7 @@ impl OmenDomain {
             if selected_count >= max_sel {
                 break;
             }
-            // Spec 21: "Detect repeated equivalent semantic states in a zero-time reaction chain. Suspend the
+            // Spec 19.2: "Detect repeated equivalent semantic states in a zero-time reaction chain. Suspend the
             // offending chain and record a cycle diagnostic." An instance the last round selected in is looked at;
             // one whose semantic state is one it was in earlier in this epoch, at this tick, is suspended. A changed
             // repeat key or a new trigger is a different state; a later tick is a later epoch.
