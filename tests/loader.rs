@@ -260,3 +260,44 @@ fn replacement_allowed_loaded_from_data_decides_whether_a_role_may_be_given_to_a
     assert_eq!(b.replacement_history, vec![(vec!["p:1".to_string()], vec!["p:2".to_string()], "abdication".to_string(), 0)]);
     assert_eq!(pack(&graph(r#", "replacement_allowed": 0"#)).unwrap_err().code, ErrorCode::InvalidSchema);
 }
+
+/// SC-01.T3 (spec 11: "A role definition shall specify ... minimum and maximum cardinality"; 25.1 step 3: "Validate
+/// ... role cardinality"): an inherited role takes every entity its source role bound, so a source that may bind more
+/// entities than the inherited role allows, or fewer than it needs, is reported at the inherited role's definition
+/// and the pack is refused, instead of passing validation and failing at run time on invariant 7.
+#[test]
+fn an_inherited_role_whose_source_may_bind_outside_its_cardinality_is_reported_at_validation() {
+    let graph = |source: (i64, i64), inherited: (i64, i64)| {
+        format!(
+            r#"{{"roles": [
+                {{"id": "t:crowd", "entity_type": "person", "mode": "collective", "min_cardinality": {}, "max_cardinality": {}}},
+                {{"id": "t:speaker", "entity_type": "person", "mode": "inherited", "from_node": "t:gather", "from_role": "t:crowd",
+                  "min_cardinality": {}, "max_cardinality": {}}}],
+             "nodes": [{{"id": "t:gather", "roles": ["t:crowd"], "outcomes": [{{"id": "done", "when": {{"op": "lit", "value": "true"}}}}]}},
+                       {{"id": "t:speak", "roles": ["t:speaker"], "outcomes": [{{"id": "done", "when": {{"op": "lit", "value": "true"}}}}]}}],
+             "completion_condition": {{"op": "lit", "value": "false"}}}}"#,
+            source.0, source.1, inherited.0, inherited.1
+        )
+    };
+    let w = world(&[("p:1", true), ("p:2", true)]);
+    // The source may bind two; the inherited role takes one: reported at the inherited role, and refused.
+    for (source, inherited) in [((1, 2), (1, 1)), ((1, 1), (2, 2))] {
+        let p = pack(&graph(source, inherited)).unwrap();
+        let report = OmenDomain::validate_content(&p);
+        let d = report.diagnostics.iter().find(|d| d.definition_id == "t:speaker").unwrap_or_else(|| panic!("{source:?} into {inherited:?}: no diagnostic at t:speaker: {:?}", report.diagnostics));
+        assert_eq!((d.severity.as_str(), d.code.as_str()), ("error", "INVALID_SCHEMA"), "{d:?}");
+        assert!(d.message.contains("t:crowd") && d.message.contains(&format!("{}..{}", source.0, source.1)), "{d:?}");
+        assert!(!report.valid);
+        let err = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p, &w.capabilities()).err().expect("an invalid pack is refused");
+        assert_eq!(err.code, ErrorCode::InvalidSchema);
+    }
+    // A source that always binds within the inherited role's cardinality is valid, and the inherited role takes
+    // what it bound at run time.
+    let p = pack(&graph((2, 2), (1, 2))).unwrap();
+    assert!(OmenDomain::validate_content(&p).diagnostics.iter().all(|d| d.definition_id != "t:speaker"));
+    let mut dom = domain(p, &w);
+    let inst = start(&mut dom);
+    dom.process_epoch(&w, 10).unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(bound(&dom, &inst, "t:speak", "t:speaker"), Some(vec!["p:1".to_string(), "p:2".to_string()]));
+}

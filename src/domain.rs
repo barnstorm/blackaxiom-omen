@@ -424,8 +424,20 @@ impl OmenDomain {
                     if !g.nodes.contains_key(from_node) {
                         unknown(format!("role {rid} inherits from unknown node {from_node}"));
                     }
-                    if !g.roles.contains_key(from_role) {
-                        unknown(format!("role {rid} inherits unknown role {from_role}"));
+                    match g.roles.get(from_role) {
+                        None => unknown(format!("role {rid} inherits unknown role {from_role}")),
+                        // The inherited role takes every entity its source bound (spec 11; 25.1 step 3): a source that
+                        // may bind more than it allows, or fewer than it needs, would break it at run time.
+                        Some(src) if src.max_cardinality > role.max_cardinality || src.min_cardinality < role.min_cardinality => diagnostics.push(ValidationDiagnostic {
+                            definition_id: rid.clone(),
+                            severity: "error".into(),
+                            code: "INVALID_SCHEMA".into(),
+                            message: format!(
+                                "role {rid} takes {}..{} entities and inherits role {from_role}, which binds {}..{}",
+                                role.min_cardinality, role.max_cardinality, src.min_cardinality, src.max_cardinality
+                            ),
+                        }),
+                        Some(_) => {}
                     }
                 }
                 if role.max_cardinality == 0 || role.min_cardinality > role.max_cardinality {
