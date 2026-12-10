@@ -27,6 +27,8 @@ pub const CHECKPOINT_FORMAT_VERSION: i64 = 1;
 /// The cause recorded when the scheduler binds a role again because the entity bound to it no longer meets the
 /// role's requirements and its replacement policy allows a change (spec 11).
 pub const REBOUND_UNAVAILABLE: &str = "BINDING_NO_LONGER_HELD";
+/// The reason a candidate whose binding search the limit cut short is deferred (spec 11, 22.2; AT-12).
+pub const BINDING_SEARCH_LIMIT: &str = "BINDING_SEARCH_LIMIT";
 
 /// The reason a node is not a candidate while a `suspends` edge holds a token on it, followed by the tokens.
 pub const SUSPENDED: &str = "SUSPENDED";
@@ -103,6 +105,9 @@ pub struct CandidateExplanation {
     /// For a deferred candidate, the exclusion keys of the node that are held, each with the occurrence that
     /// holds it (spec 24.1: "exclusion owners").
     pub exclusion_owners: Vec<(String, String)>,
+    /// Whether the binding search was complete. A search the limit cut short reports `BINDING_SEARCH_LIMIT` with
+    /// status unknown: it has not shown that no one can fill the roles (spec 11, AT-12).
+    pub search_complete: bool,
 }
 
 /// The terms of a candidate's score, by the names of spec 15.1 ("Record the term values for each ranked
@@ -1783,6 +1788,7 @@ impl OmenDomain {
         // Resolve provisional bindings (AT-10, AT-12).
         let (bindings, roles) = match Self::resolve_roles(cfg, point, world, graph, inst, node) {
             Ok(resolved) => resolved,
+            Err(e) if e.message == BINDING_SEARCH_LIMIT => return NodeVerdict::Left(BINDING_SEARCH_LIMIT.into()),
             Err(e) => return NodeVerdict::Left(format!("BINDING_UNAVAILABLE: {}", e.message)),
         };
         if !Self::repeat_allows_at(tick, inst, node, Some(&bindings)) {
@@ -2205,7 +2211,7 @@ impl OmenDomain {
                     for c in cands {
                         checks += 1;
                         if checks > cfg.max_binding_search {
-                            return Err(NexusError::new(ErrorCode::WorkLimitReached, "BINDING_SEARCH_LIMIT"));
+                            return Err(NexusError::new(ErrorCode::WorkLimitReached, BINDING_SEARCH_LIMIT));
                         }
                         // Each filter in turn, as before: distinctness, availability, the required fact. The first to
                         // fail is the reason; an entity that passes them all is a candidate. (A regression in bee71b7
@@ -2336,6 +2342,7 @@ impl OmenDomain {
             bindings: BTreeMap::new(),
             roles: Vec::new(),
             exclusion_owners: Vec::new(),
+            search_complete: true,
         };
         if !self.repeat_allows(inst, node, None) {
             return Ok(empty(CandidateStatus::Exhausted, TriBool::False, "repeat limit or cooldown"));
@@ -2348,6 +2355,7 @@ impl OmenDomain {
         let (bindings, roles) = match Self::resolve_roles(&self.cfg, None, world, graph, inst, node) {
             Ok(b) => b,
             Err(_) if dependency_blocked => return Ok(blocked_by_dependency()),
+            Err(e) if e.message == BINDING_SEARCH_LIMIT => return Ok(CandidateExplanation { search_complete: false, ..empty(CandidateStatus::Unknown, TriBool::Unknown, BINDING_SEARCH_LIMIT) }),
             Err(e) => return Ok(empty(CandidateStatus::Unavailable, TriBool::Unknown, &e.message)),
         };
         // A limit per binding is the limit of whoever would fill the role now.
@@ -2390,7 +2398,7 @@ impl OmenDomain {
                 }
             }
         }
-        Ok(CandidateExplanation { instance_id: instance_id.into(), node_id: node_id.into(), status, eval, reason, bindings, roles, exclusion_owners })
+        Ok(CandidateExplanation { instance_id: instance_id.into(), node_id: node_id.into(), status, eval, reason, bindings, roles, exclusion_owners, search_complete: true })
     }
 
     /// The dependency edges into the node, evaluated as conditions (spec 10; AT-08): every `requires` edge has its
