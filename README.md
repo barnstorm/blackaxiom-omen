@@ -235,7 +235,7 @@ the instances.
   `$event_id`, or a payload field by name. Context roles are bound from it.
 - A firing is refused, in this order, when: the event already started an instance for this trigger
   (`DUPLICATE_EVENT`); the `condition` is not true (`ELIGIBILITY_FALSE`, `ELIGIBILITY_UNKNOWN`); a context role
-  has no entity in the context, or its entity is of the wrong entity type, unavailable, lacks the role's required
+  has no entity in the context, or its entity is one the world says is not of the role's type, unavailable, lacks the role's required
   fact or is not distinct from another role's (`ROLE_CONSTRAINT: ..`); the trigger has started `max_instances` for this `dedup_key`
   (`TRIGGER_REPEAT_EXHAUSTED`); its last start for the key was less than `cooldown_ticks` ago
   (`TRIGGER_COOLDOWN`); or the epoch's budget is spent (`BUDGET_EXHAUSTED`).

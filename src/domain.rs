@@ -4127,13 +4127,14 @@ pub const FAILURE_POLICY_TOKEN: &str = "failure_policy";
 
 /// The number of a domain id (`occurrence:12` is 12), for the order in which ids were allocated.
 
-/// Why `entity` may not fill `role` for its type (spec 11: "A role definition shall specify entity type"; 11.1 step 4),
-/// or `None` when it is of the role's type. A world that cannot say does not establish the type (spec 9.1).
+/// Why `entity` may not fill `role` for its type (spec 11: "A role definition shall specify entity type"; 11.1 step 4):
+/// the world says it is not of the role's type. A world that cannot say refuses nothing on the type: a world need not
+/// answer for types (rule 1), and what it cannot establish is left to the role's availability and the node's
+/// eligibility, where an unknown authorizes nothing (spec 9.1).
 fn wrong_entity_type(world: &dyn WorldView, role: &crate::schema::RoleDef, entity: &str) -> Option<String> {
     match world.entity_is_of_type(entity, &role.entity_type) {
-        Some(true) => None,
         Some(false) => Some(format!("is of the wrong entity type; the role takes {}", role.entity_type)),
-        None => Some(format!("has an entity type the world cannot give; the role takes {}", role.entity_type)),
+        Some(true) | None => None,
     }
 }
 

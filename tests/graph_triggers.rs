@@ -727,3 +727,60 @@ fn the_activation_trace_survives_a_checkpoint() {
     assert_eq!(restored.activation_trace(), dom.activation_trace());
     assert_eq!(restored.activation_trace().len(), 5);
 }
+
+/// A world that answers every question of the reference world except the entities of a type, which it does not list
+/// (a host's own world need not answer for types; AGENTS.md rule 1). `listed` stands for a world that lists some.
+struct TypesUnlisted {
+    inner: ReferenceNarrativeWorld,
+    listed: BTreeMap<String, Vec<String>>,
+}
+
+impl omen::WorldView for TypesUnlisted {
+    fn world_id(&self) -> &str { self.inner.world_id() }
+    fn tick(&self) -> nexus::Tick { self.inner.tick() }
+    fn revision(&self) -> u64 { self.inner.revision() }
+    fn cursor(&self) -> u64 { self.inner.cursor() }
+    fn capabilities(&self) -> std::collections::BTreeSet<String> { self.inner.capabilities() }
+    fn entity_available(&self, entity_id: &str) -> Option<bool> { self.inner.entity_available(entity_id) }
+    fn entity_attr(&self, entity_id: &str, key: &str) -> Option<Value> { self.inner.entity_attr(entity_id, key) }
+    fn entities_of_type(&self, entity_type: &str) -> Vec<String> { self.listed.get(entity_type).cloned().unwrap_or_default() }
+    fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64> { self.inner.relationship(src, dst, dimension) }
+    fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool> { self.inner.observer_knows(observer_id, fact_id) }
+    fn fact(&self, key: &str) -> Option<Value> { self.inner.fact(key) }
+    fn events_since(&self, after_cursor: u64) -> Vec<nexus::Event> { self.inner.events_since(after_cursor) }
+}
+
+/// OM-01.T1 with a world that does not say an entity's type (spec 9.1: an unknown authorizes nothing by itself; rule
+/// 1: the world slot may be the game's own code). A world that lists no entity of the role's type does not establish
+/// that the entity is of another, so the type refuses nothing and the role binds on what the world does answer, its
+/// availability; a world that lists entities of the type and leaves this one out says it is not of the type.
+#[test]
+fn a_world_that_does_not_list_the_type_refuses_nothing_on_it_and_one_that_lists_others_does() {
+    let mut context_map = BTreeMap::new();
+    context_map.insert("suspect".to_string(), "$subject".to_string());
+    context_map.insert("place".to_string(), "location".to_string());
+    let trigger = GraphTrigger { id: "trigger:theft".into(), event_type: Some("example:theft_committed".into()), condition: None, context_map, max_instances: None, cooldown_ticks: 0, dedup_key: vec!["suspect".into()], priority: 0 };
+    let mut pack = ContentPack::new("example:unlisted", "1");
+    pack.add_graph(inquiry_template_with_trigger(trigger));
+    let mut inner = ReferenceNarrativeWorld::new("world:unlisted");
+    inner.add_entity("person:alice", "person", true);
+    inner.add_entity("person:bob", "person", true);
+    inner.add_entity("loc:market", "location", true);
+    inner.advance_tick(1);
+    inner.emit_event_with("example:theft_committed", None, vec!["person:alice".into()], Value::map([("location", "loc:market".into())]));
+    let caps = inner.capabilities.clone();
+
+    let world = TypesUnlisted { inner: inner.clone(), listed: BTreeMap::new() };
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:unlisted", "world:unlisted", 1), pack.clone(), &caps).unwrap();
+    let r = dom.process_epoch(&world, 16).unwrap();
+    assert_eq!((dom.instances.len(), r.occurrences_selected), (1, 1), "{:?}", dom.activation_trace());
+    let inst = dom.instances.values().next().unwrap();
+    assert_eq!(inst.bindings["example:suspect"].entities, vec!["person:alice".to_string()]);
+
+    let listed = BTreeMap::from([("person".to_string(), vec!["person:bob".to_string()]), ("location".to_string(), vec!["loc:market".to_string()])]);
+    let world = TypesUnlisted { inner, listed };
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:unlisted", "world:unlisted", 1), pack, &caps).unwrap();
+    dom.process_epoch(&world, 16).unwrap();
+    assert!(dom.instances.is_empty());
+    assert_eq!(dom.activation_trace().last().unwrap().reason, "ROLE_CONSTRAINT: context role example:suspect entity person:alice is of the wrong entity type; the role takes person");
+}

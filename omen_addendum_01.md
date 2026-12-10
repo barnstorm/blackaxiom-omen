@@ -111,9 +111,11 @@ makes the content invalid.
 
 ## 8. Role entity types (11, 11.1)
 
-A fixed or context role binds only an entity the world says is of the role's `entity_type`; an entity whose type the
-world cannot give is not bound (spec 9.1). `WorldView::entity_is_of_type` asks it, answered by default from
-`entities_of_type`. An inherited role whose source role may bind outside its own cardinality is a validation error at
+A fixed or context role does not bind an entity the world says is not of the role's `entity_type`.
+`WorldView::entity_is_of_type` asks it, answered by default from `entities_of_type`: listed, the entity is of the type;
+left out while others are listed, it is not; with none listed the world does not say, and the type refuses nothing (a
+world need not answer for types, rule 1; what it cannot establish is left to availability and eligibility, where an
+unknown authorizes nothing, spec 9.1). An inherited role whose source role may bind outside its own cardinality is a validation error at
 the inherited role (25.1 step 3).
 
 ## 9. Traces in the checkpoint (23, 27.1)

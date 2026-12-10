@@ -25,9 +25,16 @@ pub trait WorldView {
     fn entities_of_type(&self, entity_type: &str) -> Vec<String>;
     /// Whether the entity is of the type (spec 11: "A role definition shall specify entity type"; 11.1 step 4: "Apply
     /// type, availability, and eligibility predicates"). `None` when the world cannot say. The default asks for the
-    /// entities of the type; a world that knows an entity's type answers it directly.
+    /// entities of the type: listed, it is of the type; not listed among others that are, it is not; with none
+    /// listed the world does not say (it may keep no entity of the type, or not answer for types at all). A world that
+    /// knows an entity's type answers it directly.
     fn entity_is_of_type(&self, entity_id: &str, entity_type: &str) -> Option<bool> {
-        Some(self.entities_of_type(entity_type).iter().any(|e| e == entity_id))
+        let listed = self.entities_of_type(entity_type);
+        if listed.is_empty() {
+            None
+        } else {
+            Some(listed.iter().any(|e| e == entity_id))
+        }
     }
     fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64>;
     fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool>;
