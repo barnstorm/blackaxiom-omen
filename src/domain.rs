@@ -7,7 +7,7 @@ use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBo
 use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
-    ContentPack, ControlPolicy, EdgeKind, GraphDef, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
+    ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
@@ -373,6 +373,16 @@ impl OmenDomain {
                             severity: "error".into(),
                             code: "UNKNOWN_REFERENCE".into(),
                             message: format!("node {nid}: its timeout commits outcome {out}, which the node does not have"),
+                        });
+                    }
+                }
+                if let FailurePolicy::Resolve { outcome } = &node.failure_policy {
+                    if !node.outcomes.iter().any(|o| o.id == *outcome) {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: nid.clone(),
+                            severity: "error".into(),
+                            code: "UNKNOWN_REFERENCE".into(),
+                            message: format!("node {nid}: its failure policy commits outcome {outcome}, which the node does not have"),
                         });
                     }
                 }
@@ -859,6 +869,7 @@ impl OmenDomain {
                 correlation_id: inst_id.into(),
                 status: RequestStatus::Pending,
                 result_payload: Value::Null,
+                attempt: 1,
             },
         );
     }
@@ -923,9 +934,14 @@ impl OmenDomain {
             if matched.iter().all(|o| o.order.is_some()) {
                 matched.sort_by_key(|o| o.order.unwrap());
             } else {
-                // AT-19: Ambiguous outcome collision suspends resolution without committing an arbitrary result
-                self.emit_event(JournalEventType::OutcomeAmbiguous, inst_id, Some(&node_id), Some(occ_id), Value::map([("code", "AMBIGUOUS_OUTCOME".into())]), vec![], PUBLIC_POLICY);
-                return Err(NexusError::new(ErrorCode::InvalidTransition, "AMBIGUOUS_OUTCOME: multiple outcomes matched without declared order"));
+                // AT-19: the result is kept on its request and resolution is suspended, no outcome committed (spec
+                // 16.1: "If several conditions match without a declared order, emit AMBIGUOUS_OUTCOME and suspend
+                // resolution"). The occurrence holds its own token, so no edge's resume takes it up again.
+                let occ = self.instances.get_mut(inst_id).unwrap().occurrences.get_mut(occ_id).unwrap();
+                occ.transition(OccurrenceStatus::Suspended)?;
+                occ.suspension_tokens.insert(AMBIGUOUS_OUTCOME.into());
+                self.emit_event(JournalEventType::OutcomeAmbiguous, inst_id, Some(&node_id), Some(occ_id), Value::map([("code", AMBIGUOUS_OUTCOME.into())]), vec![], PUBLIC_POLICY);
+                return Ok(());
             }
         }
         if let Some(out) = matched.first() {
@@ -949,6 +965,76 @@ impl OmenDomain {
             self.apply_effects(inst_id, occ_id, &node_id, &effects, &bindings)?;
             let resolved = self.emit_event(JournalEventType::NodeResolved, inst_id, Some(&node_id), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
             self.process_effect_edges(inst_id, occ_id, &resolved)?;
+        } else if self.outbox.get(request_id).map_or(false, |r| r.status.is_terminal()) {
+            self.apply_failure_policy(inst_id, occ_id, &node, request_id, req_status)?;
+        }
+        Ok(())
+    }
+
+    /// A finished request whose result matches no outcome (spec 16.1: "A result that matches no outcome shall use
+    /// the configured default outcome or a defined failure policy"; 16.3: "If a provider rejects a committed request,
+    /// record the rejection and resolve or retry under the node policy"; AT-24).
+    fn apply_failure_policy(&mut self, inst_id: &str, occ_id: &str, node: &NodeDef, request_id: &str, req_status: &str) -> Result<()> {
+        let attempt = self.outbox[request_id].attempt;
+        let policy = match &node.failure_policy {
+            FailurePolicy::Retry { max_attempts } if attempt >= *max_attempts => FailurePolicy::Fail,
+            p => p.clone(),
+        };
+        let (keys, requests, bindings) = {
+            let occ = &self.instances[inst_id].occurrences[occ_id];
+            (occ.exclusion_keys.clone(), occ.request_ids.clone(), occ.bindings.clone())
+        };
+        let ended = |dom: &mut Self, status: OccurrenceStatus, outcome: Option<&str>| -> Result<()> {
+            let inst = dom.instances.get_mut(inst_id).unwrap();
+            let occ = inst.occurrences.get_mut(occ_id).unwrap();
+            occ.transition(status)?;
+            occ.outcome_id = outcome.map(str::to_string);
+            let key = occ.repeat_key.clone();
+            *inst.node_terminal_counts.entry(node.id.clone()).or_insert(0) += 1;
+            *inst.repeat_terminal_counts.entry(key).or_insert(0) += 1;
+            dom.end_occurrence_holdings(occ_id, &keys, &requests, RequestStatus::CancelRequested);
+            Ok(())
+        };
+        match policy {
+            FailurePolicy::Fail => {
+                ended(self, OccurrenceStatus::Failed, None)?;
+                let payload = Value::map([("occurrence_id", occ_id.into()), ("request_id", request_id.into()), ("status", req_status.into())]);
+                self.emit_event(JournalEventType::NodeFailed, inst_id, Some(&node.id), Some(occ_id), payload, vec![], &node.visibility_policy);
+            }
+            FailurePolicy::Retry { .. } => {
+                // A new semantic attempt: the same action and parameters under a new request id (spec 16.2).
+                let mut next = self.outbox[request_id].clone();
+                next.request_id = self.alloc_id("request");
+                next.attempt = attempt + 1;
+                next.status = RequestStatus::Pending;
+                next.result_payload = Value::Null;
+                next.created_tick = self.tick;
+                let new_id = next.request_id.clone();
+                self.outbox.insert(new_id.clone(), next);
+                self.instances.get_mut(inst_id).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(new_id.clone());
+                let payload = Value::map([("request_id", new_id.as_str().into()), ("previous_request_id", request_id.into()), ("attempt", (attempt as i64 + 1).into())]);
+                self.emit_event(JournalEventType::RequestRetried, inst_id, Some(&node.id), Some(occ_id), payload, vec![], PUBLIC_POLICY);
+            }
+            FailurePolicy::Resolve { outcome } => {
+                let effects = node.outcomes.iter().find(|o| o.id == outcome).map(|o| o.effects.clone()).unwrap_or_default();
+                let status = if req_status == "completed" { OccurrenceStatus::Resolved } else { OccurrenceStatus::Failed };
+                ended(self, status, Some(&outcome))?;
+                self.apply_effects(inst_id, occ_id, &node.id, &effects, &bindings)?;
+                let resolved = self.emit_event(JournalEventType::NodeResolved, inst_id, Some(&node.id), Some(occ_id), Value::map([("outcome", outcome.as_str().into())]), vec![], &node.visibility_policy);
+                self.process_effect_edges(inst_id, occ_id, &resolved)?;
+            }
+            FailurePolicy::Suspend => {
+                let occ = self.instances.get_mut(inst_id).unwrap().occurrences.get_mut(occ_id).unwrap();
+                occ.transition(OccurrenceStatus::Suspended)?;
+                occ.suspension_tokens.insert(FAILURE_POLICY_TOKEN.into());
+                let payload = Value::map([("occurrence_id", occ_id.into()), ("token", FAILURE_POLICY_TOKEN.into())]);
+                self.emit_event(JournalEventType::NodeSuspended, inst_id, Some(&node.id), Some(occ_id), payload, vec![], PUBLIC_POLICY);
+            }
+            FailurePolicy::Invalidate => {
+                ended(self, OccurrenceStatus::Invalidated, None)?;
+                let payload = Value::map([("occurrence_id", occ_id.into()), ("condition", Value::Null), ("edge_id", Value::Null)]);
+                self.emit_event(JournalEventType::NodeInvalidated, inst_id, Some(&node.id), Some(occ_id), payload, vec![], &node.visibility_policy);
+            }
         }
         Ok(())
     }
@@ -1013,7 +1099,7 @@ impl OmenDomain {
                             (occ.exclusion_keys.clone(), occ.request_ids.clone(), occ.visibility_policy.clone())
                         };
                         self.end_occurrence_holdings(&t, &keys, &requests, RequestStatus::CancelRequested);
-                        let payload = Value::map([("occurrence_id", t.as_str().into()), ("edge_id", e.id.as_str().into())]);
+                        let payload = Value::map([("occurrence_id", t.as_str().into()), ("condition", Value::Null), ("edge_id", e.id.as_str().into())]);
                         self.emit_event(JournalEventType::NodeInvalidated, iid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], &visibility);
                     }
                 }
@@ -1059,9 +1145,9 @@ impl OmenDomain {
                         // A result that came while it was suspended is taken now.
                         let answered = self.instances[iid].occurrences[&t]
                             .request_ids
-                            .iter()
-                            .filter_map(|r| self.outbox.get(r))
-                            .find(|r| matches!(r.status, RequestStatus::Completed | RequestStatus::Failed))
+                            .last()
+                            .and_then(|r| self.outbox.get(r))
+                            .filter(|r| matches!(r.status, RequestStatus::Completed | RequestStatus::Failed))
                             .map(|r| (r.request_id.clone(), r.status.as_str().to_string()));
                         if let Some((request_id, status)) = answered {
                             self.resolve_occurrence_from_request(iid, &t, &request_id, &status)?;
@@ -1219,7 +1305,7 @@ impl OmenDomain {
             self.end_occurrence_holdings(&oid, &keys, &requests, RequestStatus::CancelRequested);
             self.event_index.touch(&iid);
             self.revision += 1;
-            self.emit_event(JournalEventType::NodeInvalidated, &iid, Some(&node_id), Some(&oid), Value::map([("occurrence_id", oid.as_str().into()), ("condition", Value::List(leaves))]), vec![], &visibility);
+            self.emit_event(JournalEventType::NodeInvalidated, &iid, Some(&node_id), Some(&oid), Value::map([("occurrence_id", oid.as_str().into()), ("condition", Value::List(leaves)), ("edge_id", Value::Null)]), vec![], &visibility);
         }
 
         // A deadline that counts from an event starts when the event is committed (spec 12.2): the first epoch that
@@ -1898,6 +1984,7 @@ impl OmenDomain {
                             correlation_id: occ_id.into(),
                             status: RequestStatus::Pending,
                             result_payload: Value::Null,
+                            attempt: 1,
                         },
                     );
                     self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(req_id);
@@ -1924,6 +2011,7 @@ impl OmenDomain {
                             correlation_id: occ_id.into(),
                             status: RequestStatus::Pending,
                             result_payload: Value::Null,
+                            attempt: 1,
                         },
                     );
                     self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(req_id);
@@ -1955,6 +2043,7 @@ impl OmenDomain {
                             correlation_id: occ_id.into(),
                             status: RequestStatus::Pending,
                             result_payload: Value::Null,
+                            attempt: 1,
                         },
                     );
                     self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(req_id);
@@ -2931,7 +3020,7 @@ impl OmenDomain {
             let key = match e.event_type.as_str() {
                 "graph.instantiated" | "graph.resolved" => Some(e.instance_id.clone()),
                 "node.selected" => e.occurrence_id.clone(),
-                "node.resolved" | "node.expired" | "node.invalidated" => {
+                "node.resolved" | "node.expired" | "node.invalidated" | "node.failed" => {
                     if let Some(o) = e.occurrence_id.as_deref() {
                         *terminal_records.entry(o).or_insert(0) += 1;
                     }
@@ -3129,7 +3218,7 @@ impl OmenDomain {
                 if !recorded("node.selected", id) {
                     return broken(8, format!("occurrence {id} has no record of its selection"));
                 }
-                let ended = ["node.resolved", "node.expired", "node.invalidated"].iter().any(|t| recorded(t, id));
+                let ended = ["node.resolved", "node.expired", "node.invalidated", "node.failed"].iter().any(|t| recorded(t, id));
                 if o.status.is_terminal() != ended {
                     return broken(8, format!("occurrence {id} is {} and its record says otherwise", o.status.as_str()));
                 }
@@ -3306,6 +3395,11 @@ impl nexus::Provider for OmenDomain {
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))
     }
 }
+
+/// The suspension token an occurrence holds while its ambiguous outcome waits (spec 16.1, AT-19).
+pub const AMBIGUOUS_OUTCOME: &str = "AMBIGUOUS_OUTCOME";
+/// The suspension token an occurrence holds when its node's failure policy suspended it (spec 8, 16.3).
+pub const FAILURE_POLICY_TOKEN: &str = "failure_policy";
 
 /// The number of a domain id (`occurrence:12` is 12), for the order in which ids were allocated.
 pub(crate) fn id_number(id: &str) -> u64 {

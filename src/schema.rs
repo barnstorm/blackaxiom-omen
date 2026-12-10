@@ -211,6 +211,10 @@ pub struct NodeDef {
     /// the node's outcomes, committed with its effects as the occurrence expires. With none the occurrence expires
     /// with no outcome.
     pub timeout_outcome: Option<String>,
+    /// What a result that matches no outcome does (spec 8: "failure_policy | Retry, suspend, substitute, fail, or
+    /// invalidate"; 16.1: "A result that matches no outcome shall use the configured default outcome or a defined
+    /// failure policy").
+    pub failure_policy: FailurePolicy,
     pub start_effects: Vec<NarrativeEffect>,
     pub outcomes: Vec<OutcomeDef>,
     pub visibility_policy: String,
@@ -233,9 +237,39 @@ impl NodeDef {
             timeout_ticks: None,
             timeout_after_event: None,
             timeout_outcome: None,
+            failure_policy: FailurePolicy::Fail,
             start_effects: Vec::new(),
             outcomes: Vec::new(),
             visibility_policy: crate::vocabulary::PUBLIC_POLICY.into(),
+        }
+    }
+}
+
+/// A node's failure policy (spec 8, 16.1, 16.3): what a finished request whose result matches no outcome does to
+/// its occurrence.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum FailurePolicy {
+    /// The occurrence fails, with no outcome; what it held is released.
+    #[default]
+    Fail,
+    /// The same request is asked again under a new request id, up to `max_attempts` attempts in all; then it fails.
+    Retry { max_attempts: u32 },
+    /// The occurrence fails with this outcome of the node, and its effects (the "configured default outcome").
+    Resolve { outcome: String },
+    /// The occurrence is suspended, holding what it holds.
+    Suspend,
+    /// The occurrence is invalidated; what it held is released.
+    Invalidate,
+}
+
+impl FailurePolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FailurePolicy::Fail => "fail",
+            FailurePolicy::Retry { .. } => "retry",
+            FailurePolicy::Resolve { .. } => "resolve",
+            FailurePolicy::Suspend => "suspend",
+            FailurePolicy::Invalidate => "invalidate",
         }
     }
 }

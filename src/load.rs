@@ -4,7 +4,7 @@
 use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
     ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, GraphTrigger,
-    InvalidationRule, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
+    FailurePolicy, InvalidationRule, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
     RoleDef, RoleMode,
 };
 use crate::state::{ObligationStatus, OccurrenceStatus};
@@ -195,6 +195,9 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 nd.visibility_policy = vis.into();
             }
             parse_timeout(&mut nd, n)?;
+            if let Some(p) = n.get("failure_policy").filter(|p| **p != Value::Null) {
+                nd.failure_policy = parse_failure_policy(&nid, p)?;
+            }
             if let Some(rule) = n.get("invalidation").filter(|r| **r != Value::Null) {
                 nd.invalidation = Some(parse_invalidation(&nid, rule)?);
             }
@@ -567,5 +570,33 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
         }),
         "adjust_urgency" => Ok(NarrativeEffect::AdjustUrgency { node_id: nexus::message::req_str(v, "node")?, delta: nexus::message::req_int(v, "delta")? }),
         other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown narrative effect type {other:?}"))),
+    }
+}
+
+/// A node's failure policy: `"fail"`, `"suspend"`, `"invalidate"`, or a map with `kind` and, for `retry`, a positive
+/// `max_attempts`, for `resolve`, the `outcome` it commits (spec 8, 16.1). Substitution is not built and is refused.
+fn parse_failure_policy(nid: &str, v: &Value) -> Result<FailurePolicy> {
+    let bad = |what: String| Err(NexusError::new(ErrorCode::InvalidSchema, format!("node {nid}: failure_policy {what}")));
+    let kind = match v {
+        Value::Str(k) => k.clone(),
+        Value::Map(_) => match v.get("kind").and_then(Value::as_str) {
+            Some(k) => k.to_string(),
+            None => return bad("needs a kind".into()),
+        },
+        _ => return bad("is a kind or a map with a kind".into()),
+    };
+    match kind.as_str() {
+        "fail" => Ok(FailurePolicy::Fail),
+        "suspend" => Ok(FailurePolicy::Suspend),
+        "invalidate" => Ok(FailurePolicy::Invalidate),
+        "retry" => match v.get("max_attempts").and_then(Value::as_int) {
+            Some(n) if n >= 1 => Ok(FailurePolicy::Retry { max_attempts: n as u32 }),
+            _ => bad("retry needs max_attempts of at least 1".into()),
+        },
+        "resolve" => match v.get("outcome").and_then(Value::as_str) {
+            Some(o) => Ok(FailurePolicy::Resolve { outcome: o.into() }),
+            None => bad("resolve needs the outcome it commits".into()),
+        },
+        other => bad(format!("{other:?} is not fail, retry, resolve, suspend or invalidate")),
     }
 }

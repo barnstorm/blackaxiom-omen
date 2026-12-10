@@ -170,6 +170,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
                     ("created_tick", r.created_tick.into()),
                     ("deadline_tick", r.deadline_tick.map_or(Value::Null, Value::from)),
                     ("correlation_id", r.correlation_id.as_str().into()),
+                    ("attempt", (r.attempt as i64).into()),
                     ("status", r.status.as_str().into()),
                 ])
             })

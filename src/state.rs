@@ -252,6 +252,9 @@ pub struct ExternalRequest {
     pub correlation_id: String,
     pub status: RequestStatus,
     pub result_payload: Value,
+    /// Which attempt of its occurrence's request this is, from 1 (spec 16: "attempt number"); a retry is a new
+    /// request with the next number.
+    pub attempt: u32,
 }
 
 /// Narrative obligation tracking required disposition and once-per-threshold escalations (spec 17, AT-27..29).
@@ -550,6 +553,7 @@ impl ExternalRequest {
             ("correlation_id", self.correlation_id.as_str().into()),
             ("status", self.status.as_str().into()),
             ("result_payload", self.result_payload.clone()),
+            ("attempt", (self.attempt as i64).into()),
         ])
     }
 
@@ -567,6 +571,7 @@ impl ExternalRequest {
             correlation_id: req_str(v, "correlation_id")?,
             status: status(v, "status", RequestStatus::parse, "request status")?,
             result_payload: req(v, "result_payload")?.clone(),
+            attempt: opt_int(v, "attempt")?.unwrap_or(1).max(1) as u32,
         })
     }
 }

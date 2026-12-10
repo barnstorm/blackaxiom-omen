@@ -133,6 +133,8 @@ pub enum JournalEventType {
     NodeInvalidated,
     NodeSuspended,
     NodeResumed,
+    /// A finished request matched no outcome and its node's failure policy failed the occurrence.
+    NodeFailed,
     EdgeProcessed,
     OutcomeAmbiguous,
     ObligationOpened,
@@ -143,6 +145,8 @@ pub enum JournalEventType {
     AssertionReinterpreted,
     DisclosureAcknowledged,
     RequestLateResult,
+    /// A failed request was asked again under a new request id, its node's failure policy allowing it.
+    RequestRetried,
     RoleHoldRequested,
     RoleHoldReleased,
     HoldResult,
@@ -150,7 +154,7 @@ pub enum JournalEventType {
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 22] = [
+    pub const ALL: [JournalEventType; 24] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphResolved,
         JournalEventType::NodeSelected,
@@ -159,6 +163,7 @@ impl JournalEventType {
         JournalEventType::NodeInvalidated,
         JournalEventType::NodeSuspended,
         JournalEventType::NodeResumed,
+        JournalEventType::NodeFailed,
         JournalEventType::EdgeProcessed,
         JournalEventType::OutcomeAmbiguous,
         JournalEventType::ObligationOpened,
@@ -169,6 +174,7 @@ impl JournalEventType {
         JournalEventType::AssertionReinterpreted,
         JournalEventType::DisclosureAcknowledged,
         JournalEventType::RequestLateResult,
+        JournalEventType::RequestRetried,
         JournalEventType::RoleHoldRequested,
         JournalEventType::RoleHoldReleased,
         JournalEventType::HoldResult,
@@ -185,6 +191,7 @@ impl JournalEventType {
             JournalEventType::NodeInvalidated => "node.invalidated",
             JournalEventType::NodeSuspended => "node.suspended",
             JournalEventType::NodeResumed => "node.resumed",
+            JournalEventType::NodeFailed => "node.failed",
             JournalEventType::EdgeProcessed => "edge.processed",
             JournalEventType::OutcomeAmbiguous => "outcome.ambiguous",
             JournalEventType::ObligationOpened => "obligation.opened",
@@ -195,6 +202,7 @@ impl JournalEventType {
             JournalEventType::AssertionReinterpreted => "assertion.reinterpreted",
             JournalEventType::DisclosureAcknowledged => "disclosure.acknowledged",
             JournalEventType::RequestLateResult => "request.late_result",
+            JournalEventType::RequestRetried => "request.retried",
             JournalEventType::RoleHoldRequested => "role.hold_requested",
             JournalEventType::RoleHoldReleased => "role.hold_released",
             JournalEventType::HoldResult => "hold.result",
@@ -216,6 +224,7 @@ impl JournalEventType {
             JournalEventType::NodeInvalidated => "A development was ended by its invalidation rule or an invalidates edge",
             JournalEventType::NodeSuspended => "A development was suspended by a suspends edge",
             JournalEventType::NodeResumed => "A development's last suspension token was removed and it is active again",
+            JournalEventType::NodeFailed => "A development's request finished with a result no outcome matched, and it failed",
             JournalEventType::EdgeProcessed => "An effect edge acted on a committed source outcome, once",
             JournalEventType::OutcomeAmbiguous => "Several outcomes matched and none was committed",
             JournalEventType::ObligationOpened => "An obligation was opened",
@@ -226,6 +235,7 @@ impl JournalEventType {
             JournalEventType::AssertionReinterpreted => "A narrative assertion replaced an earlier one",
             JournalEventType::DisclosureAcknowledged => "The audience was shown a disclosure",
             JournalEventType::RequestLateResult => "A result arrived for a request that had already ended",
+            JournalEventType::RequestRetried => "A request that failed was asked again under a new request id",
             JournalEventType::RoleHoldRequested => "The world was asked to hold whoever fills a role",
             JournalEventType::RoleHoldReleased => "The world was asked to release a role's hold",
             JournalEventType::HoldResult => "The world answered a request about a role's hold",
@@ -254,6 +264,8 @@ impl JournalEventType {
             JournalEventType::AssertionReinterpreted => vec![text("assertion_id")],
             JournalEventType::DisclosureAcknowledged => vec![text("disclosure_id"), text("audience_id")],
             JournalEventType::RequestLateResult => vec![text("request_id"), text("status")],
+            JournalEventType::RequestRetried => vec![text("request_id"), text("previous_request_id"), carried("attempt", "int")],
+            JournalEventType::NodeFailed => vec![text("occurrence_id"), text("request_id"), text("status")],
             JournalEventType::RoleHoldRequested | JournalEventType::RoleHoldReleased => vec![text("role"), carried("entity", "entity"), text("hold")],
             JournalEventType::HoldResult => vec![text("request_id"), text("status")],
             JournalEventType::CycleDetected => vec![text("reason")],
