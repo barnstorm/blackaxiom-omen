@@ -642,6 +642,14 @@ impl OmenDomain {
         expected_revision: Option<u64>,
         payload: Value,
     ) -> Result<Receipt> {
+        let receipt = self.apply_input(command_id, input_type, expected_revision, payload)?;
+        if cfg!(debug_assertions) {
+            self.check_invariants()?;
+        }
+        Ok(receipt)
+    }
+
+    fn apply_input(&mut self, command_id: &str, input_type: &str, expected_revision: Option<u64>, payload: Value) -> Result<Receipt> {
         let canonical = Value::map([("type", input_type.into()), ("payload", payload.clone())]);
         let hash = json::hash(&canonical);
         if let Some(prev) = self.input_receipts.get(command_id) {
@@ -788,6 +796,15 @@ impl OmenDomain {
                 let rdef = g.roles.get(&role_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown role {role_id}")))?;
                 if !rdef.replacement_allowed {
                     return Err(NexusError::new(ErrorCode::NotAuthorised, format!("role {role_id} forbids replacement")));
+                }
+                // The binding the replacement leaves must still meet its role (spec 30.1 invariant 7): one entity for
+                // a role that takes it, and not one a role it must be distinct from has.
+                if rdef.min_cardinality > 1 || rdef.max_cardinality < 1 {
+                    return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("role {role_id} takes {} to {} entities; a replacement binds one", rdef.min_cardinality, rdef.max_cardinality)));
+                }
+                let clash = g.roles.values().filter(|r| r.id != role_id && (rdef.distinct_from.contains(&r.id) || r.distinct_from.contains(&role_id))).find(|r| inst.bindings.get(&r.id).map_or(false, |b| b.entities.contains(&new_ent)));
+                if let Some(r) = clash {
+                    return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("DISTINCT_FROM: {new_ent} is bound to {}, which role {role_id} must be distinct from", r.id)));
                 }
                 let old = inst.bindings.get(&role_id).map(|b| b.entities.clone()).unwrap_or_default();
                 let rec = inst.bindings.entry(role_id.clone()).or_insert_with(|| BindingRecord {
@@ -1124,6 +1141,17 @@ impl OmenDomain {
 
     /// Runs one bounded narrative epoch against the committed world frontier (spec 19.1).
     pub fn process_epoch(&mut self, world: &dyn WorldView, work_budget: usize) -> Result<EpochResult> {
+        let before = (world.tick(), world.revision(), world.cursor());
+        let result = self.run_epoch(world, work_budget);
+        Self::world_unchanged(world, before, "processed an epoch")?;
+        let result = result?;
+        if cfg!(debug_assertions) {
+            self.check_invariants()?;
+        }
+        Ok(result)
+    }
+
+    fn run_epoch(&mut self, world: &dyn WorldView, work_budget: usize) -> Result<EpochResult> {
         if world.world_id() != self.cfg.world_id {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "world_id mismatch"));
         }
@@ -1835,7 +1863,11 @@ impl OmenDomain {
                     if let Some(ob) = target.and_then(|t| inst.obligations.values_mut().find(|o| o.obligation_id == t)) {
                         ob.status = *terminal_status;
                         ob.disposition = Some(disposition.clone());
+                        let ob_id = ob.obligation_id.clone();
                         inst.terminal_outcome = Some(disposition.clone());
+                        // The disposal is journaled as a command's or an edge's is (spec 30.1 invariant 8).
+                        let payload = Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disposition.as_str().into())]);
+                        self.emit_event(JournalEventType::ObligationDisposed, iid, Some(nid), Some(occ_id), payload, vec![], PUBLIC_POLICY);
                     }
                 }
                 NarrativeEffect::RequestWorldAction { action_type, actor_role, parameters } => {
@@ -2186,6 +2218,13 @@ impl OmenDomain {
     /// (`deferred`, `EXCLUSION_RESERVED`, with the owners). A query: it changes nothing and puts no choice to the
     /// host (AT-41).
     pub fn explain_candidate(&self, instance_id: &str, node_id: &str, world: &dyn WorldView) -> Result<CandidateExplanation> {
+        let before = (world.tick(), world.revision(), world.cursor());
+        let explained = self.explain(instance_id, node_id, world);
+        Self::world_unchanged(world, before, "explained a candidate")?;
+        explained
+    }
+
+    fn explain(&self, instance_id: &str, node_id: &str, world: &dyn WorldView) -> Result<CandidateExplanation> {
         let inst = self.instances.get(instance_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {instance_id}")))?;
         let graph = &self.content.graphs[&inst.graph_id];
         let node = graph.nodes.get(node_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown node {node_id}")))?;
@@ -2877,48 +2916,268 @@ impl OmenDomain {
         Ok(())
     }
 
-    /// Verifies all 10 OMEN invariants (spec 30.1).
+    /// Verifies the ten invariants of spec 30.1 over the domain's records, the first broken one named in the error as
+    /// `invariant N: ...`. Invariant 10 is about the world, which the domain holds only while it evaluates: it is
+    /// checked around `process_epoch` and `explain_candidate` (`world_unchanged`). In development and test builds
+    /// the domain checks these after every committed transaction ("Check these invariants after every committed
+    /// transaction in development and test builds").
     pub fn check_invariants(&self) -> Result<()> {
-        // 1 & 2: Terminal occurrences have an outcome/disposition; reservations belong to active occurrences
-        for (key, owner_occ) in &self.reservations {
-            let owned = self
-                .instances
-                .values()
-                .any(|i| i.occurrences.get(owner_occ).map_or(false, |o| !o.status.is_terminal()));
-            if !owned {
-                return Err(NexusError::new(ErrorCode::InvalidState_compat(), format!("orphan reservation {key} owned by {owner_occ}")));
+        let broken = |n: u32, what: String| Err(NexusError::new(ErrorCode::Internal, format!("invariant {n}: {what}")));
+        // The journal's records by what they name, for 2 and 8.
+        let named = |e: &NarrativeEvent, k: &str| e.payload.get(k).and_then(Value::as_str).map(str::to_string);
+        let mut of_type: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        let mut terminal_records: BTreeMap<&str, usize> = BTreeMap::new();
+        for e in &self.journal {
+            let key = match e.event_type.as_str() {
+                "graph.instantiated" | "graph.resolved" => Some(e.instance_id.clone()),
+                "node.selected" => e.occurrence_id.clone(),
+                "node.resolved" | "node.expired" | "node.invalidated" => {
+                    if let Some(o) = e.occurrence_id.as_deref() {
+                        *terminal_records.entry(o).or_insert(0) += 1;
+                    }
+                    e.occurrence_id.clone()
+                }
+                "obligation.opened" | "obligation.disposed" => named(e, "obligation_id"),
+                "assertion.established" | "assertion.reinterpreted" => named(e, "assertion_id"),
+                "disclosure.acknowledged" => named(e, "disclosure_id"),
+                _ => None,
+            };
+            if let Some(k) = key {
+                of_type.entry(e.event_type.as_str()).or_default().insert(k);
             }
         }
-        // 4: Every external request has a non-empty immutable payload hash
-        for r in self.outbox.values() {
-            if r.payload_hash.is_empty() {
-                return Err(NexusError::new(ErrorCode::InvalidSchema, format!("request {} missing payload_hash", r.request_id)));
-            }
-        }
-        // 5: No required obligation is unresolved in a resolved graph
+        let recorded = |t: &str, k: &str| of_type.get(t).map_or(false, |s| s.contains(k));
+
+        // 1: Every runtime reference resolves (no archived reference policy exists, so none may dangle).
         for inst in self.instances.values() {
-            if inst.status == InstanceStatus::Resolved {
-                if inst.obligations.values().any(|o| o.closure_required && !o.status.is_terminal()) {
-                    return Err(NexusError::new(ErrorCode::InvalidTransition, format!("resolved instance {} still has open required obligation", inst.instance_id)));
+            let Some(g) = self.content.graphs.get(&inst.graph_id) else {
+                return broken(1, format!("instance {} names graph {}, which the content does not have", inst.instance_id, inst.graph_id));
+            };
+            for (rid, b) in &inst.bindings {
+                if !g.roles.contains_key(rid) || b.role_id != *rid {
+                    return broken(1, format!("instance {} binds role {rid}, which graph {} does not have", inst.instance_id, g.id));
                 }
             }
-            // 9: Every disclosure record has an acknowledgment
-            if inst.disclosures.iter().any(|d| !d.acknowledged) {
-                return Err(NexusError::new(ErrorCode::InvalidTransition, "unacknowledged disclosure recorded"));
+            for o in inst.occurrences.values() {
+                if !g.nodes.contains_key(&o.node_id) || o.instance_id != inst.instance_id {
+                    return broken(1, format!("occurrence {} names node {} of instance {}, which graph {} does not have", o.occurrence_id, o.node_id, o.instance_id, g.id));
+                }
+                if let Some(r) = o.bindings.keys().find(|r| !g.roles.contains_key(*r)) {
+                    return broken(1, format!("occurrence {} binds role {r}, which graph {} does not have", o.occurrence_id, g.id));
+                }
+                if let Some(r) = o.request_ids.iter().find(|r| !self.outbox.contains_key(*r)) {
+                    return broken(1, format!("occurrence {} names request {r}, which the outbox does not have", o.occurrence_id));
+                }
+            }
+            for ob in inst.obligations.values() {
+                if !g.obligations.contains_key(&ob.definition_id) || ob.instance_id != inst.instance_id {
+                    return broken(1, format!("obligation {} names definition {}, which graph {} does not have", ob.obligation_id, ob.definition_id, g.id));
+                }
+                if !inst.occurrences.contains_key(&ob.opening_occurrence_id) {
+                    return broken(1, format!("obligation {} was opened by occurrence {}, which instance {} does not have", ob.obligation_id, ob.opening_occurrence_id, inst.instance_id));
+                }
+            }
+            for a in inst.assertions.values() {
+                if let Some(s) = a.supersedes.as_ref().filter(|s| !inst.assertions.contains_key(*s)) {
+                    return broken(1, format!("assertion {} supersedes {s}, which instance {} does not have", a.assertion_id, inst.instance_id));
+                }
             }
         }
-        // 6: Monotonic event sequences and no forward causal refs
+        for r in self.outbox.values() {
+            let Some(inst) = self.instances.get(&r.instance_id) else {
+                return broken(1, format!("request {} names instance {}, which the domain does not have", r.request_id, r.instance_id));
+            };
+            if !r.occurrence_id.is_empty() && !inst.occurrences.contains_key(&r.occurrence_id) {
+                return broken(1, format!("request {} names occurrence {}, which instance {} does not have", r.request_id, r.occurrence_id, r.instance_id));
+            }
+        }
+        for (hold, (iid, _, _)) in &self.holds {
+            if !self.instances.contains_key(iid) {
+                return broken(1, format!("hold {hold} names instance {iid}, which the domain does not have"));
+            }
+        }
+        for e in &self.journal {
+            if e.instance_id == self.cfg.domain_id {
+                continue;
+            }
+            let Some(inst) = self.instances.get(&e.instance_id) else {
+                return broken(1, format!("journal event {} names instance {}, which the domain does not have", e.event_id, e.instance_id));
+            };
+            if let Some(o) = e.occurrence_id.as_deref().filter(|o| !o.is_empty() && !inst.occurrences.contains_key(*o)) {
+                return broken(1, format!("journal event {} names occurrence {o}, which instance {} does not have", e.event_id, e.instance_id));
+            }
+        }
+
+        // 2: Every terminal occurrence has exactly one terminal outcome or disposition: a resolved one a declared
+        // outcome, any other a declared outcome or none, its status being its disposition; an occurrence in flight
+        // none; and one terminal record each.
+        for inst in self.instances.values() {
+            let g = &self.content.graphs[&inst.graph_id];
+            for o in inst.occurrences.values() {
+                let node = &g.nodes[&o.node_id];
+                let declared = o.outcome_id.as_ref().map(|id| node.outcomes.iter().any(|d| d.id == *id));
+                let ok = match (o.status.is_terminal(), declared) {
+                    (false, None) => true,
+                    (false, Some(_)) => false,
+                    (true, Some(d)) => d,
+                    (true, None) => o.status != OccurrenceStatus::Resolved,
+                };
+                if !ok {
+                    return broken(2, format!("occurrence {} is {} with outcome {:?}", o.occurrence_id, o.status.as_str(), o.outcome_id));
+                }
+                if terminal_records.get(o.occurrence_id.as_str()).copied().unwrap_or(0) > 1 {
+                    return broken(2, format!("occurrence {} ended more than once", o.occurrence_id));
+                }
+            }
+        }
+
+        // 3: Every active reservation has an authorized owner: an occurrence in flight that holds the key.
+        for (key, owner) in &self.reservations {
+            let held = self.instances.values().filter_map(|i| i.occurrences.get(owner)).any(|o| !o.status.is_terminal() && o.exclusion_keys.contains(key));
+            if !held {
+                return broken(3, format!("reservation {key} names {owner}, which is not an occurrence in flight holding it"));
+            }
+        }
+
+        // 4: Every committed external request has one correlation record and one immutable payload hash.
+        let mut claimed: BTreeMap<&str, &str> = BTreeMap::new();
+        for inst in self.instances.values() {
+            for o in inst.occurrences.values() {
+                for r in &o.request_ids {
+                    if let Some(other) = claimed.insert(r, &o.occurrence_id) {
+                        return broken(4, format!("request {r} is claimed by occurrences {other} and {}", o.occurrence_id));
+                    }
+                }
+            }
+        }
+        for r in self.outbox.values() {
+            let correlated = if r.occurrence_id.is_empty() { &r.instance_id } else { &r.occurrence_id };
+            if r.correlation_id.is_empty() || r.correlation_id != *correlated {
+                return broken(4, format!("request {} has correlation {:?}, not {correlated}", r.request_id, r.correlation_id));
+            }
+            if !r.occurrence_id.is_empty() && claimed.get(r.request_id.as_str()) != Some(&r.occurrence_id.as_str()) {
+                return broken(4, format!("request {} is not the request of its occurrence {}", r.request_id, r.occurrence_id));
+            }
+            if r.payload_hash.is_empty() || r.payload_hash != json::hash(&r.parameters) {
+                return broken(4, format!("request {}'s parameters do not have its payload hash", r.request_id));
+            }
+        }
+
+        // 5: No required obligation is unresolved in a resolved graph.
+        for inst in self.instances.values() {
+            if inst.status == InstanceStatus::Resolved {
+                if let Some(ob) = inst.obligations.values().find(|o| o.closure_required && !o.status.is_terminal()) {
+                    return broken(5, format!("resolved instance {} still has required obligation {} {}", inst.instance_id, ob.obligation_id, ob.status.as_str()));
+                }
+            }
+        }
+
+        // 6: Event sequences increase and causal references do not form cycles: every narrative cause is earlier.
         for (idx, ev) in self.journal.iter().enumerate() {
-            if ev.sequence != idx as u64 + 1 {
-                return Err(NexusError::new(ErrorCode::InvalidSchema, "non-monotonic narrative event sequence"));
+            if ev.sequence != idx as u64 + 1 || ev.event_id != format!("cng:event:{}", ev.sequence) {
+                return broken(6, format!("journal event {} at position {} has sequence {}", ev.event_id, idx + 1, ev.sequence));
             }
             for c in &ev.cause_event_refs {
                 if let Some(n) = c.strip_prefix("cng:event:").and_then(|x| x.parse::<u64>().ok()) {
                     if n >= ev.sequence {
-                        return Err(NexusError::new(ErrorCode::InvalidSchema, "forward causal reference in narrative journal"));
+                        return broken(6, format!("journal event {} names {c} as its cause, which is not earlier", ev.event_id));
                     }
                 }
             }
+        }
+
+        // 7: Every saved binding satisfies its role and its replacement history: the cardinality the role takes,
+        // entities distinct from each other and from the roles it must be distinct from, no replacement where the
+        // role forbids one, and a history whose each replacement starts where the one before ended and whose last
+        // ends at the binding.
+        for inst in self.instances.values() {
+            let g = &self.content.graphs[&inst.graph_id];
+            for (rid, b) in &inst.bindings {
+                let def = &g.roles[rid];
+                let n = b.entities.len();
+                if n < def.min_cardinality || n > def.max_cardinality {
+                    return broken(7, format!("role {rid} of instance {} is bound to {n}, outside {}..={}", inst.instance_id, def.min_cardinality, def.max_cardinality));
+                }
+                if b.entities.iter().collect::<BTreeSet<_>>().len() != n {
+                    return broken(7, format!("role {rid} of instance {} binds an entity twice", inst.instance_id));
+                }
+                for other in g.roles.values().filter(|r| r.id != *rid && (def.distinct_from.contains(&r.id) || r.distinct_from.contains(rid))) {
+                    if let Some(e) = inst.bindings.get(&other.id).and_then(|ob| ob.entities.iter().find(|e| b.entities.contains(e))) {
+                        return broken(7, format!("{e} is bound to both {rid} and {}, which must be distinct", other.id));
+                    }
+                }
+                if !def.replacement_allowed && !b.replacement_history.is_empty() {
+                    return broken(7, format!("role {rid} of instance {} forbids replacement and has {}", inst.instance_id, b.replacement_history.len()));
+                }
+                let chained = b.replacement_history.windows(2).all(|w| w[0].1 == w[1].0);
+                if !chained || b.replacement_history.last().map_or(false, |(_, new, _, _)| *new != b.entities) {
+                    return broken(7, format!("role {rid} of instance {} is bound to {:?}, which its replacement history does not lead to", inst.instance_id, b.entities));
+                }
+            }
+        }
+
+        // 8: Narrative state changes arise from authorized commands or committed effects: each instance, occurrence,
+        // ending, obligation, disposal, assertion and disclosure has the journal record the command or effect that
+        // made it wrote.
+        for inst in self.instances.values() {
+            let iid = &inst.instance_id;
+            if !recorded("graph.instantiated", iid) || (inst.status == InstanceStatus::Resolved && !recorded("graph.resolved", iid)) {
+                return broken(8, format!("instance {iid} is {} with no record of the command or epoch that made it so", inst.status.as_str()));
+            }
+            for o in inst.occurrences.values() {
+                let id = &o.occurrence_id;
+                if !recorded("node.selected", id) {
+                    return broken(8, format!("occurrence {id} has no record of its selection"));
+                }
+                let ended = ["node.resolved", "node.expired", "node.invalidated"].iter().any(|t| recorded(t, id));
+                if o.status.is_terminal() != ended {
+                    return broken(8, format!("occurrence {id} is {} and its record says otherwise", o.status.as_str()));
+                }
+            }
+            for ob in inst.obligations.values() {
+                let id = &ob.obligation_id;
+                if !recorded("obligation.opened", id) || (ob.status.is_terminal() && !recorded("obligation.disposed", id)) {
+                    return broken(8, format!("obligation {id} is {} with no record of the effect or command that made it so", ob.status.as_str()));
+                }
+            }
+            for a in inst.assertions.values() {
+                if !recorded("assertion.established", &a.assertion_id) && !recorded("assertion.reinterpreted", &a.assertion_id) {
+                    return broken(8, format!("assertion {} has no record of the effect that established it", a.assertion_id));
+                }
+            }
+            for d in &inst.disclosures {
+                if !recorded("disclosure.acknowledged", &d.disclosure_id) {
+                    return broken(8, format!("disclosure {} has no record of its acknowledgment", d.disclosure_id));
+                }
+            }
+        }
+
+        // 9: A disclosure record has a matching acknowledgment: of a disclosure request of its instance, to its
+        // audience, of its content, completed.
+        for inst in self.instances.values() {
+            for d in &inst.disclosures {
+                let r = self.outbox.get(&d.request_id);
+                let matches = r.map_or(false, |r| {
+                    r.target_adapter == "disclosure"
+                        && r.instance_id == inst.instance_id
+                        && r.status == RequestStatus::Completed
+                        && r.parameters.get("audience_id").and_then(Value::as_str) == Some(d.audience_id.as_str())
+                        && r.parameters.get("content_ref").and_then(Value::as_str) == Some(d.content_ref.as_str())
+                });
+                if !d.acknowledged || !matches {
+                    return broken(9, format!("disclosure {} has no matching acknowledged request {}", d.disclosure_id, d.request_id));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Invariant 10 (spec 30.1): "No provider mutation occurs through a query or evaluator." The world's frontier
+    /// after an evaluation is the one before it.
+    fn world_unchanged(world: &dyn WorldView, before: (Tick, u64, u64), during: &str) -> Result<()> {
+        let after = (world.tick(), world.revision(), world.cursor());
+        if after != before {
+            return Err(NexusError::new(ErrorCode::Internal, format!("invariant 10: the world moved from {before:?} to {after:?} while OMEN {during}; a query or an evaluator changed it")));
         }
         Ok(())
     }
@@ -3053,10 +3312,3 @@ pub(crate) fn id_number(id: &str) -> u64 {
     id.rsplit(':').next().and_then(|n| n.parse().ok()).unwrap_or(u64::MAX)
 }
 
-trait ErrorCodeExt {
-    #[allow(non_snake_case)]
-    fn InvalidState_compat() -> ErrorCode {
-        ErrorCode::InvalidTransition
-    }
-}
-impl ErrorCodeExt for ErrorCode {}

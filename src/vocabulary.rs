@@ -221,7 +221,7 @@ impl JournalEventType {
             JournalEventType::ObligationOpened => "An obligation was opened",
             JournalEventType::ObligationEscalated => "An open obligation passed an escalation step",
             JournalEventType::ObligationDeadlineExpired => "An open obligation passed its deadline",
-            JournalEventType::ObligationDisposed => "An obligation was disposed of, by authority or by its deadline",
+            JournalEventType::ObligationDisposed => "An obligation was disposed of, by a command, an effect, an edge or its deadline",
             JournalEventType::AssertionEstablished => "A narrative assertion was established",
             JournalEventType::AssertionReinterpreted => "A narrative assertion replaced an earlier one",
             JournalEventType::DisclosureAcknowledged => "The audience was shown a disclosure",
