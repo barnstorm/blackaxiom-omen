@@ -1886,6 +1886,9 @@ impl OmenDomain {
         let mut selected_count = 0usize;
         let mut requests_created = 0usize;
         let mut work_limit_reached = activations_pending;
+        // A selection could not read back from the world's journal an event it would leave next in a run: the epoch
+        // selects nothing more (spec 20).
+        let mut history_gap = false;
         // Whether something a candidate depends on has changed since the candidates were last evaluated: true until
         // the first round evaluates, and again after every selection.
         let mut stale = true;
@@ -1895,7 +1898,7 @@ impl OmenDomain {
         let mut occurrence_counts: BTreeMap<String, usize> = self.instances.iter().map(|(i, x)| (i.clone(), x.occurrences.len())).collect();
 
         for _round in 0..self.cfg.max_zero_time_cycles {
-            if selected_count >= max_sel {
+            if selected_count >= max_sel || history_gap {
                 break;
             }
             // Spec 19.2: "Detect repeated equivalent semantic states in a zero-time reaction chain. Suspend the
@@ -1996,6 +1999,36 @@ impl OmenDomain {
                     self.event_index.leave_eligible(&iid, &nid, &why);
                     continue;
                 }
+                // The historical events this selection answers (spec 9.3, AT-07), and, for one that is the next of a
+                // run left in the world's journal, the event after it, read back now, before anything is changed: a
+                // journal that no longer holds it stops the epoch here with the candidate still eligible (spec 20: "A
+                // gap in the event stream shall stop progression until the adapter restores the missing inputs").
+                let consumption = crate::logic::events_to_consume(&self.content.graphs[&graph_of].nodes[&nid].eligibility, &self.instances[&iid], &bindings);
+                let mut page_ins: Vec<(String, Option<crate::state::MatchedEvent>)> = Vec::new();
+                let mut gap = None;
+                for (_, event_id) in &consumption {
+                    let inst = &self.instances[&iid];
+                    let Some(kind) = crate::routing::EventIndex::run_of(inst, event_id) else { continue };
+                    if page_ins.iter().any(|(k, _)| k == kind) {
+                        continue;
+                    }
+                    match self.event_index.following(&self.content, inst, kind, world) {
+                        Ok(next) => page_ins.push((kind.clone(), next)),
+                        Err(e) if e.code == ErrorCode::HistoryGap => {
+                            gap = Some(e.message);
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Some(why) = gap {
+                    history_gap = true;
+                    self.event_index.leave_eligible(&iid, &nid, &format!("HISTORY_GAP: {why}"));
+                    for (_, i, n, _, _, _, _) in ranked.by_ref() {
+                        self.event_index.leave_eligible(&i, &n, "HISTORY_GAP");
+                    }
+                    break;
+                }
                 self.event_index.touch(&iid);
                 let occ_id = self.alloc_id("occurrence");
                 let graph_id = self.instances[&iid].graph_id.clone();
@@ -2079,7 +2112,10 @@ impl OmenDomain {
                 // (spec 9.3, AT-07).
                 let consumed = {
                     let inst = self.instances.get_mut(&iid).unwrap();
-                    let consumed = crate::logic::events_to_consume(&node.eligibility, inst, &bindings);
+                    for (kind, next) in page_ins {
+                        self.event_index.take_paged(inst, &kind, next);
+                    }
+                    let consumed = consumption;
                     for (scope, event_id) in &consumed {
                         inst.consumed_events.entry(scope.clone()).or_default().insert(event_id.clone());
                     }
@@ -2129,7 +2165,7 @@ impl OmenDomain {
                 selected_any_this_round = true;
                 stale = true;
             }
-            if !selected_any_this_round {
+            if !selected_any_this_round || history_gap {
                 break;
             }
         }
@@ -2140,7 +2176,7 @@ impl OmenDomain {
         // left for the limit and stays eligible (spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED`
         // and preserve pending work"). No choice is put to the host for a role of a candidate this epoch cannot
         // select: the fixed-order binding answers whether there is one.
-        if stale {
+        if stale && !history_gap {
             let mut waiting: Vec<(String, String, bool)> = Vec::new();
             for (iid, stale_nodes) in self.event_index.take_plan(&self.instances, indexed) {
                 let inst = &self.instances[&iid];
@@ -2226,7 +2262,7 @@ impl OmenDomain {
             occurrences_selected: selected_count,
             requests_created,
             work_limit_reached,
-            history_gap: false,
+            history_gap,
             deferred,
             continuation: self.continuation().map(str::to_string),
         })

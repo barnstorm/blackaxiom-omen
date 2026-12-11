@@ -23,22 +23,26 @@
 //!   role-scoped condition keeps every event of its type, unless nothing can rebind the role (a fixed or context
 //!   role that forbids replacement), when only events about its one entity are kept.
 //!
-//!   A record is kept for each event a consuming condition (`consume`) could take: its type, its context and the
-//!   payload the condition asks for are the event's. Each such event authorizes a selection of its own (spec 9.3,
-//!   AT-07): it is pending work until it is consumed. Any other event is kept only if the instance has no record yet
-//!   that the conditions cannot tell it from: the same type, actor and subjects, and the same values of the payload
-//!   fields an `event_matched` condition of the graph on the type reads, and of the fields that name the entity an
-//!   event is about. A condition that does not consume reads only whether a matching event exists, so one record of
-//!   each such kind answers it as every one would. This is what bounds an instance's history by what its conditions
-//!   can tell apart and not by how many events it has seen (spec 9.3: "For a historical event trigger, store the
-//!   event ID and consumption scope"; 28: "Bound memory use with paged journal storage and indexes").
+//!   An instance keeps one record of each kind of event its conditions can tell apart ([`signature`]): the same
+//!   type, actor and subjects, and the same values of the payload fields an `event_matched` condition of the graph
+//!   on the type reads, and of the fields that name the entity an event is about. A condition that does not consume
+//!   reads only whether a matching event exists, so one record of each kind answers it as every one would. An event
+//!   a consuming condition (`consume`) could take authorizes a selection of its own (spec 9.3, AT-07): it is pending
+//!   work until it is consumed. Of a kind the instance keeps a record of already, such events are not kept one by
+//!   one: the instance keeps the earliest in full and counts the rest, which stay in the world's journal up to the
+//!   latest one's sequence ([`crate::state::PagedRun`]). When a selection takes the earliest, the next is read back
+//!   from the world's journal ([`EventIndex::following`]). Every one is taken once, in the world's order, as if each
+//!   had been kept. This is what bounds an instance's history by what its conditions can tell apart and not by how
+//!   many events it has seen or has still to take (spec 9.3: "For a historical event trigger, store the event ID and
+//!   consumption scope"; 28: "Bound memory use with paged journal storage and indexes").
 //!
 //! An instance that has ended keeps what it has and takes no tick and no record.
 
 use crate::logic::{event_mentions, instance_event_targets, CondExpr, EventScope, MENTION_PAYLOAD_KEYS};
+use crate::provider::WorldView;
 use crate::schema::{ContentPack, GraphDef, RoleMode};
-use crate::state::{GraphInstance, InstanceStatus, MatchedEvent};
-use nexus::{Event, Value};
+use crate::state::{GraphInstance, InstanceStatus, MatchedEvent, PagedRun};
+use nexus::{ErrorCode, Event, NexusError, Result, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The context a condition on a world event asks for.
@@ -258,21 +262,44 @@ fn signature(subs: &GraphSubscriptions, event_type: &str, actor: Option<&str>, s
     ]))
 }
 
+/// Whether `ev` reaches a condition of `inst` that keeps records, and whether one that consumes could take it.
+fn reach(inst: &GraphInstance, graph: &GraphDef, leaves: &[EventLeaf], ev: &Event) -> (bool, bool) {
+    let (mut record, mut consumable) = (false, false);
+    for leaf in leaves {
+        if leaf_reached(leaf, graph, inst, ev) {
+            record |= leaf.keeps_record;
+            consumable |= leaf.consume_filter.as_ref().map_or(false, |wanted| wanted.iter().all(|(k, v)| ev.payload.get(k) == Some(v)));
+        }
+    }
+    (record, consumable)
+}
+
+fn record_of(ev: &Event) -> MatchedEvent {
+    MatchedEvent {
+        event_id: ev.event_id.clone(),
+        event_type: ev.event_type.clone(),
+        tick: ev.tick,
+        actor_id: ev.actor_id.clone(),
+        subject_ids: ev.subject_ids.clone(),
+        payload: ev.payload.clone(),
+        sequence: ev.sequence,
+    }
+}
+
 /// The rule: what `ev` leaves in a live instance, beside its type. `kept` holds what the instance has a record of.
 /// `stale` is told each target the event reached.
 fn deliver(inst: &mut GraphInstance, graph: &GraphDef, subs: &GraphSubscriptions, ev: &Event, kept: &mut KeptRecords, mut stale: impl FnMut(&LeafTarget)) {
     let Some(leaves) = subs.leaves.get(&ev.event_type) else {
         return;
     };
-    let (mut tick, mut record, mut consumable) = (false, false, false);
+    let mut tick = false;
     for leaf in leaves {
         if leaf_reached(leaf, graph, inst, ev) {
             tick |= leaf.scope == LeafScope::Global;
-            record |= leaf.keeps_record;
-            consumable |= leaf.consume_filter.as_ref().map_or(false, |wanted| wanted.iter().all(|(k, v)| ev.payload.get(k) == Some(v)));
             stale(&leaf.target);
         }
     }
+    let (record, consumable) = reach(inst, graph, leaves, ev);
     if tick {
         match inst.event_last_tick.get_mut(&ev.event_type) {
             Some(last) => *last = ev.tick,
@@ -285,18 +312,23 @@ fn deliver(inst: &mut GraphInstance, graph: &GraphDef, subs: &GraphSubscriptions
         return;
     }
     let sig = signature(subs, &ev.event_type, ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload);
-    // An event no consuming condition can take, of a kind the instance has a record of already, adds nothing.
-    let new_kind = kept.signatures.insert(sig);
-    if consumable || new_kind {
+    // Events of a kind already left in the world's journal: counted, once each (an event at or before the run's
+    // last sequence has been counted).
+    if let Some(run) = inst.paged_events.get_mut(&sig) {
+        if consumable && ev.sequence > run.last_sequence {
+            run.count += 1;
+            run.last_sequence = ev.sequence;
+        }
+        return;
+    }
+    if kept.signatures.insert(sig.clone()) {
+        // The first of its kind: kept in full.
         kept.ids.insert(ev.event_id.clone());
-        inst.matched_events.push(MatchedEvent {
-            event_id: ev.event_id.clone(),
-            event_type: ev.event_type.clone(),
-            tick: ev.tick,
-            actor_id: ev.actor_id.clone(),
-            subject_ids: ev.subject_ids.clone(),
-            payload: ev.payload.clone(),
-        });
+        inst.matched_events.push(record_of(ev));
+    } else if consumable {
+        // A kind the instance has a record of, which a consuming condition could take: the earliest of a run left in
+        // the world's journal. An event of a kept kind that no consuming condition can take adds nothing.
+        inst.paged_events.insert(sig, PagedRun { next: record_of(ev), count: 1, last_sequence: ev.sequence });
     }
 }
 
@@ -439,6 +471,66 @@ impl EventIndex {
         self.dirty_nodes.remove(iid);
         self.completion_dirty.remove(iid);
         self.reasons.remove(iid);
+    }
+
+    /// The run of `inst`'s paged events whose next event is `event_id`, by its kind.
+    pub fn run_of<'a>(inst: &'a GraphInstance, event_id: &str) -> Option<&'a String> {
+        inst.paged_events.iter().find(|(_, r)| r.next.event_id == event_id).map(|(k, _)| k)
+    }
+
+    /// The event of the run `kind` of `inst` that follows its next one, read back from the world's journal (spec 28:
+    /// "paged journal storage"); `None` when the next is the run's last. Reads only. A journal that no longer holds it
+    /// is `HISTORY_GAP` (spec 20: "A gap in the event stream shall stop progression until the adapter restores the
+    /// missing inputs or a compatible checkpoint").
+    pub fn following(&self, pack: &ContentPack, inst: &GraphInstance, kind: &str, world: &dyn WorldView) -> Result<Option<MatchedEvent>> {
+        let run = inst.paged_events.get(kind).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("instance {} has no paged run {kind}", inst.instance_id)))?;
+        if run.count <= 1 {
+            return Ok(None);
+        }
+        let (Some(subs), Some(graph)) = (self.subs.get(&inst.graph_id), pack.graphs.get(&inst.graph_id)) else {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("graph {} is not in the content", inst.graph_id)));
+        };
+        let missing = || {
+            NexusError::new(ErrorCode::HistoryGap, format!("the world's journal no longer holds the events of instance {} after sequence {} up to {}", inst.instance_id, run.next.sequence, run.last_sequence))
+                .with_details(Value::map([("cursor", (run.next.sequence as i64).into()), ("next_sequence", (run.last_sequence as i64).into())]))
+        };
+        let mut cursor = run.next.sequence;
+        loop {
+            let (events, next_cursor) = world.events_page_since(cursor)?;
+            for ev in &events {
+                if ev.sequence > run.last_sequence {
+                    return Err(missing());
+                }
+                if let Some(leaves) = subs.leaves.get(&ev.event_type) {
+                    if reach(inst, graph, leaves, ev) == (true, true) && signature(subs, &ev.event_type, ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload) == kind {
+                        return Ok(Some(record_of(ev)));
+                    }
+                }
+            }
+            if events.is_empty() || next_cursor <= cursor || next_cursor >= run.last_sequence {
+                return Err(missing());
+            }
+            cursor = next_cursor;
+        }
+    }
+
+    /// Takes the next event of the run `kind` of `inst` into its records, `following` (from [`Self::following`])
+    /// becoming the run's next; the run ends with its last. Returns the id of the event taken in.
+    pub fn take_paged(&mut self, inst: &mut GraphInstance, kind: &str, following: Option<MatchedEvent>) -> Option<String> {
+        let run = inst.paged_events.get_mut(kind)?;
+        let taken = match following {
+            Some(next) if run.count > 1 => {
+                run.count -= 1;
+                std::mem::replace(&mut run.next, next)
+            }
+            _ => inst.paged_events.remove(kind)?.next,
+        };
+        let id = taken.event_id.clone();
+        if let Some(kept) = self.kept_event_ids.get_mut(&inst.instance_id) {
+            kept.ids.insert(id.clone());
+        }
+        inst.matched_events.push(taken);
+        Some(id)
     }
 
     /// The instance's own state changed (a selection, an outcome, an input, an escalation, a deadline): every

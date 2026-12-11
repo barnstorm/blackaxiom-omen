@@ -35,7 +35,7 @@ pub use schema::{
 };
 pub use state::{
     AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
-    InstanceStatus, MatchedEvent, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
+    InstanceStatus, MatchedEvent, NarrativeEvent, PagedRun, ObligationRecord, ObligationStatus, Occurrence,
     OccurrenceStatus, RequestStatus,
 };
 pub use vocabulary::{builtin_vocabulary, InputType, JournalEventType};

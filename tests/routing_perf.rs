@@ -207,6 +207,21 @@ fn volatile() -> GraphDef {
 
     g.add_constraint(ConstraintDef { id: "example:alarm_costs".into(), target_node: None, condition: CondExpr::EventOccurred { event_type: "example:alarm".into() }, hard: false, soft_penalty: 3, reason_code: "ALARM".into() });
     g.add_constraint(ConstraintDef { id: "example:not_after_presence".into(), target_node: Some("example:quiet".into()), condition: CondExpr::HasAssertion { proposition: "example:was_present".into() }, hard: true, soft_penalty: 0, reason_code: "PRESENCE_FORBIDS".into() });
+    // A consuming condition that takes each ping about the instance once, at most one every twenty-fifth tick: the pings
+    // it has still to take pile up, and those of one kind are left in the world's journal and read back from it
+    // (spec 28: "paged journal storage"). Both paths must count and read back the same ones.
+    let mut tally = NodeDef::new("example:tally", "arc", NodeKind::Observe);
+    tally.repeat = RepeatPolicy { max_count: 1_000, cooldown_ticks: 25, ..RepeatPolicy::default() };
+    tally.eligibility = CondExpr::EventMatched {
+        event_type: "example:ping".into(),
+        scope: EventScope::Instance,
+        role_id: None,
+        payload_equals: BTreeMap::from([("tag".to_string(), Value::from("match"))]),
+        consume: Some("example:tallied".into()),
+    };
+    tally.outcomes = vec![outcome("ok", CondExpr::Lit(TriBool::True), 1, vec![])];
+    g.add_node(tally);
+
     g.completion_condition = CondExpr::Lit(TriBool::False);
     g
 }
@@ -460,6 +475,16 @@ fn indexed_routing_and_the_full_scan_give_the_same_selections_and_state_hash_on_
     }
     assert!(full.instances.values().any(|i| i.occurrences.values().filter(|o| o.node_id == "example:heard").count() > 1), "a witness role heard of more than one holder");
     assert!(full.instances.values().any(|i| i.occurrences.values().filter(|o| o.node_id == "example:pulse").count() > 1), "a cooldown ran out and the node was selected again");
+    // Pings of one kind were left in the world's journal, counted, and read back from it to be taken: a run is still
+    // waiting at the end, and an instance holds more than one record of one kind, which only a ping read back to be
+    // taken adds.
+    assert!(full.instances.values().any(|i| i.paged_events.values().any(|r| r.count > 1)), "no run of pings was left in the world's journal");
+    let read_back = full.instances.values().any(|i| {
+        let pings: Vec<_> = i.matched_events.iter().filter(|m| m.event_type == "example:ping" && m.payload.get("tag") == Some(&Value::from("match"))).map(|m| (&m.actor_id, &m.subject_ids)).collect();
+        pings.iter().enumerate().any(|(n, p)| pings[..n].contains(p))
+    });
+    assert!(read_back, "no ping was read back from the world's journal");
+    assert!(selections_of("example:tally") > 1, "a consuming condition took more than one ping: {} tallies", selections_of("example:tally"));
 
     // Spec 28: "Verify that indexed evaluation reduces unnecessary evaluations relative to a full scan".
     let (iw, fw) = (work[0], work[1]);
@@ -493,6 +518,35 @@ fn workload_pack() -> ContentPack {
     pack
 }
 
+/// The section 28 workload with, in every template, one more node that a consuming condition wakes for each signal
+/// of the first kind about the instance's subject (a tenth of the hundred events a tick), and that a hard constraint
+/// keeps from ever being selected (addendum 01 section 12.3: "a consuming condition that is never selected again").
+fn held_back_pack() -> ContentPack {
+    let mut pack = workload_pack();
+    for g in pack.graphs.values_mut() {
+        let mut held = NodeDef::new("example:held", "arc", NodeKind::Observe);
+        held.repeat = RepeatPolicy { max_count: u32::MAX, ..held.repeat.clone() };
+        held.eligibility = CondExpr::EventMatched {
+            event_type: "example:signal_0".into(),
+            scope: EventScope::Instance,
+            role_id: None,
+            payload_equals: BTreeMap::new(),
+            consume: Some("example:held".into()),
+        };
+        held.outcomes = vec![outcome("done", CondExpr::Lit(TriBool::True), 1, vec![])];
+        g.add_node(held);
+        g.add_constraint(ConstraintDef {
+            id: "example:never".into(),
+            target_node: Some("example:held".into()),
+            condition: CondExpr::Lit(TriBool::True),
+            hard: true,
+            soft_penalty: 0,
+            reason_code: "EXAMPLE_NEVER".into(),
+        });
+    }
+    pack
+}
+
 struct Run {
     latencies_us: Vec<u64>,
     /// `(tick, bytes)`: the size of the domain's encoded canonical state after the epochs of the ticks asked for.
@@ -521,13 +575,18 @@ fn run_workload(indexed: bool, ticks: usize) -> Run {
 
 /// The workload, with the size of the domain's state taken after the epochs of the ticks in `samples`.
 fn run_workload_sampled(indexed: bool, ticks: usize, samples: &[usize]) -> Run {
+    run_pack_sampled(workload_pack(), indexed, ticks, samples)
+}
+
+/// The workload's world and events driving the templates of `pack`.
+fn run_pack_sampled(pack: ContentPack, indexed: bool, ticks: usize, samples: &[usize]) -> Run {
     let mut world = ReferenceNarrativeWorld::new("world:workload");
     for i in 0..INSTANCES {
         world.add_entity(&format!("ent:{i}"), "thing", true);
     }
     let mut cfg = DomainConfig::new("dom:workload", "world:workload", 1);
     set_path(&mut cfg, indexed);
-    let mut dom = OmenDomain::create_domain(cfg, workload_pack(), &world.capabilities).unwrap();
+    let mut dom = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
     for i in 0..INSTANCES {
         dom.instantiate_graph(&format!("example:watch_{}", i % 10), BTreeMap::from([("subject".to_string(), Value::from(format!("ent:{i}")))]), &format!("start:{i}")).unwrap();
     }
@@ -687,6 +746,39 @@ fn the_section_28_workload_stays_flat_and_bounded_to_10000_ticks() {
     assert!(late <= BUDGET_LATE_MEDIAN_US, "the epoch median of the last thousand ticks, {late} us, exceeds the budget {BUDGET_LATE_MEDIAN_US} us");
     assert!(late * 2 <= early * 3, "the epoch median grows with history: {early} us at first, {late} us at the end");
     assert!(state(10_000) * 2 <= state(1_000) * 3, "the state grows with history: {} bytes at tick 1,000, {} at tick 10,000", state(1_000), state(10_000));
+    if let Some(peak) = peak {
+        assert!(peak <= BUDGET_PEAK_10000_BYTES, "peak working set {peak} bytes exceeds the budget {BUDGET_PEAK_10000_BYTES} bytes");
+    }
+}
+
+/// OM-03.T3, the bound with consuming conditions (spec 28: "Bound memory use with paged journal storage and indexes";
+/// 9.3: "For a historical event trigger, store the event ID and consumption scope"): the section 28 workload with a
+/// consuming condition in every template that a hard constraint keeps from ever being selected, run to 10,000 ticks
+/// on the indexed path. The events it could take are not kept one by one: the state at tick 10,000 is at most 1.5
+/// times the state at tick 1,000, the epoch median stays flat and within the budget, and the peak working set within
+/// its budget (`audit/ba-car-001/BUDGETS.md`, "OM-03.T3, fix round 2"). Release only: `cargo test --release --test
+/// routing_perf -- --ignored --nocapture`.
+#[test]
+#[ignore = "the release measurement of BUDGETS.md OM-03.T3 (fix round 2); run with --release -- --ignored"]
+fn the_section_28_workload_with_a_consuming_condition_never_selected_stays_bounded_to_10000_ticks() {
+    let ticks = 10_000;
+    let run = run_pack_sampled(held_back_pack(), true, ticks, &[1_000, 10_000]);
+    let peak = peak_working_set_bytes();
+    let (early, late) = (median(&run.latencies_us[..1_000]), median(&run.latencies_us[ticks - 1_000..]));
+    let state = |at: usize| run.state_bytes.iter().find(|(t, _)| *t == at).unwrap().1;
+    println!(
+        "held back, indexed, {ticks} ticks: total {:.1} ms; epoch median ticks 1-1,000 {early} us, ticks 9,001-10,000 {late} us; p95 {} us; worst {} us; selected {}; journal {} events; state {} bytes at tick 1,000 and {} bytes at tick 10,000; peak working set {peak:?} bytes",
+        run.total_ms,
+        run.percentile(95),
+        run.latencies_us.iter().max().unwrap(),
+        run.selected,
+        run.journal_len,
+        state(1_000),
+        state(10_000),
+    );
+    assert!(state(10_000) * 2 <= state(1_000) * 3, "the state grows with the events a consuming condition could take: {} bytes at tick 1,000, {} at tick 10,000", state(1_000), state(10_000));
+    assert!(late <= BUDGET_LATE_MEDIAN_US, "the epoch median of the last thousand ticks, {late} us, exceeds the budget {BUDGET_LATE_MEDIAN_US} us");
+    assert!(late * 2 <= early * 3, "the epoch median grows with history: {early} us at first, {late} us at the end");
     if let Some(peak) = peak {
         assert!(peak <= BUDGET_PEAK_10000_BYTES, "peak working set {peak} bytes exceeds the budget {BUDGET_PEAK_10000_BYTES} bytes");
     }

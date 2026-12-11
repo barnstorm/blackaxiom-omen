@@ -310,6 +310,41 @@ pub struct MatchedEvent {
     pub actor_id: Option<String>,
     pub subject_ids: Vec<String>,
     pub payload: Value,
+    /// The event's sequence in the world's journal: the order in which consuming conditions take events (the
+    /// earliest first), and where a paged-out event is read back from (spec 28: "paged journal storage"). 0 in a
+    /// record restored from a checkpoint written before it was kept.
+    pub sequence: u64,
+}
+
+/// Events of one kind that an instance's consuming conditions could take, beyond the record the instance keeps of
+/// that kind, and that it leaves in the world's journal (spec 28: "Bound memory use with paged journal storage and
+/// indexes"; 9.3: "For a historical event trigger, store the event ID and consumption scope"). Events of one kind
+/// (`routing::signature`: the same type, actor and subjects, and the payload fields the conditions read) satisfy the
+/// same conditions, so the instance keeps the earliest in full and counts the rest; each is still taken once, in the
+/// world's order, and read back from the world's journal when the one before it is taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PagedRun {
+    /// The earliest of them, in full: the next a consuming condition of this kind takes.
+    pub next: MatchedEvent,
+    /// How many there are, `next` included.
+    pub count: u64,
+    /// The world sequence of the latest of them: the run ends there.
+    pub last_sequence: u64,
+}
+
+impl PagedRun {
+    pub fn to_value(&self) -> Value {
+        Value::map([("next", self.next.to_value()), ("count", (self.count as i64).into()), ("last_sequence", (self.last_sequence as i64).into())])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let count = req_int(v, "count")?;
+        let last_sequence = req_int(v, "last_sequence")?;
+        if count < 1 || last_sequence < 0 {
+            return Err(bad("a paged run counts at least one event at a sequence that is not negative"));
+        }
+        Ok(PagedRun { next: MatchedEvent::from_value(req(v, "next")?)?, count: count as u64, last_sequence: last_sequence as u64 })
+    }
 }
 
 /// Monotonically sequenced narrative journal event with causal references (spec 23).
@@ -354,6 +389,9 @@ pub struct GraphInstance {
     pub event_last_tick: BTreeMap<String, Tick>,
     /// Contextual matched world event records delivered to this instance (spec 9.3, OM-03.T1).
     pub matched_events: Vec<MatchedEvent>,
+    /// Event kind (`routing::signature`) -> the events of it a consuming condition could take beyond the record kept
+    /// of the kind, left in the world's journal ([`PagedRun`]).
+    pub paged_events: BTreeMap<String, PagedRun>,
     /// The idempotency keys of the effect edges processed for this instance, `edge id|source occurrence id` (spec
     /// 10: "Process effect edges once for each matching committed source occurrence and edge ID. Record their
     /// idempotency keys").
@@ -419,6 +457,7 @@ impl GraphInstance {
             seen_event_types: BTreeSet::new(),
             event_last_tick: BTreeMap::new(),
             matched_events: Vec::new(),
+            paged_events: BTreeMap::new(),
             processed_edge_keys: BTreeSet::new(),
             node_suspensions: BTreeMap::new(),
             consumed_events: BTreeMap::new(),
@@ -712,6 +751,7 @@ impl MatchedEvent {
             ("actor_id", self.actor_id.as_deref().map_or(Value::Null, Value::from)),
             ("subject_ids", strs(self.subject_ids.iter().cloned())),
             ("payload", self.payload.clone()),
+            ("sequence", (self.sequence as i64).into()),
         ])
     }
 
@@ -723,6 +763,11 @@ impl MatchedEvent {
             actor_id: opt_str(v, "actor_id")?,
             subject_ids: str_list(req(v, "subject_ids")?)?,
             payload: req(v, "payload")?.clone(),
+            sequence: match opt_int(v, "sequence")? {
+                None => 0,
+                Some(n) if n >= 0 => n as u64,
+                Some(_) => return Err(bad("field \"sequence\" must not be negative")),
+            },
         })
     }
 }
@@ -809,6 +854,12 @@ impl GraphInstance {
                 m.insert("consumed_events".into(), Value::Map(self.consumed_events.iter().map(|(c, ids)| (c.clone(), strs(ids.iter().cloned()))).collect()));
             }
         }
+        // Likewise only when events are left in the world's journal.
+        if !self.paged_events.is_empty() {
+            if let Value::Map(m) = &mut val {
+                m.insert("paged_events".into(), Value::Map(self.paged_events.iter().map(|(k, r)| (k.clone(), r.to_value())).collect()));
+            }
+        }
         val
     }
 
@@ -843,6 +894,11 @@ impl GraphInstance {
             matched_events: match v.get("matched_events") {
                 None => Vec::new(),
                 Some(_) => records(v, "matched_events", MatchedEvent::from_value)?,
+            },
+            paged_events: match v.get("paged_events") {
+                None => BTreeMap::new(),
+                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), PagedRun::from_value(x)?))).collect::<Result<_>>()?,
+                Some(_) => return Err(bad("field \"paged_events\" must be a map")),
             },
             processed_edge_keys: str_set(req(v, "processed_edge_keys")?)?,
             node_suspensions: match v.get("node_suspensions") {

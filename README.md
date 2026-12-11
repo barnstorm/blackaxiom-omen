@@ -290,12 +290,21 @@ without a context (`event_last_tick`); a record (`matched_events`), when an `eve
 could ever be satisfied by it. An instance-scoped condition keeps events about the instance (its id, or an entity its
 context names). A role-scoped one keeps every event of its type, unless the role is fixed or from the context and
 forbids replacement, when only events about its one entity are kept. An event published again under its id is kept
-once. A record is kept for each event a consuming condition could still take; any other event is kept only if the
-instance has no record yet that its conditions cannot tell it from (the same type, actor, subjects, and values of the
-payload fields its conditions read or that name an entity), so an instance's history is bounded by what its
-conditions can tell apart (spec 9.3, 28; `tests/consumption.rs`). `OmenDomain::last_epoch_work()` says what the last epoch examined. Tests: `tests/routing_cases.rs`,
+once. An event is kept only if the instance has no record yet that its conditions cannot tell it from (the same
+type, actor, subjects, and values of the payload fields its conditions read or that name an entity). Events of a kept
+kind that a consuming condition could still take are each pending work (AT-07), and they are not kept one by one:
+the instance keeps the earliest in full and counts the rest, which stay in the world's journal
+(`GraphInstance::paged_events`, a `PagedRun` per kind: `next`, `count`, `last_sequence`). When a selection takes the
+earliest, the one after it is read back from the world's journal (`events_page_since`) before the selection changes
+anything; each is taken once, in the world's order, with its own id as the selection's cause. A world that no longer
+holds it stops the epoch with `EpochResult::history_gap` and the candidate left eligible (`HISTORY_GAP: ..`), and the
+selection is made once the world has it again (spec 20). Consuming conditions take the earliest matching event by its
+world sequence (`MatchedEvent::sequence`). So an instance's history is bounded by what its conditions can tell apart,
+whether or not a consuming condition ever takes what it could (spec 9.3, 28; `tests/consumption.rs`). The records of
+events that were taken, and their ids under each consumption scope, are kept, as the occurrences they caused are.
+`OmenDomain::last_epoch_work()` says what the last epoch examined. Tests: `tests/routing_cases.rs`,
 `tests/routing_perf.rs`, `tests/event_context.rs`; the section 28 measurement and its budget are in
-`audit/ba-car-001/BUDGETS.md` ("OM-03.T3", with the 10,000-tick run of fix round 1).
+`audit/ba-car-001/BUDGETS.md` ("OM-03.T3", with the 10,000-tick runs of fix rounds 1 and 2).
 
 ## How competing candidates are arbitrated
 

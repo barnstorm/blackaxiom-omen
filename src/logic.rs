@@ -152,8 +152,9 @@ pub fn evaluate_cond(
     EvalResult { value: val, leaves }
 }
 
-/// The recorded events an `event_matched` condition matches, in the order they were recorded, less those already
-/// consumed under `consume`; `None` when the role it reads is not bound.
+/// The recorded events an `event_matched` condition matches, less those already consumed under `consume`, and the
+/// next event of each run of events left in the world's journal that it matches (`GraphInstance::paged_events`,
+/// never consumed: a run's events are taken in only to be consumed); `None` when the role it reads is not bound.
 fn matching_events<'a>(
     event_type: &'a str,
     scope: EventScope,
@@ -178,7 +179,7 @@ fn matching_events<'a>(
     };
     let entities = entities?;
     let consumed = consume.and_then(|c| inst.consumed_events.get(c));
-    Some(inst.matched_events.iter().filter(move |ev| {
+    Some(inst.matched_events.iter().chain(inst.paged_events.values().map(|r| &r.next)).filter(move |ev| {
         ev.event_type == event_type
             && payload_equals.iter().all(|(k, expected)| ev.payload.get(k) == Some(expected))
             && (scope == EventScope::Global || entities.iter().any(|e| event_mentions(ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload, e)))
@@ -187,15 +188,17 @@ fn matching_events<'a>(
 }
 
 /// What a selection on `expr` consumes (spec 9.3, AT-07): for each `event_matched` condition with a consumption scope
-/// that holds outside a negation, its scope and the earliest matching event not yet consumed there. The caller
-/// records them, so that each event authorizes one selection in its scope.
+/// that holds outside a negation, its scope and the earliest matching event not yet consumed there, by its sequence
+/// in the world's journal (records restored without one come first, in the order recorded). The caller records them,
+/// so that each event authorizes one selection in its scope; an event that is the next of a run left in the world's
+/// journal is taken into the records first.
 pub fn events_to_consume(expr: &CondExpr, inst: &GraphInstance, bindings: &BTreeMap<String, Vec<String>>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     fn walk(e: &CondExpr, inst: &GraphInstance, bindings: &BTreeMap<String, Vec<String>>, out: &mut Vec<(String, String)>) {
         match e {
             CondExpr::All(xs) | CondExpr::Any(xs) => xs.iter().for_each(|x| walk(x, inst, bindings, out)),
             CondExpr::EventMatched { event_type, scope, role_id, payload_equals, consume: Some(c) } => {
-                if let Some(first) = matching_events(event_type, *scope, role_id.as_deref(), payload_equals, Some(c), inst, bindings).and_then(|mut it| it.next()) {
+                if let Some(first) = matching_events(event_type, *scope, role_id.as_deref(), payload_equals, Some(c), inst, bindings).and_then(|it| it.min_by_key(|ev| ev.sequence)) {
                     out.push((c.clone(), first.event_id.clone()));
                 }
             }

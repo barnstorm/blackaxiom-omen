@@ -139,10 +139,25 @@ traces.
 
 ## 10. The bound on event records (9.3, 28)
 
-An instance keeps a record for each world event a consuming `event_matched` condition could take (it authorizes a
-selection of its own), and otherwise one record for each kind of event its conditions can tell apart: the same type,
-actor and subjects, and the same values of the payload fields its `event_matched` conditions read and of those that
-name an entity. Measured in `audit/ba-car-001/BUDGETS.md` ("OM-03.T3, fix round 1").
+An instance keeps one record of each kind of world event its conditions can tell apart: the same type, actor and
+subjects, and the same values of the payload fields its `event_matched` conditions read and of those that name an
+entity. Events of a kind it keeps a record of that a consuming `event_matched` condition could take (each authorizes a
+selection of its own) are left in the world's journal: the instance keeps the earliest of them in full and counts the
+rest, up to the latest one's world sequence (`GraphInstance::paged_events`: kind -> `PagedRun { next, count,
+last_sequence }`, in the checkpoint and the state hash, written only when not empty). A selection that takes the
+earliest first reads the one after it back from the world's journal; a journal that no longer holds it stops the epoch
+(`EpochResult::history_gap`, the candidate left eligible with `HISTORY_GAP: ..`; spec 20) and the selection is made when
+the world has it again. A consuming condition takes the earliest matching event by its world sequence
+(`MatchedEvent::sequence`, in the checkpoint; 0 in a record restored from a checkpoint written before it, which then
+comes first in the order recorded). Every such event is taken once, in the world's order, with its own id, as if each
+had been kept. This bounds an instance's records by what its conditions can tell apart whether or not a consuming
+condition ever takes what it could (spec 28: "Bound memory use with paged journal storage and indexes"). It requires
+the world to keep the events a consuming condition has still to take until they are taken (spec 27.2: "The provider
+checkpoint shall include all committed world events consumed by the CNG"). Measured in `audit/ba-car-001/BUDGETS.md`
+("OM-03.T3, fix round 1" and "fix round 2"; `tests/routing_perf.rs ::
+the_section_28_workload_with_a_consuming_condition_never_selected_stays_bounded_to_10000_ticks`). The records of
+events that were taken, and their ids under each consumption scope (spec 9.3: "store the event ID and consumption
+scope"), are kept, as are the occurrences they caused.
 
 ## 11. New journal records
 
@@ -158,5 +173,7 @@ name an entity. Measured in `audit/ba-car-001/BUDGETS.md` ("OM-03.T3, fix round 
    addendum restarts it at the newer frontier under spec 20, because resuming would evaluate the old frontier's
    narrative state against the new world (spec 20: "The CNG shall not combine data from different revisions in one
    evaluation").
-3. Section 10 bounds the records of events no consuming condition can take. An event a consuming condition can still
-   take is kept until it is taken, so a consuming condition that is never selected again keeps every such event.
+3. Section 10 leaves the events a consuming condition has still to take in the world's journal, so a world must keep
+   them until they are taken; one that does not stops the narrative's selections with `HISTORY_GAP` until it has them
+   again. The specification asks the provider's checkpoint to include "all committed world events consumed by the
+   CNG", and a world that trims its journal sooner (a host's own world may) is the owner's to allow or not.
