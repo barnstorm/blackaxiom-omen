@@ -245,8 +245,13 @@ the instances.
 - `OmenDomain::activation_trace()` and `explain_activation(graph)` give each decision once: the tick, the trigger,
   the event, the context, the key, and `ACTIVATED` with the instance or the reason for the refusal. The trace is
   carried in the checkpoint, so a loaded game explains the decisions made before the save.
-- A fixed or context role binds only an entity of its `entity_type` (the world answers `entity_is_of_type`); one
-  started by a host with an entity of another type leaves the role unbound and the node `BINDING_UNAVAILABLE`.
+- A fixed or context role binds only an entity the world says is of its `entity_type`
+  (`WorldView::entity_type_answer`, an `EntityTypeAnswer`). By default the world's list of the entities of the type
+  answers it, so an entity of a type the world lists none of is refused like one of another type. A world that cannot
+  say (a failed read) binds nothing; only a world that declares it keeps no entity types (`NotAnswered`; over NEXUS, a
+  provider that answers the `entities_of_type` query `UNSUPPORTED`) leaves the role to availability and eligibility.
+  A trigger refuses with `ROLE_CONSTRAINT`; an instance a host started with such an entity leaves the role unbound and
+  the node `BINDING_UNAVAILABLE`. See `omen_addendum_01.md` section 8.
 
 Tests: `tests/graph_triggers.rs`, `tests/contract.rs`.
 

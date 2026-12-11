@@ -23,18 +23,16 @@ pub trait WorldView {
     fn entity_available(&self, entity_id: &str) -> Option<bool>;
     fn entity_attr(&self, entity_id: &str, key: &str) -> Option<Value>;
     fn entities_of_type(&self, entity_type: &str) -> Vec<String>;
-    /// Whether the entity is of the type (spec 11: "A role definition shall specify entity type"; 11.1 step 4: "Apply
-    /// type, availability, and eligibility predicates"). `None` when the world cannot say. The default asks for the
-    /// entities of the type: listed, it is of the type; not listed among others that are, it is not; with none
-    /// listed the world does not say (it may keep no entity of the type, or not answer for types at all). A world that
-    /// knows an entity's type answers it directly.
-    fn entity_is_of_type(&self, entity_id: &str, entity_type: &str) -> Option<bool> {
-        let listed = self.entities_of_type(entity_type);
-        if listed.is_empty() {
-            None
-        } else {
-            Some(listed.iter().any(|e| e == entity_id))
-        }
+    /// What the world says of the entity's type (spec 11: "A role definition shall specify entity type"; 11.1 step 4:
+    /// "Apply type, availability, and eligibility predicates"). The default reads `entities_of_type` as the world's
+    /// whole list of the entities of that type: listed, the entity is of the type; not listed, it is not, also when the
+    /// list is empty (the world holds no entity of the type). A world that cannot answer now (a read that failed)
+    /// answers [`EntityTypeAnswer::CannotSay`], which binds nothing (spec 9.1: "An unknown value shall not authorize a
+    /// selection"). A world that keeps no entity types (a game's own world need not; rule 1) declares so with
+    /// [`EntityTypeAnswer::NotAnswered`] (spec 20: "Use structured capability declarations for optional operations"),
+    /// and a role's type then refuses nothing.
+    fn entity_type_answer(&self, entity_id: &str, entity_type: &str) -> EntityTypeAnswer {
+        EntityTypeAnswer::from_listed(entity_id, &self.entities_of_type(entity_type))
     }
     fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64>;
     fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool>;
@@ -54,6 +52,31 @@ pub trait WorldView {
         }
         let next_cursor = events.last().map_or(after_cursor, |e| e.sequence);
         Ok((events, next_cursor))
+    }
+}
+
+/// What a world says of an entity's type, for a role's type check (spec 11, 11.1 step 4). See
+/// [`WorldView::entity_type_answer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityTypeAnswer {
+    /// The entity is of the type.
+    Of,
+    /// The entity is not of the type: the world holds it as another, or holds no entity of the type.
+    NotOf,
+    /// The world answers for types and cannot say now (a read failed): an unknown, which binds nothing (spec 9.1).
+    CannotSay,
+    /// The world declares that it does not answer for entity types (spec 20; rule 1): the type refuses nothing.
+    NotAnswered,
+}
+
+impl EntityTypeAnswer {
+    /// The answer a world's whole list of the entities of a type gives: listed is [`Self::Of`], else [`Self::NotOf`].
+    pub fn from_listed(entity_id: &str, listed: &[String]) -> Self {
+        if listed.iter().any(|e| e == entity_id) {
+            EntityTypeAnswer::Of
+        } else {
+            EntityTypeAnswer::NotOf
+        }
     }
 }
 
@@ -229,8 +252,12 @@ impl WorldView for ReferenceNarrativeWorld {
     fn entities_of_type(&self, entity_type: &str) -> Vec<String> {
         self.entities.values().filter(|e| e.etype == entity_type).map(|e| e.id.clone()).collect()
     }
-    fn entity_is_of_type(&self, entity_id: &str, entity_type: &str) -> Option<bool> {
-        self.entities.get(entity_id).map(|e| e.etype == entity_type)
+    fn entity_type_answer(&self, entity_id: &str, entity_type: &str) -> EntityTypeAnswer {
+        // The reference world holds every entity it has, each with its one type.
+        match self.entities.get(entity_id) {
+            Some(e) if e.etype == entity_type => EntityTypeAnswer::Of,
+            _ => EntityTypeAnswer::NotOf,
+        }
     }
     fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64> {
         self.relationships.get(&(src.into(), dst.into(), dimension.into())).copied()

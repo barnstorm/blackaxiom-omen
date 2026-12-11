@@ -4127,14 +4127,16 @@ pub const FAILURE_POLICY_TOKEN: &str = "failure_policy";
 
 /// The number of a domain id (`occurrence:12` is 12), for the order in which ids were allocated.
 
-/// Why `entity` may not fill `role` for its type (spec 11: "A role definition shall specify entity type"; 11.1 step 4):
-/// the world says it is not of the role's type. A world that cannot say refuses nothing on the type: a world need not
-/// answer for types (rule 1), and what it cannot establish is left to the role's availability and the node's
-/// eligibility, where an unknown authorizes nothing (spec 9.1).
+/// Why `entity` may not fill `role` for its type (spec 11: "A role definition shall specify entity type"; 11.1 step 4:
+/// "Apply type, availability, and eligibility predicates"): the world says it is not of the role's type, or cannot say
+/// (spec 9.1: "An unknown value shall not authorize a selection"). Only a world that declares it does not answer for
+/// types (spec 20; rule 1) leaves the role to what it does answer, the entity's availability and the node's eligibility.
 fn wrong_entity_type(world: &dyn WorldView, role: &crate::schema::RoleDef, entity: &str) -> Option<String> {
-    match world.entity_is_of_type(entity, &role.entity_type) {
-        Some(false) => Some(format!("is of the wrong entity type; the role takes {}", role.entity_type)),
-        Some(true) | None => None,
+    use crate::provider::EntityTypeAnswer;
+    match world.entity_type_answer(entity, &role.entity_type) {
+        EntityTypeAnswer::Of | EntityTypeAnswer::NotAnswered => None,
+        EntityTypeAnswer::NotOf => Some(format!("is of the wrong entity type; the role takes {}", role.entity_type)),
+        EntityTypeAnswer::CannotSay => Some(format!("is of an entity type the world cannot say; the role takes {}", role.entity_type)),
     }
 }
 

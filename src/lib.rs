@@ -27,7 +27,7 @@ pub use domain::{
 pub use decision::{DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
 pub use logic::{CondExpr, EvalResult, EventScope, TriBool};
 pub use nexus_world::ProviderView;
-pub use provider::{ReferenceNarrativeWorld, WorldView};
+pub use provider::{EntityTypeAnswer, ReferenceNarrativeWorld, WorldView};
 pub use schema::{
     ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind, EscalationStep, GraphDef,
     FailurePolicy, GraphTrigger, InvalidationRule, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef,

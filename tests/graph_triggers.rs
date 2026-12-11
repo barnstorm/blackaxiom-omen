@@ -728,14 +728,56 @@ fn the_activation_trace_survives_a_checkpoint() {
     assert_eq!(restored.activation_trace().len(), 5);
 }
 
-/// A world that answers every question of the reference world except the entities of a type, which it does not list
-/// (a host's own world need not answer for types; AGENTS.md rule 1). `listed` stands for a world that lists some.
-struct TypesUnlisted {
+/// How a test world answers for entity types: by listing the entities of each type (the trait's default reading of
+/// `entities_of_type`), by saying it cannot say (a read that failed), or by declaring that it does not answer for
+/// types at all (a host's own world may keep none; AGENTS.md rule 1, spec 20 "structured capability declarations").
+enum Types {
+    Listed(BTreeMap<String, Vec<String>>),
+    CannotSay,
+    NotAnswered,
+}
+
+/// A world that answers every question of the reference world except the entities of a type, which it answers as
+/// `types` says.
+struct TypesAsDeclared {
+    inner: ReferenceNarrativeWorld,
+    types: Types,
+}
+
+impl omen::WorldView for TypesAsDeclared {
+    fn world_id(&self) -> &str { self.inner.world_id() }
+    fn tick(&self) -> nexus::Tick { self.inner.tick() }
+    fn revision(&self) -> u64 { self.inner.revision() }
+    fn cursor(&self) -> u64 { self.inner.cursor() }
+    fn capabilities(&self) -> std::collections::BTreeSet<String> { self.inner.capabilities() }
+    fn entity_available(&self, entity_id: &str) -> Option<bool> { self.inner.entity_available(entity_id) }
+    fn entity_attr(&self, entity_id: &str, key: &str) -> Option<Value> { self.inner.entity_attr(entity_id, key) }
+    fn entities_of_type(&self, entity_type: &str) -> Vec<String> {
+        match &self.types {
+            Types::Listed(listed) => listed.get(entity_type).cloned().unwrap_or_default(),
+            Types::CannotSay | Types::NotAnswered => Vec::new(),
+        }
+    }
+    fn entity_type_answer(&self, entity_id: &str, entity_type: &str) -> omen::EntityTypeAnswer {
+        match &self.types {
+            Types::Listed(_) => omen::EntityTypeAnswer::from_listed(entity_id, &self.entities_of_type(entity_type)),
+            Types::CannotSay => omen::EntityTypeAnswer::CannotSay,
+            Types::NotAnswered => omen::EntityTypeAnswer::NotAnswered,
+        }
+    }
+    fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64> { self.inner.relationship(src, dst, dimension) }
+    fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool> { self.inner.observer_knows(observer_id, fact_id) }
+    fn fact(&self, key: &str) -> Option<Value> { self.inner.fact(key) }
+    fn events_since(&self, after_cursor: u64) -> Vec<nexus::Event> { self.inner.events_since(after_cursor) }
+}
+
+/// A world whose types are only listed: the default `WorldView::entity_type_answer`, nothing overridden.
+struct ListsTypes {
     inner: ReferenceNarrativeWorld,
     listed: BTreeMap<String, Vec<String>>,
 }
 
-impl omen::WorldView for TypesUnlisted {
+impl omen::WorldView for ListsTypes {
     fn world_id(&self) -> &str { self.inner.world_id() }
     fn tick(&self) -> nexus::Tick { self.inner.tick() }
     fn revision(&self) -> u64 { self.inner.revision() }
@@ -750,37 +792,110 @@ impl omen::WorldView for TypesUnlisted {
     fn events_since(&self, after_cursor: u64) -> Vec<nexus::Event> { self.inner.events_since(after_cursor) }
 }
 
-/// OM-01.T1 with a world that does not say an entity's type (spec 9.1: an unknown authorizes nothing by itself; rule
-/// 1: the world slot may be the game's own code). A world that lists no entity of the role's type does not establish
-/// that the entity is of another, so the type refuses nothing and the role binds on what the world does answer, its
-/// availability; a world that lists entities of the type and leaves this one out says it is not of the type.
-#[test]
-fn a_world_that_does_not_list_the_type_refuses_nothing_on_it_and_one_that_lists_others_does() {
+/// The trigger of the theft template with the suspect's role taking `suspect_type`.
+fn theft_pack(suspect_type: &str) -> ContentPack {
     let mut context_map = BTreeMap::new();
     context_map.insert("suspect".to_string(), "$subject".to_string());
     context_map.insert("place".to_string(), "location".to_string());
     let trigger = GraphTrigger { id: "trigger:theft".into(), event_type: Some("example:theft_committed".into()), condition: None, context_map, max_instances: None, cooldown_ticks: 0, dedup_key: vec!["suspect".into()], priority: 0 };
-    let mut pack = ContentPack::new("example:unlisted", "1");
-    pack.add_graph(inquiry_template_with_trigger(trigger));
-    let mut inner = ReferenceNarrativeWorld::new("world:unlisted");
+    let mut g = inquiry_template_with_trigger(trigger);
+    g.roles.get_mut("example:suspect").unwrap().entity_type = suspect_type.into();
+    let mut pack = ContentPack::new("example:typed", "1");
+    pack.add_graph(g);
+    pack
+}
+
+fn typed_world() -> ReferenceNarrativeWorld {
+    let mut inner = ReferenceNarrativeWorld::new("world:typed");
     inner.add_entity("person:alice", "person", true);
     inner.add_entity("person:bob", "person", true);
     inner.add_entity("loc:market", "location", true);
     inner.advance_tick(1);
     inner.emit_event_with("example:theft_committed", None, vec!["person:alice".into()], Value::map([("location", "loc:market".into())]));
-    let caps = inner.capabilities.clone();
+    inner
+}
 
-    let world = TypesUnlisted { inner: inner.clone(), listed: BTreeMap::new() };
-    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:unlisted", "world:unlisted", 1), pack.clone(), &caps).unwrap();
-    let r = dom.process_epoch(&world, 16).unwrap();
-    assert_eq!((dom.instances.len(), r.occurrences_selected), (1, 1), "{:?}", dom.activation_trace());
-    let inst = dom.instances.values().next().unwrap();
-    assert_eq!(inst.bindings["example:suspect"].entities, vec!["person:alice".to_string()]);
+/// OM-01.T1, "valid contextual roles", when the world lists no entity of the role's type (spec 11: "A role definition
+/// shall specify entity type"; 11.1 step 4: "Apply type, availability, and eligibility predicates"; 9.1: "An unknown
+/// value shall not authorize a selection"). A world that lists persons and locations and no vessel says that the
+/// person is not a vessel: the person fills no vessel role and nothing starts, with the reason in the trace. Only a
+/// world that declares it does not answer for types (spec 20: "Use structured capability declarations for optional
+/// operations"; rule 1) lets the role bind on what it does answer; a world that cannot say binds nothing.
+#[test]
+fn a_world_that_lists_no_entity_of_the_role_s_type_binds_none_and_only_a_world_that_does_not_answer_types_binds_without_it() {
+    let caps = typed_world().capabilities.clone();
+    let listed = BTreeMap::from([
+        ("person".to_string(), vec!["person:alice".to_string(), "person:bob".to_string()]),
+        ("location".to_string(), vec!["loc:market".to_string()]),
+    ]);
+    let run = |world: &dyn omen::WorldView, suspect_type: &str| {
+        let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:typed", "world:typed", 1), theft_pack(suspect_type), &caps).unwrap();
+        let r = dom.process_epoch(world, 16).unwrap();
+        (dom, r.occurrences_selected)
+    };
 
-    let listed = BTreeMap::from([("person".to_string(), vec!["person:bob".to_string()]), ("location".to_string(), vec!["loc:market".to_string()])]);
-    let world = TypesUnlisted { inner, listed };
-    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:unlisted", "world:unlisted", 1), pack, &caps).unwrap();
-    dom.process_epoch(&world, 16).unwrap();
+    // The verifier's case, with the trait's default answer: persons and locations listed, no vessel.
+    let world = ListsTypes { inner: typed_world(), listed: listed.clone() };
+    let (dom, selected) = run(&world, "example:vessel");
+    assert_eq!((dom.instances.len(), selected), (0, 0), "a person fills no vessel role: {:?}", dom.activation_trace());
+    let last = dom.activation_trace().last().unwrap();
+    assert!(!last.activated);
+    assert_eq!(last.reason, "ROLE_CONSTRAINT: context role example:suspect entity person:alice is of the wrong entity type; the role takes example:vessel");
+    // The same world binds the person to a person role.
+    let (dom, selected) = run(&world, "person");
+    assert_eq!((dom.instances.len(), selected), (1, 1), "{:?}", dom.activation_trace());
+    assert_eq!(dom.instances.values().next().unwrap().bindings["example:suspect"].entities, vec!["person:alice".to_string()]);
+    // A world that lists persons and leaves this one out says it is not one.
+    let world = ListsTypes { inner: typed_world(), listed: BTreeMap::from([("person".to_string(), vec!["person:bob".to_string()]), ("location".to_string(), vec!["loc:market".to_string()])]) };
+    let (dom, _) = run(&world, "person");
     assert!(dom.instances.is_empty());
     assert_eq!(dom.activation_trace().last().unwrap().reason, "ROLE_CONSTRAINT: context role example:suspect entity person:alice is of the wrong entity type; the role takes person");
+    // A world that lists nothing at all lists no location and no person either: nothing binds (the roles are checked
+    // in id order, so the place is refused first).
+    let world = ListsTypes { inner: typed_world(), listed: BTreeMap::new() };
+    let (dom, _) = run(&world, "person");
+    assert!(dom.instances.is_empty());
+    assert_eq!(dom.activation_trace().last().unwrap().reason, "ROLE_CONSTRAINT: context role example:place entity loc:market is of the wrong entity type; the role takes location");
+
+    // A world that cannot say (its read failed) authorizes nothing.
+    let world = TypesAsDeclared { inner: typed_world(), types: Types::CannotSay };
+    let (dom, _) = run(&world, "example:vessel");
+    assert!(dom.instances.is_empty());
+    assert_eq!(dom.activation_trace().last().unwrap().reason, "ROLE_CONSTRAINT: context role example:place entity loc:market is of an entity type the world cannot say; the role takes location");
+
+    // A world that declares it does not answer for types binds the role on what it does answer, its availability.
+    let world = TypesAsDeclared { inner: typed_world(), types: Types::NotAnswered };
+    let (dom, selected) = run(&world, "example:vessel");
+    assert_eq!((dom.instances.len(), selected), (1, 1), "{:?}", dom.activation_trace());
+    assert_eq!(dom.instances.values().next().unwrap().bindings["example:suspect"].entities, vec!["person:alice".to_string()]);
+    let world = TypesAsDeclared { inner: typed_world(), types: Types::Listed(listed) };
+    let (dom, _) = run(&world, "example:vessel");
+    assert!(dom.instances.is_empty(), "the same answers given as a list refuse the vessel role");
+}
+
+/// OM-01.T1 for a host-started instance (spec 11.1 step 2: "Resolve fixed, context, and inherited roles"): a world
+/// that lists no vessel does not let a person fill a fixed vessel role, and the node waits with the reason.
+#[test]
+fn a_fixed_role_takes_no_entity_when_the_world_lists_none_of_its_type() {
+    let mut g = GraphDef::new("example:fixed_vessel", 1);
+    g.arcs.push("example:main".into());
+    let mut ship = RoleDef::dynamic("example:ship", "example:vessel");
+    ship.mode = RoleMode::Fixed("person:alice".into());
+    ship.require_available = true;
+    g.add_role(ship);
+    let mut sail = NodeDef::new("example:sail", "example:main", NodeKind::Narrative);
+    sail.roles = vec!["example:ship".into()];
+    sail.eligibility = CondExpr::Lit(TriBool::True);
+    sail.outcomes.push(OutcomeDef { id: "sailed".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] });
+    g.add_node(sail);
+    let mut pack = ContentPack::new("example:fixed", "1");
+    pack.add_graph(g);
+    let world = ListsTypes { inner: typed_world(), listed: BTreeMap::from([("person".to_string(), vec!["person:alice".to_string()])]) };
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:fixed", "world:typed", 1), pack, &world.inner.capabilities).unwrap();
+    let inst = dom.instantiate_graph("example:fixed_vessel", BTreeMap::new(), "cmd:sail").unwrap();
+    let r = dom.process_epoch(&world, 16).unwrap();
+    assert_eq!(r.occurrences_selected, 0);
+    assert!(dom.instances[&inst].bindings.get("example:ship").is_none(), "a person is not bound as the vessel");
+    let why = r.deferred.iter().find(|(i, n, _)| *i == inst && n == "example:sail").map(|(_, _, w)| w.clone()).unwrap();
+    assert_eq!(why, "BINDING_UNAVAILABLE: fixed role example:ship entity person:alice is of the wrong entity type; the role takes example:vessel");
 }

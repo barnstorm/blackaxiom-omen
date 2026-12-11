@@ -4,7 +4,7 @@
 //! given to a domain through `ProviderView`, which answers the domain's `WorldView` questions with the
 //! shared query shapes (`nexus::SharedQuery`). This module links only NEXUS.
 
-use crate::provider::WorldView;
+use crate::provider::{EntityTypeAnswer, WorldView};
 use nexus::{json, ErrorCode, Observer, Provider, Receipt, Result, SharedQuery, Tick, Value};
 use std::collections::BTreeSet;
 
@@ -68,6 +68,24 @@ impl WorldView for ProviderView<'_> {
             .query_at(None, &SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value(), &self.observer)
             .map(|p| p.items.iter().filter_map(|i| i.get("id").and_then(Value::as_str).map(str::to_string)).collect())
             .unwrap_or_default()
+    }
+
+    /// The shared `entities_of_type` query answers the type: the entity is listed, or it is not (the world holds no
+    /// entity of the type, or holds it as another). A provider that answers the query `UNSUPPORTED` (NEXUS's code for
+    /// an operation it does not offer) declares that it does not answer for types (spec 20; rule 1); any other failed
+    /// read cannot say, and binds nothing (spec 9.1).
+    fn entity_type_answer(&self, entity_id: &str, entity_type: &str) -> EntityTypeAnswer {
+        match self.provider.query_at(None, &SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value(), &self.observer) {
+            Ok(page) => {
+                if page.items.iter().any(|i| i.get("id").and_then(Value::as_str) == Some(entity_id)) {
+                    EntityTypeAnswer::Of
+                } else {
+                    EntityTypeAnswer::NotOf
+                }
+            }
+            Err(e) if e.code == ErrorCode::Unsupported => EntityTypeAnswer::NotAnswered,
+            Err(_) => EntityTypeAnswer::CannotSay,
+        }
     }
 
     fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64> {

@@ -49,8 +49,9 @@ template without a controller written for the template.
 
 **Ownership.** Which template applies to a state change is declared content, evaluated by OMEN. A host that wants to
 decide it instead declares no triggers and calls `instantiate_graph` (rule 1: every part optional). This is the
-reading of D9 for OM-01; `BA-CAR-001-decisions.md` 5.2 ("Does OMEN itself start a graph? No.") and the settlement
-comment at `tests/developments.rs` (D5) say the opposite and are listed in section 12.
+reading of D9 for OM-01; `BA-CAR-001-decisions.md` 5.2 ("Does OMEN itself start a graph? No.") says the opposite and
+is listed in section 12. The settlement test `tests/developments.rs ::
+a_host_starts_a_graph_with_its_context_when_the_world_changes` agrees with this section since settlement `d5aed4d`.
 
 ## 2. An obligation's deadline disposition (amends 17)
 
@@ -111,11 +112,23 @@ makes the content invalid.
 
 ## 8. Role entity types (11, 11.1)
 
-A fixed or context role does not bind an entity the world says is not of the role's `entity_type`.
-`WorldView::entity_is_of_type` asks it, answered by default from `entities_of_type`: listed, the entity is of the type;
-left out while others are listed, it is not; with none listed the world does not say, and the type refuses nothing (a
-world need not answer for types, rule 1; what it cannot establish is left to availability and eligibility, where an
-unknown authorizes nothing, spec 9.1). An inherited role whose source role may bind outside its own cardinality is a validation error at
+A fixed or context role binds an entity only when the world says it is of the role's `entity_type` (11.1 step 4), or
+when the world declares that it does not answer for types. `WorldView::entity_type_answer(entity, type)` returns an
+`EntityTypeAnswer`:
+
+| Answer | Meaning | The role |
+|---|---|---|
+| `Of` | The entity is of the type. | binds |
+| `NotOf` | The world holds it as another type, or holds no entity of the type. | refuses: `.. is of the wrong entity type; the role takes <type>` |
+| `CannotSay` | The world answers for types and cannot say now (a read failed). | refuses: `.. is of an entity type the world cannot say; the role takes <type>` (spec 9.1: "An unknown value shall not authorize a selection") |
+| `NotAnswered` | The world declares that it keeps no entity types (spec 20: "Use structured capability declarations for optional operations"; rule 1). | the type refuses nothing; availability and eligibility still apply |
+
+The default answer reads `entities_of_type(type)` as the world's whole list of the entities of that type: listed is
+`Of`, anything else `NotOf`, including an empty list. Over NEXUS (`ProviderView`) the shared `entities_of_type` query
+answers it the same way; a provider that answers that query `UNSUPPORTED` declares `NotAnswered`, and any other failed
+read is `CannotSay`. A trigger refuses with `ROLE_CONSTRAINT: context role <r> entity <e> ..`; an instance a host
+started leaves the role unbound and its nodes wait with `BINDING_UNAVAILABLE: <fixed|context> role <r> entity <e> ..`
+(`tests/graph_triggers.rs`, `tests/contract.rs`). An inherited role whose source role may bind outside its own cardinality is a validation error at
 the inherited role (25.1 step 3).
 
 ## 9. Traces in the checkpoint (23, 27.1)
@@ -138,8 +151,9 @@ name an entity. Measured in `audit/ba-car-001/BUDGETS.md` ("OM-03.T3, fix round 
 
 ## 12. Disagreements for the owner
 
-1. Section 1 against `BA-CAR-001-decisions.md` 5.2 and the settlement comment at `tests/developments.rs:520-531`
-   (D5: "which template applies is the host's answer, not OMEN's choice"). The code follows D9 for OM-01.
+1. Section 1 against `BA-CAR-001-decisions.md` 5.2 ("Does OMEN itself start a graph? No."). The code follows D9 for
+   OM-01. (The settlement comment at `tests/developments.rs` that said the same was corrected in settlement
+   `d5aed4d` and now agrees with section 1.)
 2. Section 6: spec 19.1 says a later call "shall resume the unfinished epoch before processing a newer frontier"; this
    addendum restarts it at the newer frontier under spec 20, because resuming would evaluate the old frontier's
    narrative state against the new world (spec 20: "The CNG shall not combine data from different revisions in one

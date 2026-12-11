@@ -15,16 +15,28 @@ fn s(x: &str) -> Value {
     x.into()
 }
 
+/// How the mock answers the shared `entities_of_type` query.
+#[derive(Clone, Copy, PartialEq)]
+enum TypeQuery {
+    /// It lists `individual:7` as an individual once an event names it, and nothing else.
+    Answer,
+    /// It does not answer the query (`UNSUPPORTED`): a world that keeps no entity types (rule 1).
+    Unsupported,
+    /// The read fails (`PROVIDER_UNAVAILABLE`).
+    Failing,
+}
+
 struct TinyWorld {
     tick: Tick,
     rev: u64,
     events: Vec<Event>,
     attrs: Vec<(String, String, Value)>,
+    types: TypeQuery,
 }
 
 impl TinyWorld {
     fn new() -> Self {
-        TinyWorld { tick: 0, rev: 0, events: Vec::new(), attrs: Vec::new() }
+        TinyWorld { tick: 0, rev: 0, events: Vec::new(), attrs: Vec::new(), types: TypeQuery::Answer }
     }
     fn frontier(&self) -> Frontier {
         Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
@@ -59,7 +71,15 @@ impl Provider for TinyWorld {
         Ok(self.frontier())
     }
     fn query_at(&self, _f: Option<&Frontier>, q: &Value, _o: &Observer) -> Result<ProjectionPage> {
-        let items = match SharedQuery::try_from_value(q)?.expect("shared query") {
+        let query = SharedQuery::try_from_value(q)?.expect("shared query");
+        if let SharedQuery::EntitiesOfType { .. } = &query {
+            match self.types {
+                TypeQuery::Answer => {}
+                TypeQuery::Unsupported => return Err(nexus::NexusError::new(nexus::ErrorCode::Unsupported, "this world keeps no entity types")),
+                TypeQuery::Failing => return Err(nexus::NexusError::new(nexus::ErrorCode::ProviderUnavailable, "the world is not answering")),
+            }
+        }
+        let items = match query {
             SharedQuery::EntityAttr { entity_id, key } => self.attrs.iter().filter(|(e, k, _)| e == &entity_id && k == &key).map(|(_, _, v)| Value::map([("value", v.clone())])).collect(),
             SharedQuery::EntityAvailable { entity_id } => vec![Value::map([("available", (entity_id == "individual:7").into())])],
             SharedQuery::EntitiesOfType { entity_type } if entity_type == "individual" && self.events.iter().any(|e| e.subject_ids.iter().any(|s| s == "individual:7")) => {
@@ -303,4 +323,50 @@ fn a_committed_world_event_starts_the_template_declared_for_it_through_the_compo
     // The next tick reads nothing new and starts nothing.
     comp.step_tick(&mut world, None, Some(&mut dom), &obs, 3, 100).unwrap();
     assert_eq!(dom.instances.len(), 1);
+}
+
+/// OM-01.T1 on the composition path (spec 11.1 step 4: "Apply type, availability, and eligibility predicates"; 9.1:
+/// "An unknown value shall not authorize a selection"; spec 20: "Use structured capability declarations for optional
+/// operations"). Through the composition tick and `ProviderView`, a world that answers the shared `entities_of_type`
+/// query with individuals and no vessel says the individual is not a vessel: nothing starts and the trace says why. A
+/// read that fails authorizes nothing. A world that answers the query `UNSUPPORTED` (NEXUS's code for an operation a
+/// provider does not offer) declares that it does not answer for types, and the role binds on what it does answer.
+#[test]
+fn through_the_composition_a_role_s_entity_type_refuses_an_entity_the_world_does_not_list_as_one() {
+    let run = |types: TypeQuery| {
+        let json = r#"{
+          "pack_id": "example:typed", "version": "1",
+          "graphs": {"example:voyage": {
+            "roles": [{"id": "example:ship", "entity_type": "example:vessel", "mode": "context", "context_key": "ship"}],
+            "nodes": [{"id": "example:sail", "kind": "narrative", "roles": ["example:ship"], "outcomes": [{"id": "sailed", "order": 1}]}],
+            "completion_condition": {"op": "outcome_is", "node": "example:sail", "outcome": "sailed"},
+            "activation_triggers": [{"id": "example:on_launch", "event_type": "example:launched", "context_map": {"ship": "$subject"}, "dedup_key": ["ship"]}]
+          }}
+        }"#;
+        let pack = omen::load::content_pack(&nexus::json::parse(json).unwrap()).unwrap();
+        let mut world = TinyWorld::new();
+        world.types = types;
+        let mut dom = OmenDomain::create_domain(DomainConfig::new("d8", "tiny:world", 1), pack, &caps()).unwrap();
+        let obs = Observer::unrestricted("coord");
+        let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), narrative: Some("omen:d8".into()), ..Slots::default() };
+        let mut comp = Composition::new("sess:typed", &slots, &[&world]).unwrap();
+        world.emit("example:launched", "individual:7");
+        let rep = comp.step_tick(&mut world, None, Some(&mut dom), &obs, 1, 100).unwrap();
+        let selected = rep.narrative_epoch.unwrap().get("occurrences_selected").and_then(Value::as_int);
+        (dom, selected)
+    };
+
+    let (dom, selected) = run(TypeQuery::Answer);
+    assert_eq!((dom.instances.len(), selected), (0, Some(0)), "an individual is not a vessel: {:?}", dom.activation_trace());
+    let last = dom.activation_trace().last().unwrap();
+    assert_eq!((last.activated, last.event_id.as_deref()), (false, Some("tiny:ev:1")));
+    assert_eq!(last.reason, "ROLE_CONSTRAINT: context role example:ship entity individual:7 is of the wrong entity type; the role takes example:vessel");
+
+    let (dom, selected) = run(TypeQuery::Failing);
+    assert_eq!((dom.instances.len(), selected), (0, Some(0)));
+    assert_eq!(dom.activation_trace().last().unwrap().reason, "ROLE_CONSTRAINT: context role example:ship entity individual:7 is of an entity type the world cannot say; the role takes example:vessel");
+
+    let (dom, selected) = run(TypeQuery::Unsupported);
+    assert_eq!((dom.instances.len(), selected), (1, Some(1)), "{:?}", dom.activation_trace());
+    assert_eq!(dom.instances.values().next().unwrap().bindings["example:ship"].entities, vec!["individual:7".to_string()]);
 }
