@@ -11,6 +11,28 @@ use omen::{
 };
 use std::collections::BTreeMap;
 
+/// The reference world as a world that keeps no entity types and declares so (`EntityTypeAnswer::NotAnswered`; spec
+/// 20, rule 1): a role binds whoever the context names, so a role can be filled by someone the world does not know,
+/// whose availability it cannot say. A world that answers for types refuses such an entity at binding instead
+/// (`tests/graph_triggers.rs`).
+struct Untyped<'a>(&'a ReferenceNarrativeWorld);
+
+impl omen::WorldView for Untyped<'_> {
+    fn world_id(&self) -> &str { self.0.world_id() }
+    fn tick(&self) -> nexus::Tick { self.0.tick() }
+    fn revision(&self) -> u64 { self.0.revision() }
+    fn cursor(&self) -> u64 { self.0.cursor() }
+    fn capabilities(&self) -> std::collections::BTreeSet<String> { self.0.capabilities() }
+    fn entity_available(&self, entity_id: &str) -> Option<bool> { self.0.entity_available(entity_id) }
+    fn entity_attr(&self, entity_id: &str, key: &str) -> Option<Value> { self.0.entity_attr(entity_id, key) }
+    fn entities_of_type(&self, entity_type: &str) -> Vec<String> { self.0.entities_of_type(entity_type) }
+    fn entity_type_answer(&self, _entity_id: &str, _entity_type: &str) -> omen::EntityTypeAnswer { omen::EntityTypeAnswer::NotAnswered }
+    fn relationship(&self, src: &str, dst: &str, dimension: &str) -> Option<i64> { self.0.relationship(src, dst, dimension) }
+    fn observer_knows(&self, observer_id: &str, fact_id: &str) -> Option<bool> { self.0.observer_knows(observer_id, fact_id) }
+    fn fact(&self, key: &str) -> Option<Value> { self.0.fact(key) }
+    fn events_since(&self, after_cursor: u64) -> Vec<nexus::Event> { self.0.events_since(after_cursor) }
+}
+
 fn node(id: &str, kind: NodeKind, eligibility: CondExpr) -> NodeDef {
     let mut n = NodeDef::new(id, "arc", kind);
     n.eligibility = eligibility;
@@ -102,14 +124,15 @@ fn every_unselected_candidate_is_listed(indexed: bool) {
     let mut world = ReferenceNarrativeWorld::new("world:deferral");
     world.add_entity("person:a", "person", true);
     let mut dom = domain(indexed, &world);
-    // a and b are about someone the world does not know: whether they are available is unknown.
+    // a and b are about someone the world does not know: whether they are available is unknown. The world keeps no
+    // entity types, so the role takes them.
     let a = start(&mut dom, "example:reasons", "person:stranger", "start:a");
     let b = start(&mut dom, "example:reasons", "person:stranger", "start:b");
 
     // Epoch 1, budget 3: a's `done`, b's `done`, then the stage, which a takes (the same score; a is first in
     // instance order). The budget is spent with a's and b's `late` still eligible.
     world.advance_tick(1);
-    let r = dom.process_epoch(&world, 3).unwrap();
+    let r = dom.process_epoch(&Untyped(&world), 3).unwrap();
     assert_eq!(r.occurrences_selected, 3);
     assert!(r.work_limit_reached, "eligible candidates were left for want of budget");
     let common = [
@@ -133,7 +156,7 @@ fn every_unselected_candidate_is_listed(indexed: bool) {
 
     // Epoch 2, budget 1: a's `late` is selected; b's is left for the budget again.
     world.advance_tick(1);
-    let r = dom.process_epoch(&world, 1).unwrap();
+    let r = dom.process_epoch(&Untyped(&world), 1).unwrap();
     assert_eq!(r.occurrences_selected, 1);
     assert!(r.work_limit_reached);
     assert_eq!(reasons(&r, &a).iter().find(|(n, _)| n == "example:late").unwrap().1, "REPEAT_EXHAUSTED");
@@ -142,7 +165,7 @@ fn every_unselected_candidate_is_listed(indexed: bool) {
     // Epoch 3, budget 1: b's `late` is selected and the budget is spent exactly. Nothing that could be selected
     // is left, so no limit was reached.
     world.advance_tick(1);
-    let r = dom.process_epoch(&world, 1).unwrap();
+    let r = dom.process_epoch(&Untyped(&world), 1).unwrap();
     assert_eq!(r.occurrences_selected, 1);
     assert!(!r.work_limit_reached, "the budget was spent and nothing eligible was left: {:?}", r.deferred);
     assert_eq!(reasons(&r, &b).iter().find(|(n, _)| n == "example:late").unwrap().1, "REPEAT_EXHAUSTED");
@@ -153,7 +176,7 @@ fn every_unselected_candidate_is_listed(indexed: bool) {
     world.advance_tick(1);
     world.add_entity("person:stranger", "person", false);
     world.add_entity("ghost:1", "ghost", true);
-    let r = dom.process_epoch(&world, 0).unwrap();
+    let r = dom.process_epoch(&Untyped(&world), 0).unwrap();
     assert_eq!(r.occurrences_selected, 0);
     assert!(r.work_limit_reached, "`nobody` can be selected now and the budget is nothing");
     for instance in [&a, &b] {
@@ -166,7 +189,7 @@ fn every_unselected_candidate_is_listed(indexed: bool) {
     dom.submit_input("suspend:b", "core:suspend_instance", None, Value::map([("instance_id", b.as_str().into())])).unwrap();
     let c = start(&mut dom, "example:chain", "person:a", "start:c");
     world.advance_tick(1);
-    let r = dom.process_epoch(&world, 8).unwrap();
+    let r = dom.process_epoch(&Untyped(&world), 8).unwrap();
     assert_eq!(r.occurrences_selected, 3, "a's `nobody`, and the chain's two nodes");
     assert!(!r.work_limit_reached);
     assert!(reasons(&r, &b).is_empty(), "b is suspended");
@@ -174,7 +197,7 @@ fn every_unselected_candidate_is_listed(indexed: bool) {
     assert_eq!(reasons(&r, &a).len(), 8);
     dom.submit_input("resume:b", "core:resume_instance", None, Value::map([("instance_id", b.as_str().into())])).unwrap();
     world.advance_tick(1);
-    let r = dom.process_epoch(&world, 8).unwrap();
+    let r = dom.process_epoch(&Untyped(&world), 8).unwrap();
     assert_eq!(r.occurrences_selected, 1, "b's `nobody`");
     assert_eq!(reasons(&r, &b).len(), 8, "b runs again and is listed again");
 }
@@ -198,12 +221,12 @@ fn a_node_the_last_selection_made_eligible_is_deferred_for_the_budget_and_select
         let mut dom = domain(indexed, &world);
         let c = start(&mut dom, "example:chain", "person:a", "start:c");
         world.advance_tick(1);
-        let r = dom.process_epoch(&world, 1).unwrap();
+        let r = dom.process_epoch(&Untyped(&world), 1).unwrap();
         assert_eq!(r.occurrences_selected, 1);
         assert_eq!(reasons(&r, &c), list(&[("example:first", "REPEAT_EXHAUSTED"), ("example:second", "WORK_LIMIT_REACHED")]), "indexed: {indexed}");
         assert!(r.work_limit_reached, "indexed: {indexed}");
         world.advance_tick(1);
-        let r = dom.process_epoch(&world, 1).unwrap();
+        let r = dom.process_epoch(&Untyped(&world), 1).unwrap();
         assert_eq!(r.occurrences_selected, 1, "the pending work was preserved");
         assert!(!r.work_limit_reached, "indexed: {indexed}");
         assert!(dom.instances[&c].occurrences.values().any(|o| o.node_id == "example:second"));
@@ -221,7 +244,7 @@ fn the_candidate_explanation_gives_each_reason_its_status_and_names_the_owner_of
     let a = start(&mut dom, "example:reasons", "person:stranger", "start:a");
     let b = start(&mut dom, "example:reasons", "person:stranger", "start:b");
     world.advance_tick(1);
-    let r = dom.process_epoch(&world, 3).unwrap();
+    let r = dom.process_epoch(&Untyped(&world), 3).unwrap();
     let holder = dom.instances[&a].occurrences.values().find(|o| o.node_id == "example:stage").unwrap().occurrence_id.clone();
 
     let expected = [
@@ -238,7 +261,7 @@ fn the_candidate_explanation_gives_each_reason_its_status_and_names_the_owner_of
     assert_eq!(deferred.len(), expected.len());
     let before = dom.state_hash();
     for (node, status, reason, deferred_as) in expected {
-        let explained = dom.explain_candidate(&b, node, &world).unwrap();
+        let explained = dom.explain_candidate(&b, node, &Untyped(&world)).unwrap();
         assert_eq!((explained.status, explained.reason.as_str()), (status, reason), "{node}");
         assert!(deferred.contains(&(node.to_string(), deferred_as.to_string())), "{node}: the epoch's reason");
         let owners = if node == "example:stage" { vec![("example:stage".to_string(), holder.clone())] } else { vec![] };
@@ -246,6 +269,6 @@ fn the_candidate_explanation_gives_each_reason_its_status_and_names_the_owner_of
     }
     assert_eq!(dom.state_hash(), before, "explaining changes nothing");
     // The eligibility leaves are there for a node whose eligibility was read.
-    let not_yet = dom.explain_candidate(&b, "example:not_yet", &world).unwrap();
+    let not_yet = dom.explain_candidate(&b, "example:not_yet", &Untyped(&world)).unwrap();
     assert_eq!((not_yet.eval.value, not_yet.eval.leaves.len()), (TriBool::False, 1));
 }
