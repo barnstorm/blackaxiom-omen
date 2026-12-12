@@ -32,13 +32,33 @@ The content schema is version 2 (`load::CONTENT_SCHEMA_VERSION`): a pack declare
 - The `substitute` failure policy (spec 8): the loader refuses it. Fail, retry, resolve, suspend and invalidate are built.
 - Binding scopes (spec 11: "stable within its scope"): a binding is the instance's; invariant 7 checks cardinality, distinctness, replacement policy and history, not a scope.
 - Using a valid assignment from a partial binding search where a graph permits it (spec 11.1): a partial search is never used.
-- Request fields spec 16 lists that the outbox does not carry: binding references, schema version, expected provider revision. A configurable late-result disposition (16.2): a late result is always journaled and changes nothing.
+- A configurable late-result disposition (spec 16.2): a late result is always journaled and changes nothing.
 - An archived reference policy (invariant 1): every reference must resolve.
 - Property-based tests and fault injection at every outbox boundary (spec 30.1, last paragraph).
 - Resuming an unfinished epoch at its old frontier once the world has moved on (spec 19.1): the provider gives no
   snapshot of the old frontier, so the work is restarted at the new one and the restart recorded (spec 20;
   `omen_addendum_01.md` section 6).
 - A retained-trace limit (spec 28): the selection and activation traces are kept whole, in the checkpoint as well.
+
+## Pending request records
+
+Spec 16: "An external request shall contain request ID, occurrence ID, attempt number, target adapter, action type,
+parameters, binding references, schema version, expected provider revision where applicable, creation tick, deadline,
+correlation ID, and status." Both `OmenDomain::read_pending_requests` (`ExternalRequest`) and
+`NarrativeRunner::pending_requests` carry all of these fields, beside `instance_id`, `graph_id` and `actor_id` (read at
+the top level by NEXUS B6 under NEXUS §14):
+
+- `binding_references`: a list of external entity references (`BindingReference`: `{role_id, provider_id, world_id,
+  entity_type, entity_id}`, spec 6), one per bound entity on the occurrence's roles in canonical `role_id` order (or
+  the held role and entity on `core:place_hold` / `core:release_hold`); `[]` when no roles are bound.
+- `schema_version`: integer (`REQUEST_SCHEMA_VERSION`, currently `1`).
+- `expected_provider_revision`: the world provider's committed `Frontier.revision` string (via
+  `WorldView::provider_revision`, defaulting to `r<revision>`) on `"world"` requests after an epoch has read a
+  frontier, updated to the latest observed revision on retry; `Null` (`None`) on `"host"` and `"disclosure"` requests.
+
+A host reading `NarrativeRunner::pending_requests` sees these three fields added beside the existing keys; existing
+fields and NEXUS's `PendingRequest` contract are unchanged, and checkpoints written before these fields were added
+restore cleanly with defaults (`[]`, `1`, `None`). See `omen_addendum_01.md` section 13. Tests: `tests/contract.rs`.
 
 ## Conditions the world answers
 

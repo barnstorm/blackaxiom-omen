@@ -370,3 +370,274 @@ fn through_the_composition_a_role_s_entity_type_refuses_an_entity_the_world_does
     assert_eq!((dom.instances.len(), selected), (1, Some(1)), "{:?}", dom.activation_trace());
     assert_eq!(dom.instances.values().next().unwrap().bindings["example:ship"].entities, vec!["individual:7".to_string()]);
 }
+
+/// Spec 16 ("An external request shall contain request ID, occurrence ID, attempt number, target adapter, action type,
+/// parameters, binding references, schema version, expected provider revision where applicable, creation tick,
+/// deadline, correlation ID, and status") and spec 6 ("Every external reference shall include provider ID, world ID,
+/// entity type, and entity ID"): every pending request OMEN hands the composition carries those fields, survives
+/// retry and checkpoint restore, and keeps old checkpoints readable.
+#[test]
+fn pending_requests_carry_spec_16_binding_references_schema_version_and_expected_provider_revision() {
+    struct QueuingWorld {
+        inner: TinyWorld,
+        submitted: Vec<Intent>,
+    }
+
+    impl Provider for QueuingWorld {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = self.inner.describe();
+            d.capabilities.insert(cap::ACTION_SUBMIT.into());
+            d.capabilities.insert(cap::ACTION_STATUS.into());
+            d
+        }
+        fn get_frontier(&self, scope: &str) -> Result<Frontier> {
+            self.inner.get_frontier(scope)
+        }
+        fn query_at(&self, f: Option<&Frontier>, q: &Value, o: &Observer) -> Result<ProjectionPage> {
+            if let Ok(Some(SharedQuery::EntitiesOfType { entity_type })) = SharedQuery::try_from_value(q) {
+                if entity_type == "place" {
+                    return Ok(ProjectionPage {
+                        frontier: self.inner.frontier(),
+                        items: vec![Value::map([("id", s("place:hall")), ("entity_type", s("place"))])],
+                    });
+                }
+            }
+            self.inner.query_at(f, q, o)
+        }
+        fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+            self.inner.read_events(scope, after, through, filter, o, limit)
+        }
+        fn submit(&mut self, intent: &Intent) -> Result<nexus::Receipt> {
+            self.submitted.push(intent.clone());
+            Ok(nexus::Receipt::new(&intent.operation_id, Status::Queued))
+        }
+        fn status(&self, operation_id: &str) -> Result<nexus::Receipt> {
+            Ok(nexus::Receipt::new(operation_id, Status::Queued))
+        }
+    }
+
+    impl Advance for QueuingWorld {
+        fn advance_to(&mut self, target: Tick, budget: usize) -> Result<Frontier> {
+            self.inner.advance_to(target, budget)
+        }
+    }
+
+    let mut g = GraphDef::new("example:trial", 1);
+    g.completion_condition = CondExpr::Lit(TriBool::False);
+    let mut witness = RoleDef::dynamic("example:witness", "individual");
+    witness.hold = Some(omen::schema::RoleHold { refuses: vec!["example:leave".into()], reason: "summoned".into() });
+    g.add_role(witness);
+    let mut venue = RoleDef::dynamic("example:venue", "place");
+    venue.mode = omen::schema::RoleMode::Fixed("place:hall".into());
+    venue.require_available = false;
+    g.add_role(venue);
+
+    let mut act = NodeDef::new("example:act", "arc", NodeKind::WorldAction);
+    act.roles = vec!["example:witness".into(), "example:venue".into()];
+    act.failure_policy = omen::schema::FailurePolicy::Retry { max_attempts: 2 };
+    act.start_effects = vec![
+        NarrativeEffect::RequestWorldAction {
+            action_type: "example:testify".into(),
+            actor_role: Some("example:witness".into()),
+            parameters: Value::map([("under_oath", true.into())]),
+        },
+        NarrativeEffect::RequestHostTask {
+            task_type: "example:prompt".into(),
+            parameters: Value::map([("line", s("state your name"))]),
+        },
+        NarrativeEffect::RequestDisclosure {
+            audience_id: "audience:court".into(),
+            content_ref: "example:brief".into(),
+            parameters: Value::map([("sealed", false.into())]),
+        },
+    ];
+    act.outcomes = vec![OutcomeDef { id: "done".into(), when: CondExpr::RequestResultIs { expected: "completed".into() }, order: Some(1), effects: vec![] }];
+    g.add_node(act);
+
+    let mut unscoped = NodeDef::new("example:unscoped", "arc", NodeKind::WorldAction);
+    unscoped.start_effects = vec![NarrativeEffect::RequestWorldAction {
+        action_type: "example:record".into(),
+        actor_role: None,
+        parameters: Value::map([]),
+    }];
+    unscoped.outcomes = vec![OutcomeDef { id: "done".into(), when: CondExpr::RequestResultIs { expected: "completed".into() }, order: Some(1), effects: vec![] }];
+    g.add_node(unscoped);
+
+    let mut pack = ContentPack::new("example:spec16", "1");
+    pack.add_graph(g);
+
+    // Emit two events before tick 1 so world cursor (2) differs from Frontier.revision ("r1").
+    let mut world = QueuingWorld { inner: TinyWorld::new(), submitted: Vec::new() };
+    world.inner.emit("example:note", "individual:7");
+    world.inner.emit("example:note", "individual:7");
+
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d9", "tiny:world", 1), pack.clone(), &caps()).unwrap();
+    dom.instantiate_graph("example:trial", Default::default(), "start:1").unwrap();
+    let obs = Observer::unrestricted("coord");
+    let slots = Slots { clock: "host:clock".into(), world: Some("tiny:world".into()), narrative: Some("omen:d9".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:spec16", &slots, &[&world]).unwrap();
+    comp.assign_execution_authority("example:testify", Some("individual:7"), "example:trial").unwrap();
+
+    let rep = comp.step_tick(&mut world, None, Some(&mut dom), &obs, 1, 100).unwrap();
+    assert_eq!(world.inner.frontier().revision.0, "r1");
+    assert_eq!(world.inner.frontier().cursor, 2);
+    assert_eq!(rep.routed_requests.len(), 3, "place_hold, testify, and record are routed to the world: {:?}", rep.routed_requests);
+    assert!(rep.routed_requests.iter().all(|r| r.get("outcome").and_then(Value::as_str) == Some("queued")), "{:?}", rep.routed_requests);
+    nexus::conformance::check_pending_requests(&dom).expect("pending requests conform to NEXUS PendingRequest");
+
+    let pending = NarrativeRunner::pending_requests(&dom);
+    assert_eq!(pending.len(), 5, "3 world + 1 host + 1 disclosure: {pending:?}");
+    let by_action = |action: &str| pending.iter().find(|r| r.get("action_type").and_then(Value::as_str) == Some(action)).unwrap_or_else(|| panic!("{action} missing from {pending:?}"));
+
+    let venue_ref = Value::map([
+        ("role_id", s("example:venue")),
+        ("provider_id", s("tiny:world")),
+        ("world_id", s("tiny:world")),
+        ("entity_type", s("place")),
+        ("entity_id", s("place:hall")),
+    ]);
+    let witness_ref = Value::map([
+        ("role_id", s("example:witness")),
+        ("provider_id", s("tiny:world")),
+        ("world_id", s("tiny:world")),
+        ("entity_type", s("individual")),
+        ("entity_id", s("individual:7")),
+    ]);
+    let both_refs = Value::List(vec![venue_ref.clone(), witness_ref.clone()]);
+
+    let testify = by_action("example:testify");
+    assert_eq!(testify.get("schema_version"), Some(&Value::Int(1)));
+    assert_eq!(testify.get("expected_provider_revision"), Some(&s("r1")), "world request carries the provider's Frontier.revision, not cursor");
+    assert_eq!(testify.get("binding_references"), Some(&both_refs), "roles ordered canonically with each role's entity_type");
+
+    // Typed outbox record matches the pending-request contract record.
+    let typed_testify = dom.read_pending_requests(Some("world")).into_iter().find(|r| r.action_type == "example:testify").unwrap();
+    assert_eq!(typed_testify.schema_version, omen::REQUEST_SCHEMA_VERSION);
+    assert_eq!(typed_testify.expected_provider_revision.as_deref(), Some("r1"));
+    assert_eq!(
+        typed_testify.binding_references,
+        vec![
+            omen::BindingReference {
+                role_id: "example:venue".into(),
+                provider_id: "tiny:world".into(),
+                world_id: "tiny:world".into(),
+                entity_type: "place".into(),
+                entity_id: "place:hall".into(),
+            },
+            omen::BindingReference {
+                role_id: "example:witness".into(),
+                provider_id: "tiny:world".into(),
+                world_id: "tiny:world".into(),
+                entity_type: "individual".into(),
+                entity_id: "individual:7".into(),
+            },
+        ]
+    );
+
+    let hold = by_action("core:place_hold");
+    assert_eq!(hold.get("schema_version"), Some(&Value::Int(1)));
+    assert_eq!(hold.get("expected_provider_revision"), Some(&s("r1")));
+    assert_eq!(hold.get("binding_references"), Some(&Value::List(vec![witness_ref.clone()])));
+
+    let record = by_action("example:record");
+    assert_eq!(record.get("schema_version"), Some(&Value::Int(1)));
+    assert_eq!(record.get("expected_provider_revision"), Some(&s("r1")));
+    assert_eq!(record.get("binding_references"), Some(&Value::List(vec![])), "a node with no roles has an empty binding_references list");
+
+    let host_task = by_action("example:prompt");
+    assert_eq!(host_task.get("schema_version"), Some(&Value::Int(1)));
+    assert_eq!(host_task.get("expected_provider_revision"), Some(&Value::Null), "provider revision is not applicable to host tasks");
+    assert_eq!(host_task.get("binding_references"), Some(&both_refs));
+
+    let disclose = by_action("core:disclose");
+    assert_eq!(disclose.get("schema_version"), Some(&Value::Int(1)));
+    assert_eq!(disclose.get("expected_provider_revision"), Some(&Value::Null), "provider revision is not applicable to disclosures");
+    assert_eq!(disclose.get("binding_references"), Some(&both_refs));
+
+    // Advance world to revision "r2" and fail testify attempt 1 -> retry creates attempt 2 carrying "r2".
+    comp.step_tick(&mut world, None, Some(&mut dom), &obs, 2, 100).unwrap();
+    assert_eq!(world.inner.frontier().revision.0, "r2");
+    let first_id = testify.get("request_id").and_then(Value::as_str).unwrap().to_string();
+    NarrativeRunner::submit_narrative_input(
+        &mut dom,
+        "fail:testify:1",
+        "core:record_task_result",
+        Value::map([("request_id", s(&first_id)), ("status", s("failed"))]),
+    )
+    .unwrap();
+    let after_retry = NarrativeRunner::pending_requests(&dom);
+    let retried = after_retry.iter().find(|r| r.get("action_type").and_then(Value::as_str) == Some("example:testify")).unwrap();
+    assert_ne!(retried.get("request_id").and_then(Value::as_str), Some(first_id.as_str()));
+    assert_eq!(retried.get("attempt"), Some(&Value::Int(2)));
+    assert_eq!(retried.get("schema_version"), Some(&Value::Int(1)));
+    assert_eq!(retried.get("expected_provider_revision"), Some(&s("r2")));
+    assert_eq!(retried.get("binding_references"), Some(&Value::List(vec![venue_ref.clone(), witness_ref.clone()])));
+    nexus::conformance::check_pending_requests(&dom).unwrap();
+
+    // Checkpoint and restore preserve all spec 16 fields identically.
+    let cp = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("d9", "tiny:world", 1), pack.clone(), &caps()).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.state_hash(), dom.state_hash());
+    assert_eq!(NarrativeRunner::pending_requests(&restored), after_retry);
+    assert_eq!(restored.read_pending_requests(None), dom.read_pending_requests(None));
+
+    // A checkpoint written before these fields existed restores cleanly with defaults.
+    let Value::Map(mut body) = cp.get("body").cloned().unwrap() else { panic!("body") };
+    let Value::Map(mut state) = body.get("state").cloned().unwrap() else { panic!("state") };
+    state.remove("world_revision");
+    if let Some(Value::Map(outbox)) = state.get_mut("outbox") {
+        for req in outbox.values_mut() {
+            if let Value::Map(m) = req {
+                m.remove("binding_references");
+                m.remove("schema_version");
+                m.remove("expected_provider_revision");
+            }
+        }
+    }
+    let stripped_state = Value::Map(state);
+    body.insert("state_hash".into(), nexus::json::hash(&stripped_state).into());
+    body.insert("state".into(), stripped_state);
+    let legacy_body = Value::Map(body);
+    let legacy_cp = Value::map([("body", legacy_body.clone()), ("checksum", nexus::json::hash(&legacy_body).into())]);
+    let mut legacy = OmenDomain::create_domain(DomainConfig::new("d9", "tiny:world", 1), pack.clone(), &caps()).unwrap();
+    legacy.restore_checkpoint(&legacy_cp).unwrap();
+    let legacy_pending = NarrativeRunner::pending_requests(&legacy);
+    let legacy_req = legacy_pending.iter().find(|r| r.get("action_type").and_then(Value::as_str) == Some("example:testify")).unwrap();
+    assert_eq!(legacy_req.get("schema_version"), Some(&Value::Int(1)));
+    assert_eq!(legacy_req.get("binding_references"), Some(&Value::List(vec![])));
+    assert_eq!(legacy_req.get("expected_provider_revision"), Some(&Value::Null));
+
+    // Standalone ReferenceNarrativeWorld: provider_revision defaults to r<revision>, provider_id to world_id.
+    let mut ref_world = ReferenceNarrativeWorld::new("ref:world");
+    ref_world.add_entity("person:a", "individual", true);
+    ref_world.add_entity("person:b", "individual", true);
+    ref_world.add_entity("place:hall", "place", true);
+    assert_eq!(ref_world.revision(), 3);
+    let mut standalone = OmenDomain::create_domain(DomainConfig::new("d9s", "ref:world", 1), pack, &ref_world.capabilities()).unwrap();
+    standalone.instantiate_graph("example:trial", Default::default(), "start:s").unwrap();
+    standalone.process_epoch(&ref_world, 100).unwrap();
+    let sp = NarrativeRunner::pending_requests(&standalone);
+    let st = sp.iter().find(|r| r.get("action_type").and_then(Value::as_str) == Some("example:testify")).unwrap();
+    assert_eq!(st.get("schema_version"), Some(&Value::Int(1)));
+    assert_eq!(st.get("expected_provider_revision"), Some(&s("r3")));
+    assert_eq!(
+        st.get("binding_references"),
+        Some(&Value::List(vec![
+            Value::map([
+                ("role_id", s("example:venue")),
+                ("provider_id", s("ref:world")),
+                ("world_id", s("ref:world")),
+                ("entity_type", s("place")),
+                ("entity_id", s("place:hall")),
+            ]),
+            Value::map([
+                ("role_id", s("example:witness")),
+                ("provider_id", s("ref:world")),
+                ("world_id", s("ref:world")),
+                ("entity_type", s("individual")),
+                ("entity_id", s("person:a")),
+            ]),
+        ]))
+    );
+}

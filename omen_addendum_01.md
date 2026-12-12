@@ -15,8 +15,8 @@ a version 1 pack is a valid version 2 pack.
 
 **Checkpoint format:** 1 (`omen::domain::CHECKPOINT_FORMAT_VERSION`), with the optional body field of section 9.
 
-Sections 1 to 3 change the content schema (spec 7.1, 17). Sections 4 to 11 are configuration, run-time behaviour and
-records within what the specification requires, made concrete; each names the sentence it implements.
+Sections 1 to 3 change the content schema (spec 7.1, 17). Sections 4 to 11 and 13 are configuration, run-time behaviour
+and records within what the specification requires, made concrete; each names the sentence it implements.
 
 ## 1. Graph activation triggers (amends 7.1, 7.2; OM-01)
 
@@ -177,3 +177,31 @@ scope"), are kept, as are the occurrences they caused.
    them until they are taken; one that does not stops the narrative's selections with `HISTORY_GAP` until it has them
    again. The specification asks the provider's checkpoint to include "all committed world events consumed by the
    CNG", and a world that trims its journal sooner (a host's own world may) is the owner's to allow or not.
+
+## 13. Pending request records (6, 16; NEXUS 12.3, 14)
+
+`ExternalRequest` (returned by `OmenDomain::read_pending_requests`) and each entry of
+`NarrativeRunner::pending_requests` carry all fields required by spec 16 and spec 6, beside NEXUS 14's top-level
+`graph_id` and `actor_id`:
+
+- `binding_references`: ordered list of `{role_id, provider_id, world_id, entity_type, entity_id}` (`BindingReference`),
+  one per entity bound to the occurrence's roles (sorted by `role_id`, preserving collective order), or the held role
+  and entity on `core:place_hold` / `core:release_hold`; empty list `[]` when no roles are bound.
+- `schema_version`: integer (`REQUEST_SCHEMA_VERSION` = `1`).
+- `expected_provider_revision`: the world provider's opaque committed frontier revision (`Frontier.revision` through
+  `ProviderView`, `r<revision>` by default on `WorldView::provider_revision`) for `"world"` requests after an epoch has
+  read a frontier; `Null` (`None`) for `"host"` and `"disclosure"` requests, where a world provider revision does not
+  apply. Updated on retry (`FailurePolicy::Retry`) to the latest world provider revision observed by the domain.
+
+In the checkpoint (`ExternalRequest::to_value`), `binding_references` (when empty), `schema_version` (when `1`),
+`expected_provider_revision` (when `None`), and the domain's `world_revision` / `world_provider_id` (when `None`) are
+omitted so checkpoints written before these fields were added restore and hash cleanly with defaults (`[]`, `1`,
+`None`). `NarrativeRunner::pending_requests` always includes all three keys.
+
+**Migration for hosts reading `NarrativeRunner::pending_requests`:** additive only. Existing keys (`request_id`,
+`instance_id`, `graph_id`, `occurrence_id`, `actor_id`, `target_adapter`, `action_type`, `parameters`, `created_tick`,
+`deadline_tick`, `correlation_id`, `attempt`, `status`) are unchanged, and NEXUS's `PendingRequest::from_value` and
+`conformance::check_pending_requests` ignore narrative-specific keys beyond the pinned contract fields. A host that
+inspects request bindings, schema version, or expected world revision may read `binding_references`, `schema_version`,
+and `expected_provider_revision` directly from each entry (`tests/contract.rs ::
+pending_requests_carry_spec_16_binding_references_schema_version_and_expected_provider_revision`).

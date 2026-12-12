@@ -16,8 +16,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// that matched a trigger is the world's predicate or the owner's decision (rule 3; D4).
 pub trait WorldView {
     fn world_id(&self) -> &str;
+    /// The world provider's instance identifier for external entity references (spec 6: "Every external reference
+    /// shall include provider ID, world ID, entity type, and entity ID"). Defaults to `world_id()`.
+    fn provider_id(&self) -> &str {
+        self.world_id()
+    }
     fn tick(&self) -> Tick;
     fn revision(&self) -> u64;
+    /// The world provider's opaque revision token at the current frontier (NEXUS §4 `Frontier.revision`; OMEN spec
+    /// 16 "expected provider revision where applicable"). Defaults to `r<revision>` for views that carry only a
+    /// numeric revision; `ProviderView` answers the provider's exact `Frontier.revision`.
+    fn provider_revision(&self) -> String {
+        format!("r{}", self.revision())
+    }
     fn cursor(&self) -> u64;
     fn capabilities(&self) -> BTreeSet<String>;
     fn entity_available(&self, entity_id: &str) -> Option<bool>;

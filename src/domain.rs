@@ -10,7 +10,7 @@ use crate::schema::{
     ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
 };
 use crate::state::{
-    AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
+    AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
     InstanceStatus, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
     OccurrenceStatus, RequestStatus,
 };
@@ -586,6 +586,10 @@ pub struct OmenDomain {
     pub tick: Tick,
     pub revision: u64,
     pub world_cursor: u64,
+    /// Last committed world provider revision observed in an epoch (spec 16 "expected provider revision").
+    world_revision: Option<String>,
+    /// World provider instance id when distinct from `cfg.world_id` (spec 6 external reference).
+    world_provider_id: Option<String>,
     pub instances: BTreeMap<String, GraphInstance>,
     pub outbox: BTreeMap<String, ExternalRequest>,
     /// Shared exclusion reservations: exclusion_key -> occurrence_id (AT-09).
@@ -630,6 +634,8 @@ impl Clone for OmenDomain {
             tick: self.tick,
             revision: self.revision,
             world_cursor: self.world_cursor,
+            world_revision: self.world_revision.clone(),
+            world_provider_id: self.world_provider_id.clone(),
             instances: self.instances.clone(),
             outbox: self.outbox.clone(),
             reservations: self.reservations.clone(),
@@ -925,6 +931,8 @@ impl OmenDomain {
             tick: 0,
             revision: 0,
             world_cursor: 0,
+            world_revision: None,
+            world_provider_id: None,
             instances: BTreeMap::new(),
             outbox: BTreeMap::new(),
             reservations: BTreeMap::new(),
@@ -1252,12 +1260,33 @@ impl OmenDomain {
         format!("hold:{inst_id}:{role_id}:{entity}")
     }
 
-    fn world_request(&mut self, inst_id: &str, action_type: &str, parameters: Value) {
+    fn build_binding_references(&self, inst_id: &str, bindings: &BTreeMap<String, Vec<String>>) -> Vec<BindingReference> {
+        let roles = self.instances.get(inst_id).and_then(|i| self.content.graphs.get(&i.graph_id)).map(|g| &g.roles);
+        let provider_id = self.world_provider_id.as_deref().unwrap_or(&self.cfg.world_id);
+        let world_id = &self.cfg.world_id;
+        let mut refs = Vec::new();
+        for (role_id, entities) in bindings {
+            let entity_type = roles.and_then(|r| r.get(role_id)).map_or("", |d| d.entity_type.as_str());
+            for entity_id in entities {
+                refs.push(BindingReference {
+                    role_id: role_id.clone(),
+                    provider_id: provider_id.into(),
+                    world_id: world_id.clone(),
+                    entity_type: entity_type.into(),
+                    entity_id: entity_id.clone(),
+                });
+            }
+        }
+        refs
+    }
+
+    fn world_request(&mut self, inst_id: &str, role_id: &str, entity: &str, action_type: &str, parameters: Value) {
         if self.analysis_mode {
             return;
         }
         let req_id = self.alloc_id("request");
         let payload_hash = json::hash(&parameters);
+        let binding_references = self.build_binding_references(inst_id, &BTreeMap::from([(role_id.into(), vec![entity.into()])]));
         self.outbox.insert(
             req_id.clone(),
             ExternalRequest {
@@ -1268,6 +1297,9 @@ impl OmenDomain {
                 action_type: action_type.into(),
                 parameters,
                 payload_hash,
+                binding_references,
+                schema_version: ExternalRequest::SCHEMA_VERSION,
+                expected_provider_revision: self.world_revision.clone(),
                 created_tick: self.tick,
                 deadline_tick: None,
                 correlation_id: inst_id.into(),
@@ -1294,7 +1326,7 @@ impl OmenDomain {
         if !hold.reason.is_empty() {
             params.push(("reason", hold.reason.as_str().into()));
         }
-        self.world_request(inst_id, PLACE_HOLD, Value::map(params));
+        self.world_request(inst_id, role_id, entity, PLACE_HOLD, Value::map(params));
         self.emit_event(JournalEventType::RoleHoldRequested, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], PUBLIC_POLICY);
     }
 
@@ -1303,7 +1335,7 @@ impl OmenDomain {
         if self.holds.remove(&id).is_none() {
             return;
         }
-        self.world_request(inst_id, RELEASE_HOLD, Value::map([("hold", id.as_str().into()), ("holder", format!("omen:{inst_id}").as_str().into())]));
+        self.world_request(inst_id, role_id, entity, RELEASE_HOLD, Value::map([("hold", id.as_str().into()), ("holder", format!("omen:{inst_id}").as_str().into())]));
         self.emit_event(JournalEventType::RoleHoldReleased, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], PUBLIC_POLICY);
     }
 
@@ -1413,6 +1445,11 @@ impl OmenDomain {
                 next.status = RequestStatus::Pending;
                 next.result_payload = Value::Null;
                 next.created_tick = self.tick;
+                if next.target_adapter == "world" {
+                    if let Some(rev) = &self.world_revision {
+                        next.expected_provider_revision = Some(rev.clone());
+                    }
+                }
                 let new_id = next.request_id.clone();
                 self.outbox.insert(new_id.clone(), next);
                 self.instances.get_mut(inst_id).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(new_id.clone());
@@ -1691,6 +1728,9 @@ impl OmenDomain {
             }
         }
         self.world_cursor = next_cursor;
+        self.world_revision = Some(world.provider_revision());
+        let pid = world.provider_id();
+        self.world_provider_id = (pid != self.cfg.world_id).then(|| pid.to_string());
         let events_processed = world_events.len();
         let max_sel = work_budget.min(self.cfg.max_occurrences_per_epoch);
 
@@ -2573,6 +2613,7 @@ impl OmenDomain {
                         }
                     }
                     let payload_hash = json::hash(&params);
+                    let binding_references = self.build_binding_references(iid, bindings);
                     self.outbox.insert(
                         req_id.clone(),
                         ExternalRequest {
@@ -2583,6 +2624,9 @@ impl OmenDomain {
                             action_type: action_type.clone(),
                             parameters: params,
                             payload_hash,
+                            binding_references,
+                            schema_version: ExternalRequest::SCHEMA_VERSION,
+                            expected_provider_revision: self.world_revision.clone(),
                             created_tick: self.tick,
                             deadline_tick,
                             correlation_id: occ_id.into(),
@@ -2600,6 +2644,7 @@ impl OmenDomain {
                     }
                     let req_id = self.alloc_id("request");
                     let payload_hash = json::hash(parameters);
+                    let binding_references = self.build_binding_references(iid, bindings);
                     self.outbox.insert(
                         req_id.clone(),
                         ExternalRequest {
@@ -2610,6 +2655,9 @@ impl OmenDomain {
                             action_type: task_type.clone(),
                             parameters: parameters.clone(),
                             payload_hash,
+                            binding_references,
+                            schema_version: ExternalRequest::SCHEMA_VERSION,
+                            expected_provider_revision: None,
                             created_tick: self.tick,
                             deadline_tick,
                             correlation_id: occ_id.into(),
@@ -2632,6 +2680,7 @@ impl OmenDomain {
                         ("data", parameters.clone()),
                     ]);
                     let payload_hash = json::hash(&params);
+                    let binding_references = self.build_binding_references(iid, bindings);
                     self.outbox.insert(
                         req_id.clone(),
                         ExternalRequest {
@@ -2642,6 +2691,9 @@ impl OmenDomain {
                             action_type: DISCLOSE.into(),
                             parameters: params,
                             payload_hash,
+                            binding_references,
+                            schema_version: ExternalRequest::SCHEMA_VERSION,
+                            expected_provider_revision: None,
                             created_tick: self.tick,
                             deadline_tick,
                             correlation_id: occ_id.into(),
@@ -3545,6 +3597,16 @@ impl OmenDomain {
                 m.insert("trigger_backlog".into(), Value::List(pending.collect()));
             }
         }
+        if let Some(rev) = &self.world_revision {
+            if let Value::Map(m) = &mut state {
+                m.insert("world_revision".into(), rev.as_str().into());
+            }
+        }
+        if let Some(pid) = &self.world_provider_id {
+            if let Value::Map(m) = &mut state {
+                m.insert("world_provider_id".into(), pid.as_str().into());
+            }
+        }
         state
     }
 
@@ -3649,6 +3711,16 @@ impl OmenDomain {
             tick: req_int(state, "tick")?,
             revision: u64::try_from(req_int(state, "revision")?).map_err(|_| bad("revision out of range".into()))?,
             world_cursor: u64::try_from(req_int(state, "world_cursor")?).map_err(|_| bad("world_cursor out of range".into()))?,
+            world_revision: match state.get("world_revision") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(s)) => Some(s.clone()),
+                Some(_) => return Err(bad("field \"world_revision\" must be a string".into())),
+            },
+            world_provider_id: match state.get("world_provider_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(s)) => Some(s.clone()),
+                Some(_) => return Err(bad("field \"world_provider_id\" must be a string".into())),
+            },
             instances: crate::state::record_map(state, "instances", GraphInstance::from_value)?,
             outbox: crate::state::record_map(state, "outbox", ExternalRequest::from_value)?,
             reservations: crate::state::record_map(state, "reservations", |x| x.as_str().map(str::to_string).ok_or_else(|| bad("a reservation must name its occurrence".into())))?,

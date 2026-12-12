@@ -34,8 +34,8 @@ pub use schema::{
     RepeatPolicy, RepeatScope, RoleDef, RoleMode,
 };
 pub use state::{
-    AssertionRecord, BindingRecord, DisclosureRecord, ExternalRequest, GraphInstance,
+    AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
     InstanceStatus, MatchedEvent, NarrativeEvent, PagedRun, ObligationRecord, ObligationStatus, Occurrence,
-    OccurrenceStatus, RequestStatus,
+    OccurrenceStatus, RequestStatus, REQUEST_SCHEMA_VERSION,
 };
 pub use vocabulary::{builtin_vocabulary, InputType, JournalEventType};

@@ -47,6 +47,13 @@ impl WorldView for ProviderView<'_> {
         self.provider.get_frontier("world").map(|f| f.cursor).unwrap_or(0)
     }
 
+    fn provider_revision(&self) -> String {
+        self.provider
+            .get_frontier("world")
+            .map(|f| f.revision.0)
+            .unwrap_or_else(|_| format!("r{}", self.revision()))
+    }
+
     fn cursor(&self) -> u64 {
         self.revision()
     }
@@ -163,10 +170,15 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
         ]))
     }
 
-    /// The outbox's open requests (B6), as data any host can read. `actor_id` and `graph_id` are at the top
-    /// level: the composition reads them there to put a request that names an actor to that actor's decision
-    /// authority, and to the world only on its acceptance (NEXUS §14; AUTH-003, AUTH-004). The actor is the one the
-    /// node's role bound, kept in the parameters as before; a request naming no actor says `Null`.
+    /// The outbox's open requests (B6), as data any host can read (OMEN spec 16, 6; NEXUS §12.3, §14). Each entry
+    /// carries every spec 16 field — `request_id`, `occurrence_id`, `attempt`, `target_adapter`, `action_type`,
+    /// `parameters`, `binding_references` (`[{role_id, provider_id, world_id, entity_type, entity_id}]`),
+    /// `schema_version`, `expected_provider_revision` (the world provider's frontier revision for `"world"` requests,
+    /// `Null` for `"host"` and `"disclosure"`), `created_tick`, `deadline_tick`, `correlation_id`, `status` — plus
+    /// `instance_id`, `graph_id`, and `actor_id` at the top level: the composition reads `actor_id` and `graph_id`
+    /// there to put a request that names an actor to that actor's decision authority, and to the world only on its
+    /// acceptance (NEXUS §14; AUTH-003, AUTH-004). The actor is the one the node's role bound, kept in the parameters
+    /// as before; a request naming no actor says `Null`.
     ///
     /// A request whose occurrence was invalidated is `cancel_requested`: it is not listed for sending, since the
     /// development no longer wants it; `read_pending_requests` still shows it to a host that reconciles.
@@ -177,6 +189,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
             .map(|r| {
                 let actor_id = r.parameters.get("actor_id").and_then(Value::as_str).map_or(Value::Null, Value::from);
                 let graph_id = self.instances.get(&r.instance_id).map_or(Value::Null, |i| i.graph_id.as_str().into());
+                let binding_references = Value::List(r.binding_references.iter().map(crate::state::BindingReference::to_value).collect());
                 Value::map([
                     ("request_id", r.request_id.as_str().into()),
                     ("instance_id", r.instance_id.as_str().into()),
@@ -186,6 +199,9 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
                     ("target_adapter", r.target_adapter.as_str().into()),
                     ("action_type", r.action_type.as_str().into()),
                     ("parameters", r.parameters.clone()),
+                    ("binding_references", binding_references),
+                    ("schema_version", (r.schema_version as i64).into()),
+                    ("expected_provider_revision", r.expected_provider_revision.as_deref().map_or(Value::Null, Value::from)),
                     ("created_tick", r.created_tick.into()),
                     ("deadline_tick", r.deadline_tick.map_or(Value::Null, Value::from)),
                     ("correlation_id", r.correlation_id.as_str().into()),

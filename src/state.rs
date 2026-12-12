@@ -237,7 +237,21 @@ impl Occurrence {
     }
 }
 
-/// Durable outbox request to a world provider or presentation host (spec 16.2).
+/// Current schema version of an [`ExternalRequest`] record (spec 6, 16).
+pub const REQUEST_SCHEMA_VERSION: u32 = 1;
+
+/// External entity reference bound to a role on a request (spec 6: "Every external reference shall include provider
+/// ID, world ID, entity type, and entity ID"; spec 16: "binding references").
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BindingReference {
+    pub role_id: String,
+    pub provider_id: String,
+    pub world_id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+}
+
+/// Durable outbox request to a world provider or presentation host (spec 16, 16.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalRequest {
     pub request_id: String,
@@ -247,6 +261,13 @@ pub struct ExternalRequest {
     pub action_type: String,
     pub parameters: Value,
     pub payload_hash: String,
+    /// Bound external entity references carried by this request (spec 16, 6).
+    pub binding_references: Vec<BindingReference>,
+    /// Record schema version (spec 6, 16).
+    pub schema_version: u32,
+    /// World provider frontier revision the request was created against, where applicable (`Some` for `"world"`
+    /// requests after a frontier has been read; `None` for `"host"` and `"disclosure"` requests; spec 16).
+    pub expected_provider_revision: Option<String>,
     pub created_tick: Tick,
     pub deadline_tick: Option<Tick>,
     pub correlation_id: String,
@@ -615,9 +636,33 @@ impl Occurrence {
     }
 }
 
-impl ExternalRequest {
+impl BindingReference {
     pub fn to_value(&self) -> Value {
         Value::map([
+            ("role_id", self.role_id.as_str().into()),
+            ("provider_id", self.provider_id.as_str().into()),
+            ("world_id", self.world_id.as_str().into()),
+            ("entity_type", self.entity_type.as_str().into()),
+            ("entity_id", self.entity_id.as_str().into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(BindingReference {
+            role_id: req_str(v, "role_id")?,
+            provider_id: req_str(v, "provider_id")?,
+            world_id: req_str(v, "world_id")?,
+            entity_type: req_str(v, "entity_type")?,
+            entity_id: req_str(v, "entity_id")?,
+        })
+    }
+}
+
+impl ExternalRequest {
+    pub const SCHEMA_VERSION: u32 = REQUEST_SCHEMA_VERSION;
+
+    pub fn to_value(&self) -> Value {
+        let mut v = Value::map([
             ("request_id", self.request_id.as_str().into()),
             ("instance_id", self.instance_id.as_str().into()),
             ("occurrence_id", self.occurrence_id.as_str().into()),
@@ -631,10 +676,32 @@ impl ExternalRequest {
             ("status", self.status.as_str().into()),
             ("result_payload", self.result_payload.clone()),
             ("attempt", (self.attempt as i64).into()),
-        ])
+        ]);
+        // Optional fields are written only when non-default so checkpoints written before them re-hash identically.
+        if !self.binding_references.is_empty() {
+            if let Value::Map(m) = &mut v {
+                m.insert("binding_references".into(), Value::List(self.binding_references.iter().map(BindingReference::to_value).collect()));
+            }
+        }
+        if self.schema_version != Self::SCHEMA_VERSION {
+            if let Value::Map(m) = &mut v {
+                m.insert("schema_version".into(), (self.schema_version as i64).into());
+            }
+        }
+        if let Some(rev) = &self.expected_provider_revision {
+            if let Value::Map(m) = &mut v {
+                m.insert("expected_provider_revision".into(), rev.as_str().into());
+            }
+        }
+        v
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
+        let binding_references = match v.get("binding_references") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l.iter().map(BindingReference::from_value).collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(bad("field \"binding_references\" must be a list")),
+        };
         Ok(ExternalRequest {
             request_id: req_str(v, "request_id")?,
             instance_id: req_str(v, "instance_id")?,
@@ -643,6 +710,9 @@ impl ExternalRequest {
             action_type: req_str(v, "action_type")?,
             parameters: req(v, "parameters")?.clone(),
             payload_hash: req_str(v, "payload_hash")?,
+            binding_references,
+            schema_version: opt_int(v, "schema_version")?.unwrap_or(Self::SCHEMA_VERSION as i64).max(1) as u32,
+            expected_provider_revision: opt_str(v, "expected_provider_revision")?,
             created_tick: req_int(v, "created_tick")?,
             deadline_tick: opt_int(v, "deadline_tick")?,
             correlation_id: req_str(v, "correlation_id")?,
