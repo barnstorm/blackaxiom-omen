@@ -1956,6 +1956,14 @@ impl OmenDomain {
                     .values_mut()
                     .find(|o| o.definition_id == ob_def && !o.status.is_terminal())
                     .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no open obligation {ob_def}")))?;
+                // Spec 17: an obligation names its permitted dispositions, the acceptable resolutions it may be given
+                // (7.1); authority disposes of it with one of them, as an effect or an edge must (25.1 step 3).
+                if !self.content.graphs[&inst.graph_id].obligations.get(&ob_def).map_or(false, |def| def.permitted_dispositions.contains(&disp)) {
+                    return Err(NexusError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!("obligation {ob_def} of instance {inst_id} does not permit the disposition {disp:?}"),
+                    ));
+                }
                 ob.status = st;
                 ob.disposition = Some(disp.clone());
                 let ob_id = ob.obligation_id.clone();
