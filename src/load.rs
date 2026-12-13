@@ -99,9 +99,15 @@ pub fn content_pack(v: &Value) -> Result<ContentPack> {
     reject_unknown_keys(
         "content pack",
         v,
-        &["pack_id", "version", "schema_version", "required_capabilities", "graphs"],
+        &["format", "format_version", "pack_id", "version", "schema_version", "required_capabilities", "graphs"],
         &["dependencies", "predicate_extensions", "action_schemas", "definition_files"],
     )?;
+    // The readable package names its format (SCRIBE writes "omen.content_pack"); another format is not this pack.
+    match v.get("format") {
+        None | Some(Value::Null) => {}
+        Some(Value::Str(f)) if f == "omen.content_pack" => {}
+        Some(other) => return Err(bad(&format!("format must be \"omen.content_pack\", not {other:?}"))),
+    }
     let schema_version = match v.get("schema_version") {
         None | Some(Value::Null) => DEFAULT_CONTENT_SCHEMA_VERSION,
         Some(Value::Int(n)) if (1..=CONTENT_SCHEMA_VERSION).contains(n) => *n,
@@ -113,6 +119,12 @@ pub fn content_pack(v: &Value) -> Result<ContentPack> {
         }
         Some(_) => return Err(bad("schema_version must be an integer")),
     };
+    // The package's own format version states the schema it is written in; it must agree with schema_version.
+    if let (Some(Value::Int(f)), Some(Value::Int(s))) = (v.get("format_version"), v.get("schema_version")) {
+        if f != s {
+            return Err(bad(&format!("format_version {f} disagrees with schema_version {s}")));
+        }
+    }
     let graphs_map = match v.get("graphs") {
         None | Some(Value::Null) => None,
         Some(Value::Map(m)) => Some(m),

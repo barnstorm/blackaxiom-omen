@@ -25,20 +25,18 @@ and epoch (`tests/invariants.rs`).
 What goes beyond `SPECIFICATION.md` 1.0 (graph activation triggers, an obligation's deadline disposition and
 priority, the configured score, narrative budgets, the continuation token, validation rules, role entity types, traces
 in the checkpoint, the bound on event records) is written in `omen_addendum_01.md`, proposed for the owner's approval.
-The content schema is version 2 (`load::CONTENT_SCHEMA_VERSION`): a pack declares it in `schema_version`.
+The content schema defaults to version 1 (`load::DEFAULT_CONTENT_SCHEMA_VERSION`, approved `SPECIFICATION.md` 1.0). Version 2 (`load::CONTENT_SCHEMA_VERSION`) comes only from the unapproved `omen_addendum_01.md` and runs as **experimental**: a pack declares it in `schema_version`, and one that omits the version and uses a version 2 part is refused `INCOMPATIBLE_VERSION`. Unknown fields are refused (`INVALID_SCHEMA`) and specified-but-unsupported ones are refused (`UNSUPPORTED`); nothing is silently coerced or dropped.
 
 ## Specified and not built
 
-- The `substitute` failure policy (spec 8): the loader refuses it. Fail, retry, resolve, suspend and invalidate are built.
-- Binding scopes (spec 11: "stable within its scope"): a binding is the instance's; invariant 7 checks cardinality, distinctness, replacement policy and history, not a scope.
-- Using a valid assignment from a partial binding search where a graph permits it (spec 11.1): a partial search is never used.
-- A configurable late-result disposition (spec 16.2): a late result is always journaled and changes nothing.
-- An archived reference policy (invariant 1): every reference must resolve.
-- Property-based tests and fault injection at every outbox boundary (spec 30.1, last paragraph).
-- Resuming an unfinished epoch at its old frontier once the world has moved on (spec 19.1): the provider gives no
-  snapshot of the old frontier, so the work is restarted at the new one and the restart recorded (spec 20;
-  `omen_addendum_01.md` section 6).
-- A retained-trace limit (spec 28): the selection and activation traces are kept whole, in the checkpoint as well.
+Built since BA-CAR-001 (BA-CAR-002 fix round 1): the `substitute` failure policy, binding scopes (occurrence, arc, instance), graph-permitted partial binding search, configurable late-result dispositions, an archived reference policy, cancellation inputs and `Dispatched` tracking, receipt-store reconciliation on restore, issuer/epoch/revision validation at the public inputs, observer-scoped traces and journals, old-frontier epoch resumption with a recorded restart reason, the section 28 limits and retention (`RetentionLimits`), and property and fault-injection tests.
+
+Still specified and not built:
+
+- Edge `instance_scope` and `binding_correlation` (spec 10): refused `UNSUPPORTED`.
+- `MILESTONE_BLOCKED` (spec 13), outcome-group `resolution_scope` (spec 7.1; refused `UNSUPPORTED`), and the `Suspended` obligation state.
+- `Directed` and `Scripted` control policies carry no planner (Rule 3, D5): they are refused `UNSUPPORTED`.
+- Declared checkpoint migrations beyond the archived-reference policy (spec 27.4).
 
 ## Pending request records
 
