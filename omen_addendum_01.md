@@ -6,12 +6,16 @@ because the code had gone past `SPECIFICATION.md` 1.0 in public shapes the speci
 changes them"). Until the owner approves it, `SPECIFICATION.md` governs; where this addendum and the specification
 disagree, the disagreement is listed in section 12 and is the owner's to settle.
 
-**Content schema version:** 2 (`omen::load::CONTENT_SCHEMA_VERSION`). Version 1 is the graph document of
-`SPECIFICATION.md` 1.0. Version 2 adds sections 1 to 3 below. A pack declares its version in `schema_version`; a pack
-that declares none is read as the current version; a pack that declares version 1 and uses a part version 2 adds, or a
-version the loader does not know, is refused as `INCOMPATIBLE_VERSION` (`tests/loader.rs ::
-a_pack_declares_its_content_schema_version_and_a_version_that_lacks_what_it_uses_is_refused`). No migration is needed:
-a version 1 pack is a valid version 2 pack.
+**Content schema versions:**
+- **Version 1 (`omen::load::DEFAULT_CONTENT_SCHEMA_VERSION` = 1, normative default):** the graph document of approved
+  `SPECIFICATION.md` 1.0 (plus the concrete JSON encodings of 1.0 requirements documented in section 14 below). A pack
+  that omits `schema_version` is read as version 1.
+- **Version 2 (`omen::load::CONTENT_SCHEMA_VERSION` = 2, experimental):** adds sections 1 to 3 below
+  (`activation_triggers`, `obligation.deadline_disposition`, `obligation.priority`). Because this addendum is proposed
+  and not yet owner-approved, version 2 runs explicitly as **experimental** (`ContentPack::is_experimental() == true`).
+  A pack that omits `schema_version` or declares version 1 and uses a version-2-only part, or declares a version this
+  loader does not know, is refused as `INCOMPATIBLE_VERSION` (`tests/loader.rs`). No migration is needed from version 1
+  to version 2: every valid version 1 pack runs with identical semantics under version 2.
 
 **Checkpoint format:** 1 (`omen::domain::CHECKPOINT_FORMAT_VERSION`), with the optional body field of section 9.
 
@@ -205,3 +209,36 @@ omitted so checkpoints written before these fields were added restore and hash c
 inspects request bindings, schema version, or expected world revision may read `binding_references`, `schema_version`,
 and `expected_provider_revision` directly from each entry (`tests/contract.rs ::
 pending_requests_carry_spec_16_binding_references_schema_version_and_expected_provider_revision`).
+
+## 14. Concrete JSON encodings of SPECIFICATION.md 1.0 requirements (OM-R04.T1)
+
+The following concrete JSON shapes implement requirements already present in `SPECIFICATION.md` 1.0 and are accepted in
+schema version 1 packs (including existing content packs that omit `schema_version`), documented here for clarity and
+owner ratification (`OWNER OM-R04.T1`):
+
+1. **Condition operators (`src/logic.rs`, `src/load.rs`):**
+   - `event_within { event_type, ticks }`: tests whether a committed event of `event_type` occurred within the last
+     `ticks` logical ticks (spec §9.2 event occurrence and logical deadline predicate families; spec §10 recurrence).
+   - `latest_obligation_is { obligation, status }`: tests the status of the most recently opened obligation of
+     definition `obligation` (spec §10 "latest matching occurrence" correlation; spec §9.2 obligation status family).
+   - `gate_active { gate_id }`: tests whether activation gate `gate_id` is currently active in the graph instance
+     (spec §10 activation gates; spec §17 `activate_gate`).
+   - `has_assertion { proposition }`: tests whether an active narrative assertion with `proposition` holds in the
+     instance (spec §18 narrative assertion layer).
+   The §9.1 general expression operators (`ordered comparison`, `set membership`, `existence`, `bounded count`) remain
+   frozen under Rule 3 and owner ruling D4 (a).
+2. **Gate effects (`src/schema.rs`, `src/load.rs`):**
+   - `set_gate { gate }` and `clear_gate { gate }`: activate or deactivate a named instance gate (spec §10, §16, §17).
+3. **Role world holds (`RoleHold`, `role.hold` in `src/schema.rs`, `src/load.rs`):**
+   - `hold: { refuses: [action_id, ..], reason }` on a role definition: requests `core:place_hold` / `core:release_hold`
+     on the world provider when the role is bound, rebound, or ended (spec §11.2: "Use the provider's authorized
+     reservation operation when a world resource must remain available").
+4. **Binding-scoped repeat limits (`RepeatScope::Binding`, `repeat.key_roles` in `src/schema.rs`, `src/load.rs`):**
+   - `repeat: { scope: "binding", key_roles: [role_id, ..], max_count, cooldown_ticks, count_on_select }`: keys repeat
+     counts and cooldowns by node ID and the bound entities of `key_roles` (spec §12.1: "Define a repeat key from the
+     node ID, repeat scope, and configured binding key").
+5. **Additional SPECIFICATION.md 1.0 JSON fields:**
+   - `graph.default_policy` (spec §7.1, §13), `graph.allow_partial_binding_search` (spec §11.1),
+     `graph.late_result_policy` / `node.late_result_policy` (spec §16.2), `role.binding_scope` (spec §11),
+     `node.failure_policy: "substitute" | { kind: "substitute", role, max_substitutions }` (spec §8, §11),
+     `edge.instance_scope` / `edge.binding_correlation` (spec §10), `outcome_group.resolution_scope` (spec §7.1).

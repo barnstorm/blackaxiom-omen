@@ -522,6 +522,9 @@ impl GraphDef {
 pub struct ContentPack {
     pub pack_id: String,
     pub version: String,
+    /// Declared content schema version (spec 7). Omitted version defaults to 1 (approved SPECIFICATION.md 1.0);
+    /// version 2 runs as experimental (proposed `omen_addendum_01.md`).
+    pub schema_version: i64,
     pub required_capabilities: BTreeSet<String>,
     pub graphs: BTreeMap<String, GraphDef>,
 }
@@ -531,9 +534,16 @@ impl ContentPack {
         ContentPack {
             pack_id: pack_id.into(),
             version: version.into(),
+            schema_version: 1,
             required_capabilities: BTreeSet::new(),
             graphs: BTreeMap::new(),
         }
+    }
+
+    /// True when this pack declares an experimental content schema version (version 2 from proposed
+    /// `omen_addendum_01.md`).
+    pub fn is_experimental(&self) -> bool {
+        self.schema_version >= 2
     }
 
     pub fn add_graph(&mut self, g: GraphDef) {

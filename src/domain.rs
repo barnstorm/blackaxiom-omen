@@ -837,7 +837,31 @@ impl OmenDomain {
                     message: "graph id must be qualified".into(),
                 });
             }
+            if matches!(g.default_policy, ControlPolicy::Directed | ControlPolicy::Scripted) {
+                diagnostics.push(ValidationDiagnostic {
+                    definition_id: gid.clone(),
+                    severity: "error".into(),
+                    code: "UNSUPPORTED".into(),
+                    message: format!("graph {gid}: control policy {:?} is not supported by this runtime (Rule 3 / D5)", g.default_policy),
+                });
+            }
             for (nid, node) in &g.nodes {
+                if !g.arcs.is_empty() && !g.arcs.contains(&node.arc_id) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: nid.clone(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("node {nid} declares arc_id {:?}, which is not in graph {gid}'s arcs", node.arc_id),
+                    });
+                }
+                if matches!(node.policy, ControlPolicy::Directed | ControlPolicy::Scripted) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: nid.clone(),
+                        severity: "error".into(),
+                        code: "UNSUPPORTED".into(),
+                        message: format!("node {nid}: control policy {:?} is not supported by this runtime (Rule 3 / D5)", node.policy),
+                    });
+                }
                 for r in &node.roles {
                     if !g.roles.contains_key(r) {
                         diagnostics.push(ValidationDiagnostic {
@@ -930,15 +954,51 @@ impl OmenDomain {
                         message: format!("node {nid} has statically contradictory eligibility condition"),
                     });
                 }
-                // Check observational policy isolation (AT-48)
-                if node.policy == ControlPolicy::Observational
-                    && node.start_effects.iter().any(|e| matches!(e, NarrativeEffect::RequestWorldAction { .. }))
+                // Check observational policy isolation (spec 13, AT-48): neither start_effects, outcome.effects, nor
+                // late_result_policy may issue world-changing requests under Observational policy.
+                let is_world_req = |e: &NarrativeEffect| matches!(e, NarrativeEffect::RequestWorldAction { .. });
+                let is_ext_req = |e: &NarrativeEffect| {
+                    matches!(
+                        e,
+                        NarrativeEffect::RequestWorldAction { .. }
+                            | NarrativeEffect::RequestHostTask { .. }
+                            | NarrativeEffect::RequestDisclosure { .. }
+                    )
+                };
+                if node.policy == ControlPolicy::Observational {
+                    let has_world_req = node.start_effects.iter().any(is_world_req)
+                        || node.outcomes.iter().any(|o| o.effects.iter().any(is_world_req))
+                        || matches!(
+                            node.late_result_policy.as_ref().or(g.late_result_policy.as_ref()),
+                            Some(LateResultPolicy::Compensate { target_adapter, .. }) if target_adapter == "world"
+                        );
+                    if has_world_req {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: nid.clone(),
+                            severity: "error".into(),
+                            code: "POLICY_VIOLATION".into(),
+                            message: format!("observational node {nid} cannot request world-changing actions"),
+                        });
+                    }
+                }
+                // Spec 8.1 NodeKind enforcement: Narrative nodes change only narrative state; Observe nodes recognize
+                // committed occurrences and do not issue external start requests.
+                if node.kind == crate::schema::NodeKind::Narrative
+                    && (node.start_effects.iter().any(is_ext_req) || node.outcomes.iter().any(|o| o.effects.iter().any(is_ext_req)))
                 {
                     diagnostics.push(ValidationDiagnostic {
                         definition_id: nid.clone(),
                         severity: "error".into(),
                         code: "POLICY_VIOLATION".into(),
-                        message: format!("observational node {nid} cannot request world-changing actions"),
+                        message: format!("narrative node {nid} changes only narrative state and cannot issue external requests"),
+                    });
+                }
+                if node.kind == crate::schema::NodeKind::Observe && node.start_effects.iter().any(is_ext_req) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: nid.clone(),
+                        severity: "error".into(),
+                        code: "POLICY_VIOLATION".into(),
+                        message: format!("observe node {nid} cannot issue external requests in start_effects"),
                     });
                 }
                 // Validate internal references inside conditions and effects (spec 25.1 step 2).

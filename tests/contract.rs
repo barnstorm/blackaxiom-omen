@@ -288,7 +288,7 @@ fn the_narrative_runner_names_a_reached_work_limit_in_its_code_and_the_pending_w
 #[test]
 fn a_committed_world_event_starts_the_template_declared_for_it_through_the_composition_tick() {
     let json = r#"{
-      "pack_id": "example:declared", "version": "1",
+      "pack_id": "example:declared", "version": "1", "schema_version": 2,
       "graphs": {"example:review": {
         "roles": [{"id": "example:reviewer", "entity_type": "individual", "mode": "context", "context_key": "reviewer"}],
         "nodes": [{"id": "example:open_review", "kind": "narrative", "roles": ["example:reviewer"], "outcomes": [{"id": "opened", "order": 1}]}],
@@ -335,7 +335,7 @@ fn a_committed_world_event_starts_the_template_declared_for_it_through_the_compo
 fn through_the_composition_a_role_s_entity_type_refuses_an_entity_the_world_does_not_list_as_one() {
     let run = |types: TypeQuery| {
         let json = r#"{
-          "pack_id": "example:typed", "version": "1",
+          "pack_id": "example:typed", "version": "1", "schema_version": 2,
           "graphs": {"example:voyage": {
             "roles": [{"id": "example:ship", "entity_type": "example:vessel", "mode": "context", "context_key": "ship"}],
             "nodes": [{"id": "example:sail", "kind": "narrative", "roles": ["example:ship"], "outcomes": [{"id": "sailed", "order": 1}]}],

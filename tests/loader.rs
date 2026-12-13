@@ -324,7 +324,10 @@ fn a_pack_declares_its_content_schema_version_and_a_version_that_lacks_what_it_u
         assert!(pack_with(version, plain).is_ok(), "{version}");
     }
     for graph in uses {
-        assert!(pack_with("", graph).is_ok());
+        // Omitted schema_version defaults to version 1 (normative SPECIFICATION.md 1.0); version 2 is experimental
+        // and must be declared explicitly (OM-R04.T1, OM-R04.T3).
+        let omitted = pack_with("", graph).unwrap_err();
+        assert_eq!(omitted.code, ErrorCode::IncompatibleVersion, "{graph}: {}", omitted.message);
         assert!(pack_with(r#", "schema_version": 2"#, graph).is_ok());
         let refused = pack_with(r#", "schema_version": 1"#, graph).unwrap_err();
         assert_eq!(refused.code, ErrorCode::IncompatibleVersion, "{graph}: {}", refused.message);
@@ -483,5 +486,112 @@ fn om_r02_t3_validate_content_diagnoses_invalid_references_across_all_definition
         "t:missing_og_outcome",
     ] {
         assert!(has_ref_err(expected), "missing UNKNOWN_REFERENCE diagnostic for {expected:?}; got: {:?}", report.diagnostics);
+    }
+}
+
+#[test]
+fn om_r04_t1_schema_version_defaults_to_v1_and_v2_runs_as_experimental() {
+    assert_eq!(load::DEFAULT_CONTENT_SCHEMA_VERSION, 1);
+    assert_eq!(load::CONTENT_SCHEMA_VERSION, 2);
+
+    let v1_plain = json::parse(r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n"}]}}}"#).unwrap();
+    let p_omitted = load::content_pack(&v1_plain).unwrap();
+    assert_eq!(p_omitted.schema_version, 1, "omitted schema_version must default to version 1");
+    assert!(!p_omitted.is_experimental());
+
+    // A pack that omits schema_version and uses v2-only fields (activation_triggers, deadline_disposition, obligation priority)
+    // must be refused IncompatibleVersion (because omitted version = 1).
+    let v2_untagged = json::parse(r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n"}], "activation_triggers": [{"id": "t:on", "event_type": "t:e"}]}}}"#).unwrap();
+    assert_eq!(load::content_pack(&v2_untagged).unwrap_err().code, ErrorCode::IncompatibleVersion);
+
+    // Declaring schema_version: 2 runs explicitly as experimental.
+    let v2_tagged = json::parse(r#"{"pack_id": "t:p", "schema_version": 2, "graphs": {"t:g": {"nodes": [{"id": "t:n"}], "activation_triggers": [{"id": "t:on", "event_type": "t:e"}]}}}"#).unwrap();
+    let p_v2 = load::content_pack(&v2_tagged).unwrap();
+    assert_eq!(p_v2.schema_version, 2);
+    assert!(p_v2.is_experimental());
+
+    // Addendum 01 documents all four concrete JSON extensions (cond ops, gates, RoleHold, RepeatScope::Binding).
+    let addendum = include_str!("../omen_addendum_01.md");
+    for needle in ["event_within", "latest_obligation_is", "gate_active", "has_assertion", "set_gate", "clear_gate", "RoleHold", "key_roles", "experimental"] {
+        assert!(addendum.contains(needle), "omen_addendum_01.md must document {needle:?}");
+    }
+}
+
+#[test]
+fn om_r04_t2_and_t3_strict_loader_and_validator_reject_unknown_keys_coercions_and_policy_violations() {
+    // 1. Graph default_policy is parsed and inherited by nodes omitting policy; unknown default_policy/node.policy fails InvalidSchema (never coerced!).
+    let obs_graph = json::parse(r#"{"pack_id": "t:p", "graphs": {"t:g": {
+        "default_policy": "observational",
+        "nodes": [{"id": "t:n", "kind": "world_action",
+                   "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"},
+                                 "effects": [{"type": "request_world_action", "action": "t:do"}]}]}]
+    }}}"#).unwrap();
+    let pack = load::content_pack(&obs_graph).unwrap();
+    assert_eq!(pack.graphs["t:g"].default_policy, omen::ControlPolicy::Observational);
+    assert_eq!(pack.graphs["t:g"].nodes["t:n"].policy, omen::ControlPolicy::Observational);
+    let rep = OmenDomain::validate_content(&pack);
+    assert!(!rep.valid && rep.diagnostics.iter().any(|d| d.code == "POLICY_VIOLATION"), "observational outcome world request must fail validation: {:?}", rep.diagnostics);
+
+    // 2. NodeKind::Narrative and NodeKind::Observe external request violations are caught.
+    let bad_kinds = json::parse(r#"{"pack_id": "t:p", "graphs": {"t:g": {
+        "arcs": ["a1"],
+        "nodes": [
+            {"id": "t:narr", "arc_id": "a1", "kind": "narrative",
+             "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"},
+                           "effects": [{"type": "request_host_task", "task": "t:h"}]}]},
+            {"id": "t:obs", "arc_id": "a1", "kind": "observe",
+             "start_effects": [{"type": "request_world_action", "action": "t:w"}]},
+            {"id": "t:bad_arc", "arc_id": "a_missing", "kind": "narrative"}
+        ]
+    }}}"#).unwrap();
+    let rep = OmenDomain::validate_content(&load::content_pack(&bad_kinds).unwrap());
+    assert!(rep.diagnostics.iter().any(|d| d.definition_id == "t:narr" && d.code == "POLICY_VIOLATION"), "{:?}", rep.diagnostics);
+    assert!(rep.diagnostics.iter().any(|d| d.definition_id == "t:obs" && d.code == "POLICY_VIOLATION"), "{:?}", rep.diagnostics);
+    assert!(rep.diagnostics.iter().any(|d| d.definition_id == "t:bad_arc" && d.code == "UNKNOWN_REFERENCE"), "{:?}", rep.diagnostics);
+
+    // 3. Unimplemented ControlPolicy values (Directed, Scripted) produce UNSUPPORTED diagnostic.
+    for pol in ["directed", "scripted"] {
+        let j = json::parse(&format!(r#"{{"pack_id": "t:p", "graphs": {{"t:g": {{"default_policy": "{pol}", "nodes": [{{"id": "t:n"}}]}}}}}}"#)).unwrap();
+        let rep = OmenDomain::validate_content(&load::content_pack(&j).unwrap());
+        assert!(!rep.valid && rep.diagnostics.iter().any(|d| d.code == "UNSUPPORTED"), "{pol} must be diagnosed UNSUPPORTED: {:?}", rep.diagnostics);
+    }
+
+    // 4. Silent coercions are now refused with InvalidSchema.
+    let bad_coercions = [
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"default_policy": "wild"}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "policy": "wild"}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "repeat": {"max_count": 0}}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "repeat": {"max_count": -2}}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "start_effects": [{"type": "dispose_obligation", "obligation": "t:o", "disposition": "x", "status": "bogus"}]}]}}}"#,
+        r#"{"pack_id": "t:p", "schema_version": 2, "graphs": {"t:g": {"activation_triggers": [{"id": "t:tr", "event_type": "t:e", "max_instances": -1}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "roles": [123]}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"outcome_groups": [{"id": "t:og", "members": [{"node": "t:n"}]}]}}}"#,
+    ];
+    for text in bad_coercions {
+        let err = load::content_pack(&json::parse(text).unwrap()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "coercion case must fail InvalidSchema: {text} -> {err:?}");
+    }
+
+    // 5. Unknown keys -> InvalidSchema; explicitly unsupported spec fields -> Unsupported.
+    let unknown_cases = [
+        r#"{"pack_id": "t:p", "bogus_top": 1, "graphs": {}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"bogus_graph_key": true}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"roles": [{"id": "t:r", "bogus_role": 1}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "bogus_node": 1}]}}}"#,
+    ];
+    for text in unknown_cases {
+        let err = load::content_pack(&json::parse(text).unwrap()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "unknown key must fail InvalidSchema: {text} -> {err:?}");
+    }
+    let unsupported_cases = [
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"roles": [{"id": "t:r", "ranking_expression": "x + 1"}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"roles": [{"id": "t:r", "selection_predicate": {"op": "lit", "value": "true"}}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "triggers": []}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"constraints": [{"id": "t:c", "condition": {"op": "lit", "value": "true"}, "evaluation_phase": "request"}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"obligations": [{"id": "t:o", "open_on": "t:n", "resolution_conditions": []}]}}}"#,
+    ];
+    for text in unsupported_cases {
+        let err = load::content_pack(&json::parse(text).unwrap()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unsupported, "unsupported spec key must fail Unsupported: {text} -> {err:?}");
     }
 }

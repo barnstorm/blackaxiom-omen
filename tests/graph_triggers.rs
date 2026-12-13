@@ -351,7 +351,7 @@ fn activation_respects_repeat_cooldown_role_constraints_budget_and_is_explainabl
 
 /// A pack as an authoring tool writes it. One template, started by a reported theft when the peace is broken.
 const THEFT_PACK: &str = r#"{
-  "pack_id": "example:from_data", "version": "1",
+  "pack_id": "example:from_data", "version": "1", "schema_version": 2,
   "graphs": {
     "example:theft_inquiry": {
       "roles": [
@@ -465,7 +465,7 @@ fn an_event_published_again_under_its_id_starts_nothing() {
 fn a_world_condition_starts_a_template_when_it_becomes_true_and_not_again_while_it_stays_true() {
     let pack = || {
         let json = r#"{
-          "pack_id": "example:conditions", "version": "1",
+          "pack_id": "example:conditions", "version": "1", "schema_version": 2,
           "graphs": {"example:famine_relief": {
             "nodes": [{"id": "example:appeal", "kind": "narrative", "outcomes": [{"id": "ok", "order": 1}]}],
             "completion_condition": {"op": "lit", "value": "false"},
@@ -608,7 +608,7 @@ fn each_role_constraint_refuses_an_activation_and_the_trace_says_which() {
 #[test]
 fn an_instance_started_late_for_budget_has_the_event_that_started_it() {
     let json = r#"{
-      "pack_id": "example:late", "version": "1",
+      "pack_id": "example:late", "version": "1", "schema_version": 2,
       "graphs": {"example:pursuit": {
         "roles": [{"id": "example:suspect", "entity_type": "person", "mode": "context", "context_key": "suspect"}],
         "nodes": [{"id": "example:pursue", "kind": "observe", "roles": ["example:suspect"],
