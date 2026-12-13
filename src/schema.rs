@@ -336,6 +336,57 @@ impl LateResultPolicy {
     }
 }
 
+/// The graph instances an edge relates (spec 10: "Edges shall identify ... instance scope"; spec 30 AT-42: "One
+/// instance does not alter another except through declared shared scope").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EdgeScope {
+    /// The source and the target are occurrences of the same graph instance (the default).
+    #[default]
+    Instance,
+    /// The edge is a declared shared scope: a source occurrence in any instance of the graph definition acts on
+    /// (or is read by) the target node of every live instance of it, and an `excludes` edge's key is one key for
+    /// them all.
+    Graph,
+}
+
+impl EdgeScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeScope::Instance => "instance",
+            EdgeScope::Graph => "graph",
+        }
+    }
+}
+
+/// Which occurrence of a repeated node an edge means (spec 10: "Use an explicit correlation rule for repeated nodes:
+/// same binding key, latest matching occurrence, any matching occurrence, or a specified occurrence. Reject ambiguous
+/// references").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindingCorrelation {
+    /// Any occurrence of the source (for an effect edge: every open occurrence of the target).
+    Any,
+    /// Only the latest occurrence of the source that has ended with an outcome counts, and it must match the edge's
+    /// outcome filter (for an effect edge: only the latest open occurrence of the target).
+    Latest,
+    /// Only a source occurrence whose bindings of `roles` are those of the target's occurrence (for an effect edge:
+    /// only open target occurrences bound as the source occurrence was). No roles named: every role both nodes have.
+    SameBindingKey { roles: Vec<String> },
+    /// The source's `ordinal`th occurrence (from 1, in selection order) in the scope (for an effect edge: the
+    /// target's `ordinal`th occurrence, when it is still open).
+    Occurrence { ordinal: u32 },
+}
+
+impl BindingCorrelation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BindingCorrelation::Any => "any",
+            BindingCorrelation::Latest => "latest",
+            BindingCorrelation::SameBindingKey { .. } => "same_binding_key",
+            BindingCorrelation::Occurrence { .. } => "occurrence",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdgeDef {
     pub id: String,
@@ -343,12 +394,37 @@ pub struct EdgeDef {
     pub target_node: String,
     pub source_outcome: Option<String>,
     pub kind: EdgeKind,
+    /// The instances the edge relates (spec 10 "instance scope").
+    pub instance_scope: EdgeScope,
+    /// How the edge picks among the occurrences of a repeated node (spec 10 "binding correlation"); `None` when the
+    /// content declares none, which reads as `any` and is refused where both ends can repeat (ambiguous).
+    pub correlation: Option<BindingCorrelation>,
     /// What the edge names: the activation gate of `enables`, the suspension token of `suspends` and `resumes` (the
     /// target node's id when none), the obligation of `resolves`, the new proposition of `recontextualizes`.
     pub token: Option<String>,
     pub urgency_delta: i64,
     /// For `resolves`: the terminal state the disposition maps to (spec 17), `fulfilled` when none.
     pub obligation_status: Option<ObligationStatus>,
+}
+
+impl EdgeDef {
+    /// The correlation the edge runs with: the one it declares, or `any`.
+    pub fn effective_correlation(&self) -> &BindingCorrelation {
+        self.correlation.as_ref().unwrap_or(&BindingCorrelation::Any)
+    }
+
+    /// The roles a `same_binding_key` correlation compares: the ones it names, or every role both ends have, in
+    /// the source's order; empty for any other correlation.
+    pub fn key_roles(&self, graph: &GraphDef) -> Vec<String> {
+        match self.effective_correlation() {
+            BindingCorrelation::SameBindingKey { roles } if !roles.is_empty() => roles.clone(),
+            BindingCorrelation::SameBindingKey { .. } => match (graph.nodes.get(&self.source_node), graph.nodes.get(&self.target_node)) {
+                (Some(s), Some(t)) => s.roles.iter().filter(|r| t.roles.contains(r)).cloned().collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl EdgeKind {
@@ -420,12 +496,63 @@ pub struct DeadlineDisposition {
     pub status: ObligationStatus,
 }
 
+/// What a terminal outcome group counts (spec 7.1: "Each group shall specify its minimum and maximum accepted outcome
+/// count, eligible member outcomes, and resolution scope").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ResolutionScope {
+    /// The outcomes the instance's own occurrences ended with (the default).
+    #[default]
+    Instance,
+    /// The outcomes counted separately in each arc a member node belongs to: every such arc must be in range.
+    Arc,
+    /// The outcomes of every instance of the graph definition: a shared scope.
+    Graph,
+}
+
+impl ResolutionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResolutionScope::Instance => "instance",
+            ResolutionScope::Arc => "arc",
+            ResolutionScope::Graph => "graph",
+        }
+    }
+}
+
+/// What the engine does when no permitted resolution of a required outcome group is left (spec 13: "A required
+/// milestone shall define acceptable resolutions, a deadline or evaluation boundary, and a fallback policy. If no
+/// permitted resolution is available, record `MILESTONE_BLOCKED`. Do not manufacture a world event"). The block is
+/// always recorded; the fallback says what else follows.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum MilestoneFallback {
+    /// Record the block and leave the instance running (a host or an administrative input decides).
+    #[default]
+    Record,
+    /// Record the block and activate this gate, so authored fallback nodes (an `enables` edge, a gate condition)
+    /// can take over.
+    SetGate { gate_id: String },
+    /// Record the block and fail the instance (spec 7.2: `failed`): its open developments are invalidated.
+    Fail,
+}
+
+impl MilestoneFallback {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MilestoneFallback::Record => "record",
+            MilestoneFallback::SetGate { .. } => "set_gate",
+            MilestoneFallback::Fail => "fail",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeGroupDef {
     pub id: String,
     pub min_count: usize,
     pub max_count: usize,
     pub member_outcomes: Vec<(String, String)>, // (node_id, outcome_id)
+    pub resolution_scope: ResolutionScope,
+    pub fallback: MilestoneFallback,
 }
 
 /// Declarative graph-level activation trigger (OM-01.T1–T3; spec 7.2, 9.3, 12.1).

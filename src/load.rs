@@ -6,9 +6,9 @@
 
 use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
-    BindingScope, ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, FailurePolicy,
+    BindingCorrelation, BindingScope, ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, EscalationStep, FailurePolicy,
     GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect, NodeDef, NodeKind, ObligationDef,
-    OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, RoleDef, RoleMode,
+    MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, ResolutionScope, RoleDef, RoleMode,
 };
 use crate::state::{ObligationStatus, OccurrenceStatus};
 use nexus::{ErrorCode, NexusError, Result, Value};
@@ -462,8 +462,8 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             reject_unknown_keys(
                 &format!("edge {eid}"),
                 e,
-                &["id", "source", "target", "kind", "source_outcome", "token", "urgency_delta", "status"],
-                &["instance_scope", "binding_correlation"],
+                &["id", "source", "target", "kind", "source_outcome", "token", "urgency_delta", "status", "instance_scope", "binding_correlation"],
+                &[],
             )?;
             let src = nexus::message::req_str(e, "source")?;
             let dst = nexus::message::req_str(e, "target")?;
@@ -502,12 +502,21 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 Some(Value::Int(n)) => *n,
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("edge {eid}: urgency_delta must be an integer"))),
             };
+            let instance_scope = match e.get("instance_scope") {
+                None | Some(Value::Null) => EdgeScope::Instance,
+                Some(Value::Str(s)) if s == "instance" => EdgeScope::Instance,
+                Some(Value::Str(s)) if s == "graph" => EdgeScope::Graph,
+                Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("edge {eid}: instance_scope must be \"instance\" or \"graph\", not {other:?}"))),
+            };
+            let correlation = parse_correlation(&eid, e.get("binding_correlation"))?;
             g.add_edge(EdgeDef {
                 id: eid,
                 source_node: src,
                 target_node: dst,
                 source_outcome,
                 kind,
+                instance_scope,
+                correlation,
                 token,
                 urgency_delta,
                 obligation_status,
@@ -642,7 +651,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     if let Some(ogs) = v.get("outcome_groups").and_then(Value::as_list) {
         for og in ogs {
             let ogid = nexus::message::req_str(og, "id")?;
-            reject_unknown_keys(&format!("outcome_group {ogid}"), og, &["id", "min_count", "max_count", "members"], &["resolution_scope"])?;
+            reject_unknown_keys(&format!("outcome_group {ogid}"), og, &["id", "min_count", "max_count", "members", "resolution_scope", "fallback"], &[])?;
             let members = match og.get("members") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::List(l)) => l
@@ -664,15 +673,73 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 Some(Value::Int(n)) if *n >= 0 => *n as usize,
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome_group {ogid}: max_count must be >= 0"))),
             };
+            let resolution_scope = match og.get("resolution_scope") {
+                None | Some(Value::Null) => ResolutionScope::Instance,
+                Some(Value::Str(s)) if s == "instance" => ResolutionScope::Instance,
+                Some(Value::Str(s)) if s == "arc" => ResolutionScope::Arc,
+                Some(Value::Str(s)) if s == "graph" => ResolutionScope::Graph,
+                Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome_group {ogid}: resolution_scope must be \"instance\", \"arc\" or \"graph\", not {other:?}"))),
+            };
+            let fallback = match og.get("fallback") {
+                None | Some(Value::Null) => MilestoneFallback::Record,
+                Some(Value::Str(s)) if s == "record" => MilestoneFallback::Record,
+                Some(Value::Str(s)) if s == "fail" => MilestoneFallback::Fail,
+                Some(f @ Value::Map(_)) => {
+                    reject_unknown_keys(&format!("outcome_group {ogid} fallback"), f, &["set_gate"], &[])?;
+                    match f.get("set_gate") {
+                        Some(Value::Str(gate)) => MilestoneFallback::SetGate { gate_id: gate.clone() },
+                        _ => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome_group {ogid}: a fallback map is {{\"set_gate\": <gate id>}}"))),
+                    }
+                }
+                Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome_group {ogid}: fallback must be \"record\", \"fail\" or {{\"set_gate\": id}}, not {other:?}"))),
+            };
             g.outcome_groups.push(OutcomeGroupDef {
                 id: ogid,
                 min_count,
                 max_count,
                 member_outcomes: members,
+                resolution_scope,
+                fallback,
             });
         }
     }
     Ok(g)
+}
+
+/// An edge's binding correlation (spec 10): the name of a rule (`"any"`, `"latest"`, `"same_binding_key"`), or a map
+/// `{"kind": "same_binding_key", "roles": [..]}` or `{"kind": "occurrence", "ordinal": n}`. Absent is not a rule.
+fn parse_correlation(eid: &str, v: Option<&Value>) -> Result<Option<BindingCorrelation>> {
+    let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, format!("edge {eid}: binding_correlation {m}"));
+    let by_name = |name: &str, m: Option<&Value>| -> Result<BindingCorrelation> {
+        let allowed: &[&str] = match name {
+            "any" | "latest" => &["kind"],
+            "same_binding_key" => &["kind", "roles"],
+            "occurrence" => &["kind", "ordinal"],
+            other => return Err(bad(format!("kind {other:?} is not one of any, latest, same_binding_key, occurrence"))),
+        };
+        if let Some(m) = m {
+            reject_unknown_keys(&format!("edge {eid} binding_correlation"), m, allowed, &[])?;
+        }
+        Ok(match name {
+            "any" => BindingCorrelation::Any,
+            "latest" => BindingCorrelation::Latest,
+            "same_binding_key" => BindingCorrelation::SameBindingKey { roles: m.map_or(Ok(Vec::new()), |m| str_list(&format!("edge {eid} binding_correlation"), m, "roles"))? },
+            _ => match m.and_then(|m| m.get("ordinal")) {
+                Some(Value::Int(n)) if *n >= 1 && *n <= i64::from(u32::MAX) => BindingCorrelation::Occurrence { ordinal: *n as u32 },
+                other => return Err(bad(format!("occurrence needs an integer ordinal of at least 1, not {other:?}"))),
+            },
+        })
+    };
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Str(name)) if name == "occurrence" => Err(bad("occurrence needs an ordinal: use {\"kind\": \"occurrence\", \"ordinal\": n}".into())),
+        Some(Value::Str(name)) => by_name(name, None).map(Some),
+        Some(m @ Value::Map(_)) => match m.get("kind") {
+            Some(Value::Str(name)) => by_name(name, Some(m)).map(Some),
+            _ => Err(bad("needs a \"kind\"".into())),
+        },
+        Some(other) => Err(bad(format!("must be a rule name or a map, not {other:?}"))),
+    }
 }
 
 fn parse_timeout(nd: &mut NodeDef, n: &Value) -> Result<()> {

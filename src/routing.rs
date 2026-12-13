@@ -123,6 +123,11 @@ impl GraphSubscriptions {
                 s.volatile_nodes.insert(nid.clone());
             }
         }
+        // A dependency edge that reads the other instances of the graph is not told when they change: its target is
+        // read in every round, as a node that depends on the world is.
+        for e in g.edges.iter().filter(|e| e.instance_scope == crate::schema::EdgeScope::Graph && !e.kind.is_effect()) {
+            s.volatile_nodes.insert(e.target_node.clone());
+        }
         for c in &g.constraints {
             match &c.target_node {
                 Some(target) => {

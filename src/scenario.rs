@@ -77,6 +77,8 @@ pub fn inquiry_pack() -> ContentPack {
         target_node: "example:identify_witness".into(),
         source_outcome: Some("opened".into()),
         kind: EdgeKind::Requires,
+        instance_scope: crate::schema::EdgeScope::Instance,
+        correlation: None,
         token: None,
         urgency_delta: 0,
         obligation_status: None,
@@ -121,6 +123,8 @@ pub fn inquiry_pack() -> ContentPack {
         target_node: "example:reveal_report".into(),
         source_outcome: Some("identified".into()),
         kind: EdgeKind::Requires,
+        instance_scope: crate::schema::EdgeScope::Instance,
+        correlation: None,
         token: None,
         urgency_delta: 0,
         obligation_status: None,
@@ -188,6 +192,8 @@ pub fn inquiry_pack() -> ContentPack {
             ("example:close_inquiry".into(), "explained".into()),
             ("example:review_deadline".into(), "impossible".into()),
         ],
+        resolution_scope: crate::schema::ResolutionScope::Instance,
+        fallback: crate::schema::MilestoneFallback::Record,
     });
 
     pack.add_graph(g);

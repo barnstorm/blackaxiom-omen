@@ -7,7 +7,8 @@ use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBo
 use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
-    ArchivedReferencePolicy, BindingScope, ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope, RetentionLimits, RoleMode,
+    ArchivedReferencePolicy, BindingCorrelation, BindingScope, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope,
+    RetentionLimits, RoleMode,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
@@ -1086,6 +1087,49 @@ impl OmenDomain {
                     if e.obligation_status.map_or(false, |st| !st.is_terminal()) {
                         problem("INVALID_SCHEMA", format!("resolves edge {} maps its disposition to a state that does not end the obligation", e.id));
                     }
+                }
+                // Spec 10: "Use an explicit correlation rule for repeated nodes ... Reject ambiguous references."
+                // A node can have several occurrences when it may repeat or counts its repeats per binding. An edge
+                // between two such nodes that says no rule does not say which occurrence of one it means of the other.
+                let repeats = |nid: &str| g.nodes.get(nid).map_or(false, |n| n.repeat.max_count > 1 || matches!(n.repeat.scope, RepeatScope::Binding { .. }));
+                if e.correlation.is_none() && repeats(&e.source_node) && repeats(&e.target_node) {
+                    problem(
+                        "AMBIGUOUS_REFERENCE",
+                        format!("edge {} joins node {}, which repeats, to node {}, which repeats, and declares no binding_correlation (any, latest, same_binding_key or an occurrence)", e.id, e.source_node, e.target_node),
+                    );
+                }
+                if let (Some(src), Some(dst)) = (g.nodes.get(&e.source_node), g.nodes.get(&e.target_node)) {
+                    match &e.correlation {
+                        Some(BindingCorrelation::SameBindingKey { roles }) if roles.is_empty() => {
+                            if e.key_roles(g).is_empty() {
+                                problem("AMBIGUOUS_REFERENCE", format!("edge {} correlates by binding key and nodes {} and {} have no role in common to correlate by", e.id, e.source_node, e.target_node));
+                            }
+                        }
+                        Some(BindingCorrelation::SameBindingKey { roles }) => {
+                            for r in roles {
+                                if !src.roles.contains(r) || !dst.roles.contains(r) {
+                                    problem("UNKNOWN_REFERENCE", format!("edge {} correlates by role {r}, which nodes {} and {} do not both have", e.id, e.source_node, e.target_node));
+                                }
+                            }
+                        }
+                        // A dependency edge counts the occurrences of its source, an effect edge those of its target.
+                        Some(BindingCorrelation::Occurrence { ordinal }) => {
+                            let counted = if e.kind.is_effect() { dst } else { src };
+                            if !matches!(counted.repeat.scope, RepeatScope::Binding { .. }) && *ordinal > counted.repeat.max_count {
+                                problem(
+                                    "UNKNOWN_REFERENCE",
+                                    format!("edge {} means occurrence {ordinal} of node {}, which has at most {}", e.id, counted.id, counted.repeat.max_count),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(e.kind, EdgeKind::Escalates | EdgeKind::Resolves) && e.correlation.as_ref().map_or(false, |c| *c != BindingCorrelation::Any) {
+                    problem(
+                        "INVALID_SCHEMA",
+                        format!("{} edge {} declares a {} correlation, and a {} edge acts on a node's urgency or an obligation, not on occurrences", e.kind.as_str(), e.id, e.effective_correlation().as_str(), e.kind.as_str()),
+                    );
                 }
             }
             for (oid, ob) in &g.obligations {
@@ -2629,162 +2673,205 @@ impl OmenDomain {
             let occ = &inst.occurrences[occ_id];
             (inst.graph_id.clone(), occ.node_id.clone(), occ.outcome_id.clone())
         };
-        let edges: Vec<crate::schema::EdgeDef> = self.content.graphs[&graph_id]
+        let edges: Vec<EdgeDef> = self.content.graphs[&graph_id]
             .edges
             .iter()
             .filter(|e| e.kind.is_effect() && e.source_node == node_id && e.source_outcome.as_ref().map_or(true, |so| outcome.as_ref() == Some(so)))
             .cloned()
             .collect();
         for e in edges {
-            let key = format!("{}|{occ_id}", e.id);
-            if !self.instances.get_mut(iid).unwrap().processed_edge_keys.insert(key) {
-                continue;
-            }
-            self.event_index.touch(iid);
-            self.revision += 1;
-            // The target's latest occurrence that committed an outcome, and the event that committed it: what a
-            // recontextualization links to.
-            let target_resolved = {
-                let inst = &self.instances[iid];
-                inst.occurrences
-                    .values()
-                    .filter(|o| o.node_id == e.target_node && o.status.is_terminal() && o.outcome_id.is_some())
-                    .max_by_key(|o| (o.selected_tick, id_number(&o.occurrence_id)))
-                    .map(|o| o.occurrence_id.clone())
+            // The instances the edge acts in (spec 10 "instance scope"; AT-42): this one, or for a declared shared
+            // scope every instance of the graph that has not ended (the source's own, whatever its state).
+            let targets: Vec<String> = match e.instance_scope {
+                EdgeScope::Instance => vec![iid.to_string()],
+                EdgeScope::Graph => self.instances.iter().filter(|(t, i)| i.graph_id == graph_id && (t.as_str() == iid || !i.status.is_terminal())).map(|(t, _)| t.clone()).collect(),
             };
-            let target_event = target_resolved.as_ref().and_then(|o| {
-                self.journal.iter().rev().find(|ev| ev.occurrence_id.as_deref() == Some(o.as_str()) && matches!(ev.event_type.as_str(), "node.resolved" | "node.expired")).map(|ev| ev.event_id.clone())
-            });
-            let mut causes = vec![cause.to_string()];
-            if e.kind == EdgeKind::Recontextualizes {
-                causes.extend(target_event.clone());
+            for tid in targets {
+                self.apply_effect_edge(iid, occ_id, &tid, &node_id, &e, cause)?;
             }
-            let payload = Value::map([
-                ("edge_id", e.id.as_str().into()),
-                ("kind", e.kind.as_str().into()),
-                ("source_occurrence_id", occ_id.into()),
-                ("target_node", e.target_node.as_str().into()),
-            ]);
-            let processed = self.emit_event(JournalEventType::EdgeProcessed, iid, Some(&e.target_node), None, payload, causes, PUBLIC_POLICY);
-            let open_targets: Vec<String> = self.instances[iid].occurrences.values().filter(|o| o.node_id == e.target_node && !o.status.is_terminal()).map(|o| o.occurrence_id.clone()).collect();
-            match e.kind {
-                EdgeKind::Escalates => {
-                    *self.instances.get_mut(iid).unwrap().urgency_adjustments.entry(e.target_node.clone()).or_insert(0) += e.urgency_delta;
+        }
+        Ok(())
+    }
+
+    /// One effect edge, for the committed source occurrence `occ_id` of instance `iid`, acting in instance `tid`
+    /// (the same instance unless the edge is graph-scoped): once for the edge and the source occurrence, recorded in
+    /// `tid`'s idempotency keys (a graph-scoped key names the source instance too), and on the target occurrences
+    /// the edge's binding correlation names (spec 10).
+    fn apply_effect_edge(&mut self, iid: &str, occ_id: &str, tid: &str, node_id: &str, e: &EdgeDef, cause: &str) -> Result<()> {
+        let key = match e.instance_scope {
+            EdgeScope::Instance => format!("{}|{occ_id}", e.id),
+            EdgeScope::Graph => format!("{}|{iid}|{occ_id}", e.id),
+        };
+        if !self.instances.get_mut(tid).unwrap().processed_edge_keys.insert(key) {
+            return Ok(());
+        }
+        self.event_index.touch(tid);
+        self.revision += 1;
+        // The target's occurrences the correlation names: the open ones the edge acts on, and the latest of them that
+        // committed an outcome and the event that committed it (what a recontextualization links to).
+        let (open_targets, target_resolved) = {
+            let graph = &self.content.graphs[&self.instances[tid].graph_id];
+            let key_roles = e.key_roles(graph);
+            let source_bindings = &self.instances[iid].occurrences[occ_id].bindings;
+            let t_inst = &self.instances[tid];
+            let mut all: Vec<&Occurrence> = t_inst.occurrences.values().filter(|o| o.node_id == e.target_node).collect();
+            all.sort_by_key(|o| (o.selected_tick, id_number(&o.occurrence_id)));
+            let named: Vec<&Occurrence> = match e.effective_correlation() {
+                BindingCorrelation::Any | BindingCorrelation::Latest => all.clone(),
+                BindingCorrelation::SameBindingKey { .. } => all.iter().copied().filter(|o| key_roles.iter().all(|r| o.bindings.get(r) == source_bindings.get(r))).collect(),
+                BindingCorrelation::Occurrence { ordinal } => all.get(*ordinal as usize - 1).copied().into_iter().collect(),
+            };
+            let named_ids: BTreeSet<&str> = named.iter().map(|o| o.occurrence_id.as_str()).collect();
+            let mut open: Vec<String> = t_inst.occurrences.values().filter(|o| named_ids.contains(o.occurrence_id.as_str()) && !o.status.is_terminal()).map(|o| o.occurrence_id.clone()).collect();
+            if *e.effective_correlation() == BindingCorrelation::Latest {
+                open.sort_by_key(|o| id_number(o));
+                open = open.pop().into_iter().collect();
+            }
+            let resolved = named.iter().rfind(|o| o.status.is_terminal() && o.outcome_id.is_some()).map(|o| o.occurrence_id.clone());
+            (open, resolved)
+        };
+        // A correlation names occurrences, not the node: only the edge with none held the node whole.
+        let node_wide = matches!(e.effective_correlation(), BindingCorrelation::Any);
+        let target_event = target_resolved.as_ref().and_then(|o| {
+            self.journal.iter().rev().find(|ev| ev.occurrence_id.as_deref() == Some(o.as_str()) && matches!(ev.event_type.as_str(), "node.resolved" | "node.expired")).map(|ev| ev.event_id.clone())
+        });
+        let mut causes = vec![cause.to_string()];
+        if e.kind == EdgeKind::Recontextualizes {
+            causes.extend(target_event.clone());
+        }
+        let mut payload = BTreeMap::from([
+            ("edge_id".to_string(), Value::from(e.id.as_str())),
+            ("kind".to_string(), Value::from(e.kind.as_str())),
+            ("source_occurrence_id".to_string(), Value::from(occ_id)),
+            ("target_node".to_string(), Value::from(e.target_node.as_str())),
+        ]);
+        if tid != iid {
+            payload.insert("source_instance_id".into(), iid.into());
+        }
+        let processed = self.emit_event(JournalEventType::EdgeProcessed, tid, Some(&e.target_node), None, Value::Map(payload), causes, PUBLIC_POLICY);
+        match e.kind {
+            EdgeKind::Escalates => {
+                *self.instances.get_mut(tid).unwrap().urgency_adjustments.entry(e.target_node.clone()).or_insert(0) += e.urgency_delta;
+            }
+            EdgeKind::Invalidates => {
+                for t in open_targets {
+                    let (keys, requests, visibility) = {
+                        let occ = self.instances.get_mut(tid).unwrap().occurrences.get_mut(&t).unwrap();
+                        occ.transition(OccurrenceStatus::Invalidated)?;
+                        (occ.exclusion_keys.clone(), occ.request_ids.clone(), occ.visibility_policy.clone())
+                    };
+                    self.end_occurrence_holdings(&t, &keys, &requests, RequestStatus::CancelRequested);
+                    let payload = Value::map([("occurrence_id", t.as_str().into()), ("condition", Value::Null), ("edge_id", e.id.as_str().into())]);
+                    self.emit_event(JournalEventType::NodeInvalidated, tid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], &visibility);
                 }
-                EdgeKind::Invalidates => {
-                    for t in open_targets {
-                        let (keys, requests, visibility) = {
-                            let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(&t).unwrap();
-                            occ.transition(OccurrenceStatus::Invalidated)?;
-                            (occ.exclusion_keys.clone(), occ.request_ids.clone(), occ.visibility_policy.clone())
-                        };
-                        self.end_occurrence_holdings(&t, &keys, &requests, RequestStatus::CancelRequested);
-                        let payload = Value::map([("occurrence_id", t.as_str().into()), ("condition", Value::Null), ("edge_id", e.id.as_str().into())]);
-                        self.emit_event(JournalEventType::NodeInvalidated, iid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], &visibility);
-                    }
-                }
-                EdgeKind::Suspends => {
-                    let token = e.token_or_target().to_string();
-                    let inst = self.instances.get_mut(iid).unwrap();
+            }
+            EdgeKind::Suspends => {
+                let token = e.token_or_target().to_string();
+                let inst = self.instances.get_mut(tid).unwrap();
+                if node_wide {
                     inst.node_suspensions.entry(e.target_node.clone()).or_default().insert(token.clone());
-                    let mut suspended = Vec::new();
-                    for t in &open_targets {
-                        let occ = inst.occurrences.get_mut(t).unwrap();
-                        occ.suspension_tokens.insert(token.clone());
-                        if occ.status == OccurrenceStatus::Active {
-                            occ.transition(OccurrenceStatus::Suspended)?;
-                            suspended.push(t.clone());
-                        }
-                    }
-                    for t in suspended {
-                        let payload = Value::map([("occurrence_id", t.as_str().into()), ("token", token.as_str().into())]);
-                        self.emit_event(JournalEventType::NodeSuspended, iid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], PUBLIC_POLICY);
+                }
+                let mut suspended = Vec::new();
+                for t in &open_targets {
+                    let occ = inst.occurrences.get_mut(t).unwrap();
+                    occ.suspension_tokens.insert(token.clone());
+                    if occ.status == OccurrenceStatus::Active {
+                        occ.transition(OccurrenceStatus::Suspended)?;
+                        suspended.push(t.clone());
                     }
                 }
-                EdgeKind::Resumes => {
-                    let token = e.token_or_target().to_string();
-                    let inst = self.instances.get_mut(iid).unwrap();
+                for t in suspended {
+                    let payload = Value::map([("occurrence_id", t.as_str().into()), ("token", token.as_str().into())]);
+                    self.emit_event(JournalEventType::NodeSuspended, tid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], PUBLIC_POLICY);
+                }
+            }
+            EdgeKind::Resumes => {
+                let token = e.token_or_target().to_string();
+                let inst = self.instances.get_mut(tid).unwrap();
+                if node_wide {
                     if let Some(tokens) = inst.node_suspensions.get_mut(&e.target_node) {
                         tokens.remove(&token);
                         if tokens.is_empty() {
                             inst.node_suspensions.remove(&e.target_node);
                         }
                     }
-                    let mut resumed = Vec::new();
-                    for t in &open_targets {
-                        let occ = inst.occurrences.get_mut(t).unwrap();
-                        occ.suspension_tokens.remove(&token);
-                        if occ.status == OccurrenceStatus::Suspended && occ.suspension_tokens.is_empty() {
-                            occ.transition(OccurrenceStatus::Active)?;
-                            resumed.push(t.clone());
-                        }
-                    }
-                    for t in resumed {
-                        let payload = Value::map([("occurrence_id", t.as_str().into()), ("token", token.as_str().into())]);
-                        self.emit_event(JournalEventType::NodeResumed, iid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], PUBLIC_POLICY);
-                        // A result that came while it was suspended is taken now.
-                        let answered = self.instances[iid].occurrences[&t]
-                            .request_ids
-                            .last()
-                            .and_then(|r| self.outbox.get(r))
-                            .filter(|r| r.status.is_terminal())
-                            .map(|r| (r.request_id.clone(), r.status.as_str().to_string()));
-                        if let Some((request_id, status)) = answered {
-                            self.resolve_occurrence_from_request_at(iid, &t, &request_id, &status, None)?;
-                        }
+                }
+                let mut resumed = Vec::new();
+                for t in &open_targets {
+                    let occ = inst.occurrences.get_mut(t).unwrap();
+                    occ.suspension_tokens.remove(&token);
+                    if occ.status == OccurrenceStatus::Suspended && occ.suspension_tokens.is_empty() {
+                        occ.transition(OccurrenceStatus::Active)?;
+                        resumed.push(t.clone());
                     }
                 }
-                EdgeKind::Resolves => {
-                    // Validation holds the edge to an obligation of the graph and a source outcome it permits.
-                    let (Some(ob_def), Some(disposition)) = (e.token.clone(), e.source_outcome.clone()) else { continue };
-                    let status = e.obligation_status.unwrap_or(ObligationStatus::Fulfilled);
-                    let inst = self.instances.get_mut(iid).unwrap();
-                    let target = inst
-                        .obligations
-                        .values()
-                        .filter(|o| o.definition_id == ob_def && !o.status.is_terminal())
-                        .min_by_key(|o| (o.created_tick, id_number(&o.obligation_id)))
-                        .map(|o| o.obligation_id.clone());
-                    if let Some(ob_id) = target {
-                        let ob = inst.obligations.get_mut(&ob_id).unwrap();
-                        ob.status = status;
-                        ob.disposition = Some(disposition.clone());
-                        inst.terminal_outcome = Some(disposition.clone());
-                        let payload = Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disposition.as_str().into())]);
-                        self.emit_event(JournalEventType::ObligationDisposed, iid, None, None, payload, vec![processed.clone()], PUBLIC_POLICY);
+                for t in resumed {
+                    let payload = Value::map([("occurrence_id", t.as_str().into()), ("token", token.as_str().into())]);
+                    self.emit_event(JournalEventType::NodeResumed, tid, Some(&e.target_node), Some(&t), payload, vec![processed.clone()], PUBLIC_POLICY);
+                    // A result that came while it was suspended is taken now.
+                    let answered = self.instances[tid].occurrences[&t]
+                        .request_ids
+                        .last()
+                        .and_then(|r| self.outbox.get(r))
+                        .filter(|r| r.status.is_terminal())
+                        .map(|r| (r.request_id.clone(), r.status.as_str().to_string()));
+                    if let Some((request_id, status)) = answered {
+                        self.resolve_occurrence_from_request_at(tid, &t, &request_id, &status, None)?;
                     }
                 }
-                EdgeKind::Recontextualizes => {
-                    // With a token the edge makes the new interpretation itself, linked to the one the target's
-                    // occurrence established; the earlier one is kept, no longer current (spec 18: "A new
-                    // interpretation shall reference the previous assertion"). With none, the interpretation is
-                    // the source's own, and the edge records the link to the target's event.
-                    let Some(proposition) = e.token.clone() else { continue };
-                    let previous = target_resolved.as_ref().and_then(|t| {
-                        let established: Vec<String> = self
-                            .journal
-                            .iter()
-                            .filter(|ev| ev.occurrence_id.as_deref() == Some(t.as_str()) && matches!(ev.event_type.as_str(), "assertion.established" | "assertion.reinterpreted"))
-                            .filter_map(|ev| ev.payload.get("assertion_id").and_then(Value::as_str).map(str::to_string))
-                            .collect();
-                        established.into_iter().rev().find(|a| self.instances[iid].assertions.get(a).map_or(false, |r| r.active))
-                    });
-                    let aid = self.alloc_id("assertion");
-                    let tick = self.tick;
-                    let inst = self.instances.get_mut(iid).unwrap();
-                    if let Some(prev) = &previous {
-                        inst.assertions.get_mut(prev).unwrap().active = false;
-                    }
-                    inst.assertions.insert(
-                        aid.clone(),
-                        AssertionRecord { assertion_id: aid.clone(), proposition: proposition.clone(), perspective: "narrator".into(), active: true, created_tick: tick, supersedes: previous },
-                    );
-                    let mut why = vec![processed.clone()];
-                    why.extend(target_event);
-                    self.emit_event(JournalEventType::AssertionReinterpreted, iid, Some(&node_id), Some(occ_id), Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), why, PUBLIC_POLICY);
-                }
-                EdgeKind::Requires | EdgeKind::Enables | EdgeKind::Excludes => {}
             }
+            EdgeKind::Resolves => {
+                // Validation holds the edge to an obligation of the graph and a source outcome it permits.
+                let (Some(ob_def), Some(disposition)) = (e.token.clone(), e.source_outcome.clone()) else { return Ok(()) };
+                let status = e.obligation_status.unwrap_or(ObligationStatus::Fulfilled);
+                let inst = self.instances.get_mut(tid).unwrap();
+                let target = inst
+                    .obligations
+                    .values()
+                    .filter(|o| o.definition_id == ob_def && !o.status.is_terminal())
+                    .min_by_key(|o| (o.created_tick, id_number(&o.obligation_id)))
+                    .map(|o| o.obligation_id.clone());
+                if let Some(ob_id) = target {
+                    let ob = inst.obligations.get_mut(&ob_id).unwrap();
+                    ob.status = status;
+                    ob.disposition = Some(disposition.clone());
+                    inst.terminal_outcome = Some(disposition.clone());
+                    let payload = Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disposition.as_str().into())]);
+                    self.emit_event(JournalEventType::ObligationDisposed, tid, None, None, payload, vec![processed.clone()], PUBLIC_POLICY);
+                }
+            }
+            EdgeKind::Recontextualizes => {
+                // With a token the edge makes the new interpretation itself, linked to the one the target's
+                // occurrence established; the earlier one is kept, no longer current (spec 18: "A new
+                // interpretation shall reference the previous assertion"). With none, the interpretation is
+                // the source's own, and the edge records the link to the target's event.
+                let Some(proposition) = e.token.clone() else { return Ok(()) };
+                let previous = target_resolved.as_ref().and_then(|t| {
+                    let established: Vec<String> = self
+                        .journal
+                        .iter()
+                        .filter(|ev| ev.occurrence_id.as_deref() == Some(t.as_str()) && matches!(ev.event_type.as_str(), "assertion.established" | "assertion.reinterpreted"))
+                        .filter_map(|ev| ev.payload.get("assertion_id").and_then(Value::as_str).map(str::to_string))
+                        .collect();
+                    established.into_iter().rev().find(|a| self.instances[tid].assertions.get(a).map_or(false, |r| r.active))
+                });
+                let aid = self.alloc_id("assertion");
+                let tick = self.tick;
+                let inst = self.instances.get_mut(tid).unwrap();
+                if let Some(prev) = &previous {
+                    inst.assertions.get_mut(prev).unwrap().active = false;
+                }
+                inst.assertions.insert(
+                    aid.clone(),
+                    AssertionRecord { assertion_id: aid.clone(), proposition: proposition.clone(), perspective: "narrator".into(), active: true, created_tick: tick, supersedes: previous },
+                );
+                let mut why = vec![processed.clone()];
+                why.extend(target_event);
+                // The source occurrence belongs to `iid`: in another instance the interpretation is the target node's.
+                let (node, occ) = if tid == iid { (node_id, Some(occ_id)) } else { (e.target_node.as_str(), None) };
+                self.emit_event(JournalEventType::AssertionReinterpreted, tid, Some(node), occ, Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), why, PUBLIC_POLICY);
+            }
+            EdgeKind::Requires | EdgeKind::Enables | EdgeKind::Excludes => {}
         }
         Ok(())
     }
@@ -3198,7 +3285,7 @@ impl OmenDomain {
                     // A dynamic role is a choice: put to the decision point when the domain has one, else taken in
                     // fixed order (spec 11; rule 3; D5).
                     let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
-                    match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, point, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
+                    match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, &self.instances, point, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
                         NodeVerdict::Candidate { terms, bindings, roles, keys } => {
                             self.event_index.clear_reason(iid, nid);
                             candidates.push((terms.score(), iid.clone(), nid.clone(), bindings, keys, roles, terms));
@@ -3537,7 +3624,7 @@ impl OmenDomain {
                 };
                 for (nid, node) in nodes {
                     self.last_epoch_work.nodes_evaluated += 1;
-                    match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, None, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
+                    match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, &self.instances, None, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
                         NodeVerdict::Candidate { .. } => {
                             match self.budget_refusal(&iid, node) {
                                 Some(why) => self.event_index.leave_eligible(&iid, nid, &why),
@@ -3676,6 +3763,7 @@ impl OmenDomain {
         cfg: &DomainConfig,
         tick: Tick,
         reservations: &BTreeMap<String, String>,
+        instances: &BTreeMap<String, GraphInstance>,
         point: Option<&mut dyn DecisionPoint>,
         world: &dyn WorldView,
         graph: &GraphDef,
@@ -3690,14 +3778,14 @@ impl OmenDomain {
             return NodeVerdict::Left("REPEAT_EXHAUSTED".into());
         }
         // Check `Requires` edges (AT-08)
-        if !Self::requires_met(graph, inst, nid) {
+        if !Self::requires_met(graph, instances, inst, nid, None) {
             return NodeVerdict::Left("DEPENDENCY_BLOCKED".into());
         }
         // A node a `suspends` edge holds a token on starts nothing (spec 10).
         if let Some(tokens) = inst.node_suspensions.get(nid).filter(|t| !t.is_empty()) {
             return NodeVerdict::Left(format!("{SUSPENDED}: {}", tokens.iter().cloned().collect::<Vec<_>>().join(", ")));
         }
-        if let Some(edge) = Self::excluded_by(graph, inst, nid) {
+        if let Some(edge) = Self::excluded_by(graph, instances, inst, nid, None) {
             return NodeVerdict::Left(format!("{EXCLUDED_BY_EDGE}: {edge}"));
         }
         // Resolve provisional bindings (AT-10, AT-12).
@@ -3706,6 +3794,13 @@ impl OmenDomain {
             Err(e) if e.message == BINDING_SEARCH_LIMIT => return NodeVerdict::Left(BINDING_SEARCH_LIMIT.into()),
             Err(e) => return NodeVerdict::Left(format!("BINDING_UNAVAILABLE: {}", e.message)),
         };
+        // The edges that read the occurrences bound as this one is (spec 10: same binding key) can be read now.
+        if !Self::requires_met(graph, instances, inst, nid, Some(&bindings)) {
+            return NodeVerdict::Left("DEPENDENCY_BLOCKED".into());
+        }
+        if let Some(edge) = Self::excluded_by(graph, instances, inst, nid, Some(&bindings)) {
+            return NodeVerdict::Left(format!("{EXCLUDED_BY_EDGE}: {edge}"));
+        }
         if !Self::repeat_allows_at(tick, inst, node, Some(&bindings)) {
             return NodeVerdict::Left("REPEAT_EXHAUSTED".into());
         }
@@ -3731,7 +3826,7 @@ impl OmenDomain {
             }
         }
         // Check shared exclusion keys (AT-09)
-        let keys = Self::exclusion_keys_of(graph, &inst.instance_id, node);
+        let keys = Self::exclusion_keys_of(graph, &inst.instance_id, node, &bindings);
         if keys.iter().any(|k| reservations.contains_key(k)) {
             return NodeVerdict::Left(EXCLUSION_RESERVED.into());
         }
@@ -4364,7 +4459,7 @@ impl OmenDomain {
         }
         // A dependency gate that is closed blocks the node whatever else holds; the explanation still shows who
         // would fill its roles and how its eligibility reads now.
-        let dependency_blocked = !Self::requires_met(graph, inst, node_id);
+        let mut dependency_blocked = !Self::requires_met(graph, &self.instances, inst, node_id, None);
         let blocked_by_dependency = || empty(CandidateStatus::Blocked, TriBool::False, "DEPENDENCY_BLOCKED");
         // A query puts no choice to the host (AT-41): it shows the alternatives and the fixed-order binding.
         let (bindings, roles, search_complete) = match Self::resolve_roles(&self.cfg, None, world, graph, inst, node) {
@@ -4373,6 +4468,8 @@ impl OmenDomain {
             Err(e) if e.message == BINDING_SEARCH_LIMIT => return Ok(CandidateExplanation { search_complete: false, ..empty(CandidateStatus::Unknown, TriBool::Unknown, BINDING_SEARCH_LIMIT) }),
             Err(e) => return Ok(empty(CandidateStatus::Unavailable, TriBool::Unknown, &e.message)),
         };
+        // The edges that read the occurrences bound as this one is can be read now the roles are bound.
+        dependency_blocked |= !Self::requires_met(graph, &self.instances, inst, node_id, Some(&bindings));
         // A limit per binding is the limit of whoever would fill the role now.
         if !dependency_blocked && !self.repeat_allows(inst, node, Some(&bindings)) {
             return Ok(empty(CandidateStatus::Exhausted, TriBool::False, "repeat limit or cooldown"));
@@ -4386,7 +4483,7 @@ impl OmenDomain {
         let mut reason = "evaluated".to_string();
         let mut exclusion_owners = Vec::new();
         let suspended = inst.node_suspensions.get(node_id).filter(|t| !t.is_empty());
-        let excluded = Self::excluded_by(graph, inst, node_id);
+        let excluded = Self::excluded_by(graph, &self.instances, inst, node_id, Some(&bindings));
         if dependency_blocked {
             status = CandidateStatus::Blocked;
             reason = "DEPENDENCY_BLOCKED".to_string();
@@ -4406,7 +4503,7 @@ impl OmenDomain {
                 status = CandidateStatus::Blocked;
                 reason = constraint.reason_code.clone();
             } else {
-                exclusion_owners = Self::exclusion_keys_of(graph, instance_id, node).into_iter().filter_map(|k| self.reservations.get(&k).map(|owner| (k.clone(), owner.clone()))).collect();
+                exclusion_owners = Self::exclusion_keys_of(graph, instance_id, node, &bindings).into_iter().filter_map(|k| self.reservations.get(&k).map(|owner| (k.clone(), owner.clone()))).collect();
                 if !exclusion_owners.is_empty() {
                     status = CandidateStatus::Deferred;
                     reason = EXCLUSION_RESERVED.to_string();
@@ -4419,13 +4516,17 @@ impl OmenDomain {
     /// The dependency edges into the node, evaluated as conditions (spec 10; AT-08): every `requires` edge has its
     /// source resolved with the outcome the edge names, and every activation gate the node's `enables` edges name
     /// (an edge's token, or the node) has at least one of its edges' sources committed with the outcome it names.
-    fn requires_met(graph: &GraphDef, inst: &GraphInstance, node_id: &str) -> bool {
-        let achieved = |e: &crate::schema::EdgeDef, resolved_only: bool| {
-            inst.occurrences.values().any(|o| {
-                o.node_id == e.source_node
-                    && (if resolved_only { o.status == OccurrenceStatus::Resolved } else { o.status.is_terminal() && o.outcome_id.is_some() })
+    ///
+    /// Which occurrences of a source an edge reads is the edge's own instance scope and binding correlation
+    /// ([`Self::edge_sources`]); a `same_binding_key` edge is read once the target's roles are bound (`bindings`),
+    /// and counts as met until then.
+    fn requires_met(graph: &GraphDef, instances: &BTreeMap<String, GraphInstance>, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> bool {
+        let achieved = |e: &EdgeDef, resolved_only: bool| match Self::edge_sources(graph, instances, inst, e, bindings) {
+            None => true,
+            Some(sources) => sources.iter().any(|o| {
+                (if resolved_only { o.status == OccurrenceStatus::Resolved } else { o.status.is_terminal() && o.outcome_id.is_some() })
                     && e.source_outcome.as_ref().map_or(true, |so| o.outcome_id.as_deref() == Some(so.as_str()))
-            })
+            }),
         };
         let requires = graph.edges.iter().filter(|e| e.target_node == node_id && e.kind == EdgeKind::Requires).all(|e| achieved(e, true));
         let mut gates: BTreeMap<&str, bool> = BTreeMap::new();
@@ -4439,25 +4540,64 @@ impl OmenDomain {
     /// achieve specified outcomes within the same scope"): one into the node whose source has achieved the outcome
     /// the edge names (any outcome, when it names none). While neither has, the edge's key keeps the two from running
     /// at once (`exclusion_keys_of`). Content that excludes both ways writes an edge each way.
-    fn excluded_by<'g>(graph: &'g GraphDef, inst: &GraphInstance, node_id: &str) -> Option<&'g str> {
+    fn excluded_by<'g>(graph: &'g GraphDef, instances: &BTreeMap<String, GraphInstance>, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<&'g str> {
         graph
             .edges
             .iter()
             .filter(|e| e.kind == EdgeKind::Excludes && e.target_node == node_id)
             .find(|e| {
-                inst.occurrences.values().any(|o| {
-                    o.node_id == e.source_node && o.status.is_terminal() && o.outcome_id.is_some() && e.source_outcome.as_ref().map_or(true, |out| o.outcome_id.as_ref() == Some(out))
+                Self::edge_sources(graph, instances, inst, e, bindings).map_or(false, |sources| {
+                    sources.iter().any(|o| o.status.is_terminal() && o.outcome_id.is_some() && e.source_outcome.as_ref().map_or(true, |out| o.outcome_id.as_ref() == Some(out)))
                 })
             })
             .map(|e| e.id.as_str())
     }
 
+    /// The instances an edge reads or acts on from `inst` (spec 10 "instance scope"; AT-42): the instance itself, or
+    /// for a graph-scoped edge every instance of the graph definition.
+    fn scope_instances<'a>(instances: &'a BTreeMap<String, GraphInstance>, inst: &'a GraphInstance, scope: EdgeScope) -> Vec<&'a GraphInstance> {
+        match scope {
+            EdgeScope::Instance => vec![inst],
+            EdgeScope::Graph => instances.values().filter(|i| i.graph_id == inst.graph_id).collect(),
+        }
+    }
+
+    /// The occurrences of an edge's source node that the edge reads for a target in `inst` bound as `bindings` (spec
+    /// 10: "Use an explicit correlation rule for repeated nodes"), in selection order: all of them (`any`), the
+    /// latest one that ended with an outcome (`latest`), those bound as the target is (`same_binding_key`), or the
+    /// specified one (`occurrence`). `None` when the rule is the binding key and the target's roles are not bound yet.
+    fn edge_sources<'a>(graph: &GraphDef, instances: &'a BTreeMap<String, GraphInstance>, inst: &'a GraphInstance, e: &EdgeDef, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<Vec<&'a Occurrence>> {
+        let mut all: Vec<&Occurrence> = Self::scope_instances(instances, inst, e.instance_scope).into_iter().flat_map(|i| i.occurrences.values()).filter(|o| o.node_id == e.source_node).collect();
+        all.sort_by_key(|o| (o.selected_tick, id_number(&o.occurrence_id)));
+        Some(match e.effective_correlation() {
+            BindingCorrelation::Any => all,
+            BindingCorrelation::Latest => all.into_iter().rfind(|o| o.status.is_terminal() && o.outcome_id.is_some()).into_iter().collect(),
+            BindingCorrelation::SameBindingKey { .. } => {
+                let bound = bindings?;
+                let roles = e.key_roles(graph);
+                all.into_iter().filter(|o| roles.iter().all(|r| o.bindings.get(r) == bound.get(r))).collect()
+            }
+            BindingCorrelation::Occurrence { ordinal } => all.get(*ordinal as usize - 1).copied().into_iter().collect(),
+        })
+    }
+
     /// The exclusion keys an occurrence of the node reserves (spec 10, 15.2 step 6): the node's own, and one for each
     /// `excludes` edge it is an end of, in the instance ("Reserve the exclusion key before execution").
-    fn exclusion_keys_of(graph: &GraphDef, inst_id: &str, node: &NodeDef) -> Vec<String> {
+    ///
+    /// An edge's key is its own in the instance, or one for every instance of the graph when the edge is graph-scoped
+    /// (`edge:graph:<graph>:<edge>`), and with the binding key as its correlation it names the entities bound to the
+    /// key roles, so only occurrences bound alike exclude one another.
+    fn exclusion_keys_of(graph: &GraphDef, inst_id: &str, node: &NodeDef, bindings: &BTreeMap<String, Vec<String>>) -> Vec<String> {
         let mut keys = node.exclusion_keys.clone();
         for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Excludes && (e.source_node == node.id || e.target_node == node.id)) {
-            keys.push(format!("edge:{inst_id}:{}", e.id));
+            let mut key = match e.instance_scope {
+                EdgeScope::Instance => format!("edge:{inst_id}:{}", e.id),
+                EdgeScope::Graph => format!("edge:graph:{}:{}", graph.id, e.id),
+            };
+            for role in e.key_roles(graph) {
+                key.push_str(&format!("|{role}={}", bindings.get(&role).map(|ents| ents.join("+")).unwrap_or_default()));
+            }
+            keys.push(key);
         }
         keys
     }

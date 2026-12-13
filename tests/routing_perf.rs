@@ -88,7 +88,7 @@ fn scoped() -> GraphDef {
     watched.outcomes = vec![outcome("ok", CondExpr::Lit(TriBool::True), 1, vec![])];
     g.add_node(watched);
 
-    g.add_edge(EdgeDef { id: "example:instance_first".into(), source_node: "example:about_instance".into(), target_node: "example:after".into(), source_outcome: Some("ok".into()), kind: EdgeKind::Requires, token: None, urgency_delta: 0, obligation_status: None });
+    g.add_edge(EdgeDef { id: "example:instance_first".into(), source_node: "example:about_instance".into(), target_node: "example:after".into(), source_outcome: Some("ok".into()), kind: EdgeKind::Requires, instance_scope: omen::EdgeScope::Instance, correlation: None, token: None, urgency_delta: 0, obligation_status: None });
 
     g.completion_condition = CondExpr::NodeOutcomeIs { node_id: "example:after".into(), outcome_id: "ok".into() };
     g

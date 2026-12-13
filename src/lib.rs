@@ -29,9 +29,9 @@ pub use logic::{CondExpr, EvalResult, EventScope, TriBool};
 pub use nexus_world::ProviderView;
 pub use provider::{EntityTypeAnswer, ReferenceNarrativeWorld, WorldView};
 pub use schema::{
-    ArchivedReferencePolicy, BindingScope, ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind,
+    ArchivedReferencePolicy, BindingCorrelation, BindingScope, ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind, EdgeScope,
     EscalationStep, FailurePolicy, GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect,
-    NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, RetentionLimits, RoleDef, RoleMode,
+    NodeDef, NodeKind, ObligationDef, MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, ResolutionScope, RepeatScope, RetentionLimits, RoleDef, RoleMode,
 };
 pub use state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,

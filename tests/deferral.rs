@@ -62,7 +62,7 @@ fn every_reason() -> GraphDef {
     g.add_node(done);
     // Requires an outcome of a node that never has one.
     g.add_node(node("example:after", NodeKind::Observe, CondExpr::Lit(TriBool::True)));
-    g.add_edge(EdgeDef { id: "example:needs".into(), source_node: "example:not_yet".into(), target_node: "example:after".into(), source_outcome: Some("ok".into()), kind: EdgeKind::Requires, token: None, urgency_delta: 0, obligation_status: None });
+    g.add_edge(EdgeDef { id: "example:needs".into(), source_node: "example:not_yet".into(), target_node: "example:after".into(), source_outcome: Some("ok".into()), kind: EdgeKind::Requires, instance_scope: omen::EdgeScope::Instance, correlation: None, token: None, urgency_delta: 0, obligation_status: None });
     // A role nobody in the world can fill.
     let mut nobody = node("example:nobody", NodeKind::Observe, CondExpr::Lit(TriBool::True));
     nobody.roles = vec!["example:ghost".into()];

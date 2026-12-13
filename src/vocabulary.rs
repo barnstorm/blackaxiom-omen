@@ -296,7 +296,7 @@ impl JournalEventType {
             JournalEventType::NodeInvalidated => vec![text("occurrence_id"), carried("condition", "list"), text("edge_id")],
             JournalEventType::NodeCancelled => vec![text("occurrence_id"), text("reason")],
             JournalEventType::NodeSuspended | JournalEventType::NodeResumed => vec![text("occurrence_id"), text("token")],
-            JournalEventType::EdgeProcessed => vec![text("edge_id"), text("kind"), text("source_occurrence_id"), text("target_node")],
+            JournalEventType::EdgeProcessed => vec![text("edge_id"), text("kind"), text("source_occurrence_id"), text("target_node"), text("source_instance_id")],
             JournalEventType::OutcomeAmbiguous => vec![text("code")],
             JournalEventType::ObligationOpened => vec![text("obligation_id")],
             JournalEventType::ObligationEscalated => vec![text("obligation_id"), text("step")],

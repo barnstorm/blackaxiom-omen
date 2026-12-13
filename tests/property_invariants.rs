@@ -163,12 +163,22 @@ fn generate_valid_graph(rng: &mut Rng, graph_idx: usize) -> GraphDef {
                     5 => EdgeKind::Resumes,
                     _ => EdgeKind::Escalates,
                 };
+                // Spec 10: an edge between nodes that repeat names the occurrence it means. Escalation acts on a node's
+                // urgency, so it can only mean any.
+                let correlation = Some(match rng.range(3) {
+                    _ if kind == EdgeKind::Escalates => omen::BindingCorrelation::Any,
+                    0 => omen::BindingCorrelation::Any,
+                    1 => omen::BindingCorrelation::Latest,
+                    _ => omen::BindingCorrelation::Occurrence { ordinal: 1 },
+                });
                 g.add_edge(EdgeDef {
                     id: format!("prop:e{eid}"),
                     source_node: format!("prop:n{src}"),
                     target_node: format!("prop:n{dst}"),
                     source_outcome: Some("ok".into()),
                     kind,
+                    instance_scope: omen::EdgeScope::Instance,
+                    correlation,
                     token: matches!(kind, EdgeKind::Enables | EdgeKind::Suspends | EdgeKind::Resumes).then(|| "prop:tok".into()),
                     urgency_delta: if kind == EdgeKind::Escalates { 5 } else { 0 },
                     obligation_status: None,
