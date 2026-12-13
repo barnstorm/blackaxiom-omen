@@ -168,7 +168,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     assert_eq!(field_names(SymbolKind::Event, "role.hold_requested", "fields"), ["role", "entity", "hold"]);
     assert_eq!(field_names(SymbolKind::Event, "node.selected", "fields"), ["score"]);
     assert_eq!(field_names(SymbolKind::Event, "epoch.resumed", "fields"), ["token"]);
-    assert_eq!(field_names(SymbolKind::Event, "epoch.restarted", "fields"), ["token", "from_tick", "from_revision", "from_cursor", "to_tick", "to_revision", "to_cursor"]);
+    assert_eq!(field_names(SymbolKind::Event, "epoch.restarted", "fields"), ["token", "from_tick", "from_revision", "from_cursor", "to_tick", "to_revision", "to_cursor", "reason"]);
 }
 
 #[test]

@@ -672,3 +672,31 @@ fn work_the_epoch_limit_left_has_a_continuation_token_that_the_next_call_resumes
     let r = restored.process_epoch(&world2, 64).unwrap();
     assert_eq!((r.occurrences_selected, journal(&restored, "epoch.resumed").len()), (3, 1));
 }
+
+#[test]
+fn om_r03_t1_epoch_restarted_records_explicit_reason_and_no_duplicates() {
+    let (mut world, mut dom, inst) = costly(Vec::new(), 2);
+    world.advance_tick(1);
+    let r1 = dom.process_epoch(&world, 64).unwrap();
+    assert_eq!(r1.occurrences_selected, 2);
+    assert!(r1.continuation.is_some());
+
+    // Advance frontier on ReferenceNarrativeWorld (which does not serve historical snapshots -> UNSUPPORTED).
+    world.advance_tick(1);
+    let r2 = dom.process_epoch(&world, 2).unwrap();
+    assert_eq!(r2.occurrences_selected, 2);
+    let restarted: Vec<&Value> = dom.journal.iter().filter(|e| e.event_type == "epoch.restarted").map(|e| &e.payload).collect();
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].get("reason").and_then(Value::as_str), Some("UNSUPPORTED"), "restart must record explicit reason: {:?}", restarted[0]);
+
+    // Finish remaining work and confirm zero duplicate occurrences of any node.
+    world.advance_tick(1);
+    dom.process_epoch(&world, 64).unwrap();
+    let occs: Vec<(&str, &str)> = inst
+        .iter()
+        .flat_map(|iid| dom.instances[iid].occurrences.values().map(move |o| (iid.as_str(), o.node_id.as_str())))
+        .collect();
+    let unique: std::collections::BTreeSet<(&str, &str)> = occs.iter().copied().collect();
+    assert_eq!(occs.len(), unique.len(), "no duplicate occurrences across restarts: {occs:?}");
+    dom.check_invariants().unwrap();
+}

@@ -56,6 +56,14 @@ pub trait WorldView {
     /// gap, and one that does not is `HISTORY_GAP` (spec 22.2; AT-33); the cursor is the last event's. A view over a
     /// provider that withholds what an observer may not read answers the page's own cursor, which advances past the
     /// events withheld (NEXUS §10, I-16).
+    /// Returns a read-only view pinned to an earlier committed frontier so an interrupted epoch can resume
+    /// against its original snapshot before a newer frontier is processed (spec 19.1, NEXUS §8). Returns
+    /// `UNSUPPORTED` when the view does not retain historical snapshots, or `STALE_CURSOR` when the requested
+    /// snapshot has expired (spec 20).
+    fn at_frontier<'a>(&'a self, _frontier: &nexus::Frontier) -> Result<Box<dyn WorldView + 'a>> {
+        Err(NexusError::new(ErrorCode::Unsupported, "world view does not serve historical frontiers"))
+    }
+
     fn events_page_since(&self, after_cursor: u64) -> Result<(Vec<Event>, u64)> {
         let events = self.events_since(after_cursor);
         if let Some((expected, got)) = skipped_sequence(after_cursor, &events) {

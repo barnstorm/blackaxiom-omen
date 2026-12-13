@@ -320,6 +320,7 @@ impl JournalEventType {
                 carried("to_tick", "int"),
                 carried("to_revision", "int"),
                 carried("to_cursor", "int"),
+                text("reason"),
             ],
             JournalEventType::LimitReached => vec![text("limit"), carried("count", "int"), carried("maximum", "int")],
             JournalEventType::JournalCompacted => vec![carried("events_compacted", "int"), carried("through_sequence", "int")],

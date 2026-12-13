@@ -17,24 +17,26 @@ pub struct ProviderView<'a> {
     /// How many events one page of the world's journal holds (spec 28: "event page size"): the domain's configured
     /// `RetentionLimits::event_page_size`, or the default page.
     page_size: usize,
+    /// Optional pinned historical frontier for spec 19.1 old-frontier resumption via `Provider::query_at(Some(&f), ...)`.
+    frontier: Option<nexus::Frontier>,
 }
 
 impl<'a> ProviderView<'a> {
     pub fn new(provider: &'a dyn Provider, observer: Observer) -> Self {
         let id = provider.describe().instance_id;
-        ProviderView { provider, observer, id, page_size: crate::schema::RetentionLimits::default().event_page_size }
+        ProviderView { provider, observer, id, page_size: crate::schema::RetentionLimits::default().event_page_size, frontier: None }
     }
 
     /// A view whose pages of the world's journal hold `page_size` events (the domain's `event_page_size()`).
     pub fn with_page_size(provider: &'a dyn Provider, observer: Observer, page_size: usize) -> Self {
         let id = provider.describe().instance_id;
-        ProviderView { provider, observer, id, page_size: page_size.max(1) }
+        ProviderView { provider, observer, id, page_size: page_size.max(1), frontier: None }
     }
 }
 
 impl ProviderView<'_> {
     fn one(&self, q: SharedQuery) -> Option<Value> {
-        let page = self.provider.query_at(None, &q.to_value(), &self.observer).ok()?;
+        let page = self.provider.query_at(self.frontier.as_ref(), &q.to_value(), &self.observer).ok()?;
         page.items.first().cloned()
     }
 }
@@ -49,14 +51,23 @@ impl WorldView for ProviderView<'_> {
     }
 
     fn tick(&self) -> Tick {
+        if let Some(f) = &self.frontier {
+            return f.tick;
+        }
         self.provider.get_frontier("world").map(|f| f.tick).unwrap_or(0)
     }
 
     fn revision(&self) -> u64 {
+        if let Some(f) = &self.frontier {
+            return f.cursor;
+        }
         self.provider.get_frontier("world").map(|f| f.cursor).unwrap_or(0)
     }
 
     fn provider_revision(&self) -> String {
+        if let Some(f) = &self.frontier {
+            return f.revision.0.clone();
+        }
         self.provider
             .get_frontier("world")
             .map(|f| f.revision.0)
@@ -81,7 +92,7 @@ impl WorldView for ProviderView<'_> {
 
     fn entities_of_type(&self, entity_type: &str) -> Vec<String> {
         self.provider
-            .query_at(None, &SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value(), &self.observer)
+            .query_at(self.frontier.as_ref(), &SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value(), &self.observer)
             .map(|p| p.items.iter().filter_map(|i| i.get("id").and_then(Value::as_str).map(str::to_string)).collect())
             .unwrap_or_default()
     }
@@ -91,7 +102,7 @@ impl WorldView for ProviderView<'_> {
     /// an operation it does not offer) declares that it does not answer for types (spec 20; rule 1); any other failed
     /// read cannot say, and binds nothing (spec 9.1).
     fn entity_type_answer(&self, entity_id: &str, entity_type: &str) -> EntityTypeAnswer {
-        match self.provider.query_at(None, &SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value(), &self.observer) {
+        match self.provider.query_at(self.frontier.as_ref(), &SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value(), &self.observer) {
             Ok(page) => {
                 if page.items.iter().any(|i| i.get("id").and_then(Value::as_str) == Some(entity_id)) {
                     EntityTypeAnswer::Of
@@ -116,17 +127,33 @@ impl WorldView for ProviderView<'_> {
         self.one(SharedQuery::WorldFact { predicate: key.into(), subject: None })?.get("value").cloned()
     }
 
+    fn at_frontier<'a>(&'a self, frontier: &nexus::Frontier) -> Result<Box<dyn WorldView + 'a>> {
+        // Probe the provider at `Some(frontier)` via `query_at` (NEXUS §8): succeeds only if the provider retains
+        // the requested historical snapshot; returns `STALE_CURSOR` or `UNSUPPORTED` otherwise.
+        let probe = SharedQuery::WorldFact { predicate: "__omen_frontier_probe__".into(), subject: None }.to_value();
+        self.provider.query_at(Some(frontier), &probe, &self.observer)?;
+        Ok(Box::new(ProviderView {
+            provider: self.provider,
+            observer: self.observer.clone(),
+            id: self.id.clone(),
+            page_size: self.page_size,
+            frontier: Some(frontier.clone()),
+        }))
+    }
+
     fn events_since(&self, after_cursor: u64) -> Vec<nexus::Event> {
         // The world's events as the observer may read them, unchanged: one event type (rule 2).
-        // The world's journal through the contract (NEXUS §8): the whole range after the cursor that one page may hold.
-        self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, self.page_size).map(|page| page.events).unwrap_or_default()
+        // The world's journal through the contract (NEXUS §8): bounded by any pinned historical frontier cursor.
+        let through = self.frontier.as_ref().map(|f| f.cursor);
+        self.provider.read_events(nexus::journal::WORLD, after_cursor, through, &nexus::EventFilter::any(), &self.observer, self.page_size).map(|page| page.events).unwrap_or_default()
     }
 
     fn events_page_since(&self, after_cursor: u64) -> Result<(Vec<nexus::Event>, u64)> {
-        // The world's journal through the contract (NEXUS §8): the whole range after the cursor that one page may
-        // hold, as the observer may read it, and the page's own cursor, which advances past what the observer may not
+        // The world's journal through the contract (NEXUS §8): bounded by any pinned historical frontier cursor,
+        // as the observer may read it, and the page's own cursor, which advances past what the observer may not
         // read (NEXUS §10, I-16). A read that fails reads as no events, as before.
-        let (events, next_cursor) = match self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, self.page_size) {
+        let through = self.frontier.as_ref().map(|f| f.cursor);
+        let (events, next_cursor) = match self.provider.read_events(nexus::journal::WORLD, after_cursor, through, &nexus::EventFilter::any(), &self.observer, self.page_size) {
             Ok(page) => (page.events, page.next_cursor),
             Err(_) => (Vec::new(), after_cursor),
         };

@@ -166,6 +166,7 @@ struct Continuation {
     tick: Tick,
     world_revision: u64,
     world_cursor: u64,
+    world_provider_revision: String,
 }
 
 /// What a score term outside its range does (spec 15.1: "Clamp or reject overflow according to the numeric
@@ -2469,9 +2470,13 @@ impl OmenDomain {
     }
 
     /// Runs one bounded narrative epoch against the committed world frontier (spec 19.1).
+    /// When an earlier epoch left unfinished work at an older frontier, attempts to resume that unfinished epoch
+    /// against the provider's historical frontier via `WorldView::at_frontier` (spec 19.1) before processing the
+    /// newer frontier; if the provider cannot serve the older frontier (`STALE_CURSOR`, `UNSUPPORTED`, etc.),
+    /// restarts the uncommitted evaluation at the newer frontier and records the reason in `epoch.restarted` (spec 20).
     pub fn process_epoch(&mut self, world: &dyn WorldView, work_budget: usize) -> Result<EpochResult> {
         let before = (world.tick(), world.revision(), world.cursor());
-        let result = self.run_epoch(world, work_budget);
+        let result = self.dispatch_epoch(world, work_budget);
         Self::world_unchanged(world, before, "processed an epoch")?;
         let result = result?;
         if cfg!(debug_assertions) {
@@ -2480,7 +2485,42 @@ impl OmenDomain {
         Ok(result)
     }
 
-    fn run_epoch(&mut self, world: &dyn WorldView, work_budget: usize) -> Result<EpochResult> {
+    fn dispatch_epoch(&mut self, world: &dyn WorldView, work_budget: usize) -> Result<EpochResult> {
+        if let Some(c) = self.continuation.clone() {
+            let at_same = (c.tick, c.world_revision, c.world_cursor, c.world_provider_revision.as_str())
+                == (world.tick(), world.revision(), world.cursor(), world.provider_revision().as_str());
+            if !at_same {
+                let old_frontier = nexus::Frontier {
+                    revision: nexus::Revision(c.world_provider_revision.clone()),
+                    cursor: c.world_cursor,
+                    tick: c.tick,
+                };
+                match world.at_frontier(&old_frontier) {
+                    Ok(hist_view) => {
+                        let resumed = self.run_epoch(&*hist_view, work_budget, None)?;
+                        if resumed.work_limit_reached || resumed.history_gap {
+                            return Ok(resumed);
+                        }
+                        let rem = work_budget.saturating_sub(resumed.occurrences_selected);
+                        if rem == 0 {
+                            return Ok(resumed);
+                        }
+                        let mut next = self.run_epoch(world, rem, None)?;
+                        next.events_processed += resumed.events_processed;
+                        next.occurrences_selected += resumed.occurrences_selected;
+                        next.requests_created += resumed.requests_created;
+                        return Ok(next);
+                    }
+                    Err(e) => {
+                        return self.run_epoch(world, work_budget, Some(e.code.as_str()));
+                    }
+                }
+            }
+        }
+        self.run_epoch(world, work_budget, None)
+    }
+
+    fn run_epoch(&mut self, world: &dyn WorldView, work_budget: usize, restart_reason: Option<&str>) -> Result<EpochResult> {
         if world.world_id() != self.cfg.world_id {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "world_id mismatch"));
         }
@@ -2523,11 +2563,12 @@ impl OmenDomain {
         // one with the restart recorded (spec 20). Either way it is this epoch's work now. The record is the
         // domain's own, under the domain's id.
         if let Some(c) = self.continuation.take() {
-            let (tick, revision, cursor) = (world.tick(), world.revision(), world.cursor());
-            if (c.tick, c.world_revision, c.world_cursor) == (tick, revision, cursor) {
+            let (tick, revision, cursor, prev_rev) = (world.tick(), world.revision(), world.cursor(), world.provider_revision());
+            if (c.tick, c.world_revision, c.world_cursor, c.world_provider_revision.as_str()) == (tick, revision, cursor, prev_rev.as_str()) {
                 let domain_id = self.cfg.domain_id.clone();
                 self.emit_event(JournalEventType::EpochResumed, &domain_id, None, None, Value::map([("token", c.token.as_str().into())]), vec![], PUBLIC_POLICY);
             } else {
+                let reason = restart_reason.unwrap_or("FRONTIER_ADVANCED");
                 let payload = Value::map([
                     ("token", c.token.as_str().into()),
                     ("from_tick", c.tick.into()),
@@ -2536,6 +2577,7 @@ impl OmenDomain {
                     ("to_tick", tick.into()),
                     ("to_revision", (revision as i64).into()),
                     ("to_cursor", (cursor as i64).into()),
+                    ("reason", reason.into()),
                 ]);
                 let domain_id = self.cfg.domain_id.clone();
                 self.emit_event(JournalEventType::EpochRestarted, &domain_id, None, None, payload, vec![], PUBLIC_POLICY);
@@ -3187,6 +3229,7 @@ impl OmenDomain {
             tick: world.tick(),
             world_revision: world.revision(),
             world_cursor: world.cursor(),
+            world_provider_revision: world.provider_revision(),
         });
         Ok(EpochResult {
             tick: self.tick,
@@ -4893,8 +4936,16 @@ impl OmenDomain {
         }
         if let Some(c) = &self.continuation {
             if let Value::Map(m) = &mut state {
-                let v = Value::map([("token", c.token.as_str().into()), ("tick", c.tick.into()), ("world_revision", (c.world_revision as i64).into()), ("world_cursor", (c.world_cursor as i64).into())]);
-                m.insert("continuation".into(), v);
+                let mut cm = BTreeMap::from([
+                    ("token".into(), Value::from(c.token.as_str())),
+                    ("tick".into(), c.tick.into()),
+                    ("world_revision".into(), (c.world_revision as i64).into()),
+                    ("world_cursor".into(), (c.world_cursor as i64).into()),
+                ]);
+                if c.world_provider_revision != format!("r{}", c.world_revision) {
+                    cm.insert("world_provider_revision".into(), Value::from(c.world_provider_revision.as_str()));
+                }
+                m.insert("continuation".into(), Value::Map(cm));
             }
         }
         if !self.trigger_backlog.is_empty() {
@@ -5145,7 +5196,19 @@ impl OmenDomain {
                 None => None,
                 Some(c) => {
                     let count = |k: &str| -> Result<u64> { u64::try_from(req_int(c, k)?).map_err(|_| bad(format!("continuation {k} out of range"))) };
-                    Some(Continuation { token: req_str(c, "token")?, tick: req_int(c, "tick")?, world_revision: count("world_revision")?, world_cursor: count("world_cursor")? })
+                    let world_revision = count("world_revision")?;
+                    let world_provider_revision = c
+                        .get("world_provider_revision")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("r{world_revision}"));
+                    Some(Continuation {
+                        token: req_str(c, "token")?,
+                        tick: req_int(c, "tick")?,
+                        world_revision,
+                        world_cursor: count("world_cursor")?,
+                        world_provider_revision,
+                    })
                 }
             },
         };

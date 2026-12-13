@@ -765,3 +765,190 @@ fn om_r03_t2_indexed_and_reference_processing_match_through_provider_view_and_na
     assert_eq!(indexed.state_hash(), reference.state_hash());
     assert_eq!(r_f.get("occurrences_selected"), Some(&Value::Int(0)));
 }
+
+#[test]
+fn om_r03_t1_provider_view_resumes_unfinished_epoch_at_old_frontier_and_falls_back_with_reason_and_no_duplicates() {
+    use std::collections::BTreeMap;
+
+    struct HistoricalProvider {
+        world_id: String,
+        tick: Tick,
+        rev: u64,
+        events: Vec<Event>,
+        facts: BTreeMap<String, Value>,
+        snapshots: BTreeMap<String, (Tick, u64, BTreeMap<String, Value>)>,
+        retain_history: bool,
+        historical_queries_seen: std::cell::Cell<usize>,
+    }
+
+    impl HistoricalProvider {
+        fn new(id: &str, retain_history: bool) -> Self {
+            HistoricalProvider {
+                world_id: id.into(),
+                tick: 0,
+                rev: 0,
+                events: Vec::new(),
+                facts: BTreeMap::new(),
+                snapshots: BTreeMap::new(),
+                retain_history,
+                historical_queries_seen: std::cell::Cell::new(0),
+            }
+        }
+        fn commit_snapshot(&mut self) {
+            let f = self.frontier();
+            self.snapshots.insert(f.revision.0.clone(), (f.tick, f.cursor, self.facts.clone()));
+        }
+        fn frontier(&self) -> Frontier {
+            Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.last().map_or(0, |e| e.sequence), tick: self.tick }
+        }
+        fn emit(&mut self, ty: &str) {
+            self.rev += 1;
+            let seq = self.events.len() as u64 + 1;
+            self.events.push(Event {
+                event_id: format!("{}:ev:{seq}", self.world_id),
+                source: self.world_id.clone(),
+                sequence: seq,
+                tick: self.tick,
+                event_type: ty.into(),
+                actor_id: None,
+                subject_ids: vec![],
+                payload: Value::map([]),
+                cause_event_ids: vec![],
+                correlation_id: None,
+                visibility: nexus::provider::PUBLIC_POLICY.into(),
+                schema_version: 1,
+            });
+        }
+    }
+
+    impl Provider for HistoricalProvider {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new(&self.world_id, "hist_world", "1");
+            d.capabilities = [cap::STATE_QUERY, cap::HISTORY_READ, cap::ACTION_SUBMIT, cap::PRESENTATION_DISCLOSE]
+                .iter()
+                .map(|x| x.to_string())
+                .collect();
+            d
+        }
+        fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+            Ok(self.frontier())
+        }
+        fn query_at(&self, frontier: Option<&Frontier>, q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+            let (f, facts) = match frontier {
+                None => (self.frontier(), &self.facts),
+                Some(req_f) if *req_f == self.frontier() => (req_f.clone(), &self.facts),
+                Some(req_f) => {
+                    if !self.retain_history {
+                        return Err(nexus::NexusError::new(nexus::ErrorCode::StaleCursor, "historical snapshot expired"));
+                    }
+                    let Some((_, _, snap_facts)) = self.snapshots.get(&req_f.revision.0) else {
+                        return Err(nexus::NexusError::new(nexus::ErrorCode::StaleCursor, "unknown historical revision"));
+                    };
+                    self.historical_queries_seen.set(self.historical_queries_seen.get() + 1);
+                    (req_f.clone(), snap_facts)
+                }
+            };
+            let items = match SharedQuery::try_from_value(q)? {
+                Some(SharedQuery::WorldFact { predicate, .. }) => {
+                    facts.get(&predicate).map(|v| Value::map([("value", v.clone())])).into_iter().collect()
+                }
+                _ => vec![],
+            };
+            Ok(ProjectionPage { frontier: f, items })
+        }
+        fn read_events(&self, _scope: &str, after: Cursor, through: Option<Cursor>, _f: &nexus::EventFilter, _o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+            let mut evs: Vec<Event> = self.events.iter().filter(|e| e.sequence > after && through.map_or(true, |t| e.sequence <= t)).cloned().collect();
+            evs.truncate(limit);
+            let next_cursor = evs.last().map_or(after, |e| e.sequence);
+            Ok(nexus::provider::EventPage { events: evs, next_cursor, frontier: self.frontier() })
+        }
+        fn submit(&mut self, _i: &Intent) -> Result<nexus::Receipt> {
+            Err(nexus::NexusError::new(nexus::ErrorCode::Unsupported, "read-only"))
+        }
+        fn status(&self, _id: &str) -> Result<nexus::Receipt> {
+            Err(nexus::NexusError::new(nexus::ErrorCode::UnknownReference, "none"))
+        }
+    }
+
+    let pack_json = r#"{
+        "pack_id": "t:cont",
+        "schema_version": 2,
+        "graphs": {
+            "t:g": {
+                "activation_triggers": [{"id": "t:trig", "event_type": "t:go"}],
+                "nodes": [
+                    {"id": "t:early_a", "priority": 20, "eligibility": {"op": "fact_equals", "key": "t:phase", "value": "early"},
+                     "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+                    {"id": "t:early_b", "priority": 10, "eligibility": {"op": "fact_equals", "key": "t:phase", "value": "early"},
+                     "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+                    {"id": "t:late_c", "priority": 5, "eligibility": {"op": "fact_equals", "key": "t:phase", "value": "late"},
+                     "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}
+                ],
+                "completion_condition": {"op": "lit", "value": "false"}
+            }
+        }
+    }"#;
+    let pack = omen::load::content_pack(&nexus::json::parse(pack_json).unwrap()).unwrap();
+    let obs = Observer::unrestricted("omen");
+
+    // Path 1: Provider supports historical query_at(Some(&old_frontier), ...) -> §19.1 resumes tick 1 BEFORE tick 2!
+    let mut prov = HistoricalProvider::new("w:hist", true);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d:hist", "w:hist", 1), pack.clone(), &prov.describe().capabilities).unwrap();
+    prov.tick = 1;
+    prov.facts.insert("t:phase".into(), s("early"));
+    prov.emit("t:go");
+    prov.commit_snapshot();
+
+    // Budget = 1: trigger activates instance and selects only t:early_a, leaving t:early_b with continuation at tick 1.
+    let r1 = NarrativeRunner::run_epoch(&mut dom, &prov, &obs, 1).unwrap();
+    assert_eq!(r1.get("work_limit_reached"), Some(&Value::Bool(true)));
+    assert!(r1.get("continuation").and_then(Value::as_str).is_some());
+    assert_eq!(dom.instances.len(), 1);
+    let inst = dom.instances.keys().next().unwrap().clone();
+    assert_eq!(dom.instances[&inst].occurrences.len(), 1);
+
+    // Advance provider to tick 2 with phase = "late".
+    prov.tick = 2;
+    prov.rev += 1;
+    prov.facts.insert("t:phase".into(), s("late"));
+    prov.commit_snapshot();
+
+    // Call run_epoch at tick 2 with budget = 10: must resume tick 1 at old frontier (selecting t:early_b at tick 1!)
+    // BEFORE processing tick 2 (selecting t:late_c at tick 2!), with zero duplicate instances or occurrences!
+    let r2 = NarrativeRunner::run_epoch(&mut dom, &prov, &obs, 10).unwrap();
+    assert_eq!(r2.get("work_limit_reached"), Some(&Value::Bool(false)));
+    assert!(prov.historical_queries_seen.get() > 0, "ProviderView must have queried the historical frontier via query_at(Some(&old_frontier))");
+    assert!(dom.journal.iter().any(|e| e.event_type == "epoch.resumed"), "unfinished epoch must resume at old frontier");
+    assert!(dom.journal.iter().all(|e| e.event_type != "epoch.restarted"), "must not restart when provider serves old frontier");
+    assert_eq!(dom.instances.len(), 1, "no duplicate activation across resume");
+    let occs: BTreeMap<String, Tick> = dom.instances[&inst].occurrences.values().map(|o| (o.node_id.clone(), o.selected_tick)).collect();
+    assert_eq!(dom.instances[&inst].occurrences.len(), 3, "exact 3 occurrences, zero duplicates");
+    assert_eq!(occs.get("t:early_a"), Some(&1));
+    assert_eq!(occs.get("t:early_b"), Some(&1), "t:early_b must have been resumed against tick 1's frontier!");
+    assert_eq!(occs.get("t:late_c"), Some(&2), "t:late_c selected at tick 2 after tick 1 finished");
+    dom.check_invariants().unwrap();
+
+    // Path 2: Provider expired historical snapshot (STALE_CURSOR) -> §20 fallback restarts at tick 2 with recorded reason and zero duplicates!
+    let mut prov2 = HistoricalProvider::new("w:hist", false);
+    let mut dom2 = OmenDomain::create_domain(DomainConfig::new("d:hist", "w:hist", 1), pack, &prov2.describe().capabilities).unwrap();
+    prov2.tick = 1;
+    prov2.facts.insert("t:phase".into(), s("early"));
+    prov2.emit("t:go");
+    prov2.commit_snapshot();
+    NarrativeRunner::run_epoch(&mut dom2, &prov2, &obs, 1).unwrap();
+    prov2.tick = 2;
+    prov2.rev += 1;
+    prov2.facts.insert("t:phase".into(), s("late"));
+    prov2.commit_snapshot();
+    let r2b = NarrativeRunner::run_epoch(&mut dom2, &prov2, &obs, 10).unwrap();
+    assert_eq!(r2b.get("work_limit_reached"), Some(&Value::Bool(false)));
+    let restarted: Vec<&Value> = dom2.journal.iter().filter(|e| e.event_type == "epoch.restarted").map(|e| &e.payload).collect();
+    assert_eq!(restarted.len(), 1, "expired snapshot must record epoch.restarted");
+    assert_eq!(restarted[0].get("reason").and_then(Value::as_str), Some("STALE_CURSOR"), "reason must record STALE_CURSOR: {:?}", restarted[0]);
+    assert_eq!(dom2.instances.len(), 1, "no duplicate activation on restart");
+    let inst2 = dom2.instances.keys().next().unwrap().clone();
+    let nodes2: Vec<&str> = dom2.instances[&inst2].occurrences.values().map(|o| o.node_id.as_str()).collect();
+    assert_eq!(nodes2.len(), 2, "only t:early_a (tick 1) and t:late_c (tick 2), zero duplicates: {nodes2:?}");
+    assert!(nodes2.contains(&"t:early_a") && nodes2.contains(&"t:late_c") && !nodes2.contains(&"t:early_b"));
+    dom2.check_invariants().unwrap();
+}
