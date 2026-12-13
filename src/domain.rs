@@ -7,7 +7,7 @@ use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBo
 use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
-    ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
+    ArchivedReferencePolicy, ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
@@ -75,6 +75,9 @@ pub struct DomainConfig {
     pub execution_epoch: Option<u64>,
     /// Domain-wide default disposition for late request results (spec 16.2). Overridden by graph or node policy.
     pub late_result_policy: LateResultPolicy,
+    /// Explicit policy for archived or replaced definitions when validating invariants and migrating checkpoints
+    /// across content pack versions (spec 27.4, spec 30.1 invariant 1). Empty by default (every reference must resolve).
+    pub archived_references: ArchivedReferencePolicy,
 }
 
 /// What a narrative budget is kept for (spec 15.2: "A budget shall define its scope"): one account for the domain,
@@ -274,6 +277,7 @@ impl DomainConfig {
             adapter_issuers: BTreeMap::new(),
             execution_epoch: None,
             late_result_policy: LateResultPolicy::JournalOnly,
+            archived_references: ArchivedReferencePolicy::default(),
         }
     }
 }
@@ -781,6 +785,20 @@ impl OmenDomain {
                         message: format!("observational node {nid} cannot request world-changing actions"),
                     });
                 }
+                // Validate internal references inside conditions and effects (spec 25.1 step 2).
+                Self::validate_cond_refs(g, nid, &node.eligibility, &mut diagnostics);
+                if let Some(inv) = &node.invalidation {
+                    Self::validate_cond_refs(g, nid, &inv.when, &mut diagnostics);
+                }
+                for eff in &node.start_effects {
+                    Self::validate_effect_refs(g, nid, eff, &mut diagnostics);
+                }
+                for out in &node.outcomes {
+                    Self::validate_cond_refs(g, nid, &out.when, &mut diagnostics);
+                    for eff in &out.effects {
+                        Self::validate_effect_refs(g, nid, eff, &mut diagnostics);
+                    }
+                }
             }
             // Roles (spec 25.1 steps 2 and 3): the roles a role must be distinct from and the node and role it
             // inherits from exist; its cardinality binds at least one entity and no fewer at most than at least.
@@ -862,6 +880,18 @@ impl OmenDomain {
                         message: format!("obligation {oid} opens on unknown node {}", ob.open_on),
                     });
                 }
+                for step in &ob.escalation {
+                    if let Some(target) = &step.target_node {
+                        if !g.nodes.contains_key(target) {
+                            diagnostics.push(ValidationDiagnostic {
+                                definition_id: oid.clone(),
+                                severity: "error".into(),
+                                code: "UNKNOWN_REFERENCE".into(),
+                                message: format!("obligation {oid} escalation step {} targets unknown node {target}", step.id),
+                            });
+                        }
+                    }
+                }
                 // Spec 17: "An expired deadline shall trigger escalation or a declared disposition". A step is due by
                 // the deadline when its threshold is at or before it (both count from the obligation's opening).
                 if !g.deadline_dispositions.contains_key(oid) && !ob.escalation.iter().any(|step| step.after_ticks <= ob.deadline_ticks) {
@@ -913,9 +943,189 @@ impl OmenDomain {
                     }
                 }
             }
+            // Validate graph completion condition, constraints, outcome groups, and trigger conditions (spec 25.1 step 2).
+            Self::validate_cond_refs(g, gid, &g.completion_condition, &mut diagnostics);
+            for c in &g.constraints {
+                if let Some(target) = &c.target_node {
+                    if !g.nodes.contains_key(target) {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: c.id.clone(),
+                            severity: "error".into(),
+                            code: "UNKNOWN_REFERENCE".into(),
+                            message: format!("constraint {} targets unknown node {target}", c.id),
+                        });
+                    }
+                }
+                Self::validate_cond_refs(g, &c.id, &c.condition, &mut diagnostics);
+            }
+            for og in &g.outcome_groups {
+                if og.min_count > og.max_count {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: og.id.clone(),
+                        severity: "error".into(),
+                        code: "INVALID_SCHEMA".into(),
+                        message: format!("outcome group {} has min_count {} > max_count {}", og.id, og.min_count, og.max_count),
+                    });
+                }
+                for (nid, oid) in &og.member_outcomes {
+                    match g.nodes.get(nid) {
+                        None => diagnostics.push(ValidationDiagnostic {
+                            definition_id: og.id.clone(),
+                            severity: "error".into(),
+                            code: "UNKNOWN_REFERENCE".into(),
+                            message: format!("outcome group {} references unknown node {nid}", og.id),
+                        }),
+                        Some(n) if !n.outcomes.iter().any(|o| o.id == *oid) => diagnostics.push(ValidationDiagnostic {
+                            definition_id: og.id.clone(),
+                            severity: "error".into(),
+                            code: "UNKNOWN_REFERENCE".into(),
+                            message: format!("outcome group {} references unknown outcome {oid} on node {nid}", og.id),
+                        }),
+                        Some(_) => {}
+                    }
+                }
+            }
+            for t in &g.activation_triggers {
+                if let Some(cond) = &t.condition {
+                    Self::validate_cond_refs(g, &t.id, cond, &mut diagnostics);
+                }
+            }
         }
         let valid = !diagnostics.iter().any(|d| d.severity == "error");
         ValidationReport { valid, manifest_hash: pack.manifest_hash(), diagnostics }
+    }
+
+    fn validate_cond_refs(g: &GraphDef, def_id: &str, cond: &crate::logic::CondExpr, diagnostics: &mut Vec<ValidationDiagnostic>) {
+        use crate::logic::CondExpr;
+        let mut unknown = |msg: String| {
+            diagnostics.push(ValidationDiagnostic {
+                definition_id: def_id.into(),
+                severity: "error".into(),
+                code: "UNKNOWN_REFERENCE".into(),
+                message: msg,
+            });
+        };
+        match cond {
+            CondExpr::All(args) | CondExpr::Any(args) => {
+                for a in args {
+                    Self::validate_cond_refs(g, def_id, a, diagnostics);
+                }
+            }
+            CondExpr::Not(inner) => Self::validate_cond_refs(g, def_id, inner, diagnostics),
+            CondExpr::NodeOutcomeIs { node_id, outcome_id } => match g.nodes.get(node_id) {
+                None => unknown(format!("condition in {def_id} references unknown node {node_id}")),
+                Some(n) if !n.outcomes.iter().any(|o| o.id == *outcome_id) => {
+                    unknown(format!("condition in {def_id} references unknown outcome {outcome_id} on node {node_id}"))
+                }
+                Some(_) => {}
+            },
+            CondExpr::ObligationIs { obligation_def_id, .. } | CondExpr::LatestObligationIs { obligation_def_id, .. } => {
+                if !g.obligations.contains_key(obligation_def_id) {
+                    unknown(format!("condition in {def_id} references unknown obligation {obligation_def_id}"));
+                }
+            }
+            CondExpr::EventMatched { role_id: Some(r), .. } => {
+                if !g.roles.contains_key(r) {
+                    unknown(format!("condition in {def_id} references unknown role {r}"));
+                }
+            }
+            CondExpr::EntityAvailable { role } | CondExpr::EntityAttrEquals { role, .. } => {
+                if !g.roles.contains_key(role) {
+                    unknown(format!("condition in {def_id} references unknown role {role}"));
+                }
+            }
+            CondExpr::ObserverKnows { observer_role, .. } => {
+                if !g.roles.contains_key(observer_role) {
+                    unknown(format!("condition in {def_id} references unknown role {observer_role}"));
+                }
+            }
+            CondExpr::RelationshipAtLeast { source_role, target_role, .. } => {
+                if !g.roles.contains_key(source_role) {
+                    unknown(format!("condition in {def_id} references unknown role {source_role}"));
+                }
+                if !g.roles.contains_key(target_role) {
+                    unknown(format!("condition in {def_id} references unknown role {target_role}"));
+                }
+            }
+            CondExpr::Lit(_)
+            | CondExpr::WorldFactEquals { .. }
+            | CondExpr::EventOccurred { .. }
+            | CondExpr::EventMatched { role_id: None, .. }
+            | CondExpr::EventWithin { .. }
+            | CondExpr::GateActive { .. }
+            | CondExpr::AllObligationsDisposed
+            | CondExpr::HasAssertion { .. }
+            | CondExpr::AudienceDisclosed { .. }
+            | CondExpr::TickAtLeast(_)
+            | CondExpr::RequestResultIs { .. } => {}
+        }
+    }
+
+    fn validate_effect_refs(g: &GraphDef, def_id: &str, eff: &NarrativeEffect, diagnostics: &mut Vec<ValidationDiagnostic>) {
+        match eff {
+            NarrativeEffect::OpenObligation { obligation_def_id } => {
+                if !g.obligations.contains_key(obligation_def_id) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: def_id.into(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("effect in {def_id} opens unknown obligation {obligation_def_id}"),
+                    });
+                }
+            }
+            NarrativeEffect::DisposeObligation { obligation_def_id, disposition, terminal_status } => {
+                match g.obligations.get(obligation_def_id) {
+                    None => diagnostics.push(ValidationDiagnostic {
+                        definition_id: def_id.into(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("effect in {def_id} disposes unknown obligation {obligation_def_id}"),
+                    }),
+                    Some(ob) if !ob.permitted_dispositions.contains(disposition) => diagnostics.push(ValidationDiagnostic {
+                        definition_id: def_id.into(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("effect in {def_id} uses unpermitted disposition {disposition:?} for obligation {obligation_def_id}"),
+                    }),
+                    Some(_) => {}
+                }
+                if !terminal_status.is_terminal() {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: def_id.into(),
+                        severity: "error".into(),
+                        code: "INVALID_SCHEMA".into(),
+                        message: format!("effect in {def_id} disposes obligation {obligation_def_id} with non-terminal status {}", terminal_status.as_str()),
+                    });
+                }
+            }
+            NarrativeEffect::AdjustUrgency { node_id, .. } => {
+                if !g.nodes.contains_key(node_id) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: def_id.into(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("effect in {def_id} adjusts urgency of unknown node {node_id}"),
+                    });
+                }
+            }
+            NarrativeEffect::RequestWorldAction { actor_role: Some(r), .. } => {
+                if !g.roles.contains_key(r) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: def_id.into(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("effect in {def_id} names unknown actor role {r}"),
+                    });
+                }
+            }
+            NarrativeEffect::EstablishAssertion { .. }
+            | NarrativeEffect::SupersedeAssertion { .. }
+            | NarrativeEffect::RequestWorldAction { actor_role: None, .. }
+            | NarrativeEffect::RequestHostTask { .. }
+            | NarrativeEffect::RequestDisclosure { .. }
+            | NarrativeEffect::SetGate { .. }
+            | NarrativeEffect::ClearGate { .. } => {}
+        }
     }
 
     pub fn create_domain(cfg: DomainConfig, content: ContentPack, world_caps: &BTreeSet<String>) -> Result<Self> {
@@ -2068,7 +2278,7 @@ impl OmenDomain {
             if inst.status.is_terminal() {
                 continue;
             }
-            let graph = &self.content.graphs[&inst.graph_id];
+            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
             for o in inst.occurrences.values() {
                 let Some(rule) = graph.nodes.get(&o.node_id).and_then(|n| n.invalidation.as_ref()) else { continue };
                 if o.status.is_terminal() || !rule.states.contains(&o.status) {
@@ -2098,7 +2308,7 @@ impl OmenDomain {
         // has an event of the type at or after the occurrence's selection sets it, once.
         let mut event_deadlines: Vec<(String, String, Tick)> = Vec::new();
         for (iid, inst) in &self.instances {
-            let graph = &self.content.graphs[&inst.graph_id];
+            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
             for o in inst.occurrences.values().filter(|o| !o.status.is_terminal() && o.deadline_tick.is_none()) {
                 let Some(node) = graph.nodes.get(&o.node_id) else { continue };
                 if let (Some(ticks), Some(event_type)) = (node.timeout_ticks, &node.timeout_after_event) {
@@ -2127,7 +2337,7 @@ impl OmenDomain {
         type Escalation = (String, String, i64, Option<String>, Option<String>);
         let mut due: Vec<(String, Vec<Escalation>, Vec<String>, Vec<String>)> = Vec::new();
         for (iid, inst) in &self.instances {
-            let graph = &self.content.graphs[&inst.graph_id];
+            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
             let mut escalations: Vec<Escalation> = Vec::new();
             let mut past_deadline: Vec<String> = Vec::new();
             for ob in inst.obligations.values() {
@@ -2292,7 +2502,7 @@ impl OmenDomain {
             let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>, ScoreTerms)> = Vec::new();
             for (iid, stale_nodes) in &plan {
                 let inst = &self.instances[iid];
-                let graph = &self.content.graphs[&inst.graph_id];
+                let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
                 let nodes: Vec<(&String, &NodeDef)> = match stale_nodes {
                     None => graph.nodes.iter().collect(),
                     Some(ids) => ids.iter().filter_map(|nid| graph.nodes.get_key_value(nid)).collect(),
@@ -2539,7 +2749,7 @@ impl OmenDomain {
             let mut waiting: Vec<(String, String, bool)> = Vec::new();
             for (iid, stale_nodes) in self.event_index.take_plan(&self.instances, indexed) {
                 let inst = &self.instances[&iid];
-                let graph = &self.content.graphs[&inst.graph_id];
+                let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
                 let nodes: Vec<(&String, &NodeDef)> = match &stale_nodes {
                     None => graph.nodes.iter().collect(),
                     Some(ids) => ids.iter().filter_map(|nid| graph.nodes.get_key_value(nid)).collect(),
@@ -2576,7 +2786,7 @@ impl OmenDomain {
         for iid in self.event_index.take_completions(&self.instances, indexed) {
             let resolves = {
                 let inst = &self.instances[&iid];
-                let graph = &self.content.graphs[&inst.graph_id];
+                let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
                 let has_open_required = inst.obligations.values().any(|o| o.closure_required && !o.status.is_terminal());
                 !has_open_required
                     && !inst.occurrences.is_empty()
@@ -3334,7 +3544,7 @@ impl OmenDomain {
 
     fn explain(&self, instance_id: &str, node_id: &str, world: &dyn WorldView) -> Result<CandidateExplanation> {
         let inst = self.instances.get(instance_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {instance_id}")))?;
-        let graph = &self.content.graphs[&inst.graph_id];
+        let graph = self.content.graphs.get(&inst.graph_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("archived or unknown graph {}", inst.graph_id)))?;
         let node = graph.nodes.get(node_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown node {node_id}")))?;
         let empty = |status, value, reason: &str| CandidateExplanation {
             instance_id: instance_id.into(),
@@ -4257,7 +4467,9 @@ impl OmenDomain {
             return Err(incompatible(format!("the checkpoint is of world {world_id}, not {}", self.cfg.world_id)));
         }
         let content_hash = req_str(body, "content_hash")?;
-        if content_hash != self.content.manifest_hash() {
+        if content_hash != self.content.manifest_hash()
+            && !self.cfg.archived_references.accepted_content_hashes.contains(&content_hash)
+        {
             return Err(incompatible(format!("the checkpoint was made from other content ({content_hash}); this domain runs {}", self.content.manifest_hash())));
         }
         Ok(())
@@ -4413,14 +4625,83 @@ impl OmenDomain {
                 }
             },
         };
-        for inst in restored.instances.values() {
-            restored.event_index.add_instance(&restored.content, inst);
+        // Spec 27.3 step 2 & 27.4: apply explicit replacement rules to copies of the restored records when migrating
+        // from an accepted earlier content hash.
+        let cp_content_hash = req_str(body, "content_hash")?;
+        let migrated_content = cp_content_hash != restored.content.manifest_hash();
+        if migrated_content {
+            let arch = &restored.cfg.archived_references;
+            for inst in restored.instances.values_mut() {
+                if let Some(new_gid) = arch.graph_replacements.get(&inst.graph_id) {
+                    inst.graph_id = new_gid.clone();
+                }
+                let gid = inst.graph_id.clone();
+                for occ in inst.occurrences.values_mut() {
+                    if let Some(new_nid) = arch.node_replacements.get(&(gid.clone(), occ.node_id.clone())) {
+                        if occ.repeat_key == occ.node_id {
+                            occ.repeat_key = new_nid.clone();
+                        }
+                        occ.node_id = new_nid.clone();
+                    }
+                    let remapped_bindings: BTreeMap<String, Vec<String>> = occ
+                        .bindings
+                        .iter()
+                        .map(|(r, ents)| {
+                            let nr = arch.role_replacements.get(&(gid.clone(), r.clone())).cloned().unwrap_or_else(|| r.clone());
+                            (nr, ents.clone())
+                        })
+                        .collect();
+                    occ.bindings = remapped_bindings;
+                }
+                let remapped_inst_bindings: BTreeMap<String, BindingRecord> = inst
+                    .bindings
+                    .iter()
+                    .map(|(r, b)| {
+                        let nr = arch.role_replacements.get(&(gid.clone(), r.clone())).cloned().unwrap_or_else(|| r.clone());
+                        let mut nb = b.clone();
+                        nb.role_id = nr.clone();
+                        (nr, nb)
+                    })
+                    .collect();
+                inst.bindings = remapped_inst_bindings;
+                for ob in inst.obligations.values_mut() {
+                    if let Some(new_ob) = arch.obligation_replacements.get(&(gid.clone(), ob.definition_id.clone())) {
+                        ob.definition_id = new_ob.clone();
+                    }
+                }
+                let remap_node_map_u32 = |m: &BTreeMap<String, u32>| -> BTreeMap<String, u32> {
+                    m.iter()
+                        .map(|(k, v)| (arch.node_replacements.get(&(gid.clone(), k.clone())).cloned().unwrap_or_else(|| k.clone()), *v))
+                        .collect()
+                };
+                inst.node_selected_counts = remap_node_map_u32(&inst.node_selected_counts);
+                inst.node_terminal_counts = remap_node_map_u32(&inst.node_terminal_counts);
+                inst.repeat_selected_counts = remap_node_map_u32(&inst.repeat_selected_counts);
+                inst.repeat_terminal_counts = remap_node_map_u32(&inst.repeat_terminal_counts);
+                inst.node_last_tick = inst
+                    .node_last_tick
+                    .iter()
+                    .map(|(k, v)| (arch.node_replacements.get(&(gid.clone(), k.clone())).cloned().unwrap_or_else(|| k.clone()), *v))
+                    .collect();
+                inst.urgency_adjustments = inst
+                    .urgency_adjustments
+                    .iter()
+                    .map(|(k, v)| (arch.node_replacements.get(&(gid.clone(), k.clone())).cloned().unwrap_or_else(|| k.clone()), *v))
+                    .collect();
+            }
         }
-        // Spec 27.3 steps 4-5: the records read back are the ones written (the state hashes to the saved hash),
+        for inst in restored.instances.values() {
+            if restored.content.graphs.contains_key(&inst.graph_id) {
+                restored.event_index.add_instance(&restored.content, inst);
+            }
+        }
+        // Spec 27.3 steps 4-5: verify the state hash when the schema and content are unchanged,
         // the journal cursor is the journal's head, and the invariants hold.
-        let hash = restored.state_hash();
-        if hash != saved_hash {
-            return Err(bad(format!("restored state hashes to {hash}, not the saved {saved_hash}")));
+        if !migrated_content {
+            let hash = restored.state_hash();
+            if hash != saved_hash {
+                return Err(bad(format!("restored state hashes to {hash}, not the saved {saved_hash}")));
+            }
         }
         if restored.next_event_seq != restored.journal.len() as u64 + 1 {
             return Err(bad("the journal cursor is not the journal's head".into()));
@@ -4463,21 +4744,26 @@ impl OmenDomain {
         }
         let recorded = |t: &str, k: &str| of_type.get(t).map_or(false, |s| s.contains(k));
 
-        // 1: Every runtime reference resolves (no archived reference policy exists, so none may dangle).
+        // 1: Every runtime reference resolves or has an explicit archived reference policy (spec 27.4, 30.1 inv 1).
+        let arch = &self.cfg.archived_references;
         for inst in self.instances.values() {
             let Some(g) = self.content.graphs.get(&inst.graph_id) else {
+                if arch.is_archived_graph(&inst.graph_id) {
+                    continue;
+                }
                 return broken(1, format!("instance {} names graph {}, which the content does not have", inst.instance_id, inst.graph_id));
             };
             for (rid, b) in &inst.bindings {
-                if !g.roles.contains_key(rid) || b.role_id != *rid {
+                if (!g.roles.contains_key(rid) && !arch.is_archived_role(&g.id, rid)) || b.role_id != *rid {
                     return broken(1, format!("instance {} binds role {rid}, which graph {} does not have", inst.instance_id, g.id));
                 }
             }
             for o in inst.occurrences.values() {
-                if !g.nodes.contains_key(&o.node_id) || o.instance_id != inst.instance_id {
+                let node_ok = g.nodes.contains_key(&o.node_id) || (o.status.is_terminal() && arch.is_archived_node(&g.id, &o.node_id));
+                if !node_ok || o.instance_id != inst.instance_id {
                     return broken(1, format!("occurrence {} names node {} of instance {}, which graph {} does not have", o.occurrence_id, o.node_id, o.instance_id, g.id));
                 }
-                if let Some(r) = o.bindings.keys().find(|r| !g.roles.contains_key(*r)) {
+                if let Some(r) = o.bindings.keys().find(|r| !g.roles.contains_key(*r) && !arch.is_archived_role(&g.id, r)) {
                     return broken(1, format!("occurrence {} binds role {r}, which graph {} does not have", o.occurrence_id, g.id));
                 }
                 if let Some(r) = o.request_ids.iter().find(|r| !self.outbox.contains_key(*r)) {
@@ -4485,7 +4771,8 @@ impl OmenDomain {
                 }
             }
             for ob in inst.obligations.values() {
-                if !g.obligations.contains_key(&ob.definition_id) || ob.instance_id != inst.instance_id {
+                let ob_ok = g.obligations.contains_key(&ob.definition_id) || (ob.status.is_terminal() && arch.is_archived_obligation(&g.id, &ob.definition_id));
+                if !ob_ok || ob.instance_id != inst.instance_id {
                     return broken(1, format!("obligation {} names definition {}, which graph {} does not have", ob.obligation_id, ob.definition_id, g.id));
                 }
                 if !inst.occurrences.contains_key(&ob.opening_occurrence_id) {
@@ -4527,10 +4814,14 @@ impl OmenDomain {
         // outcome, any other a declared outcome or none, its status being its disposition; an occurrence in flight
         // none; and one terminal record each.
         for inst in self.instances.values() {
-            let g = &self.content.graphs[&inst.graph_id];
+            let Some(g) = self.content.graphs.get(&inst.graph_id) else { continue };
             for o in inst.occurrences.values() {
-                let node = &g.nodes[&o.node_id];
-                let declared = o.outcome_id.as_ref().map(|id| node.outcomes.iter().any(|d| d.id == *id));
+                let declared = match g.nodes.get(&o.node_id) {
+                    Some(node) => o.outcome_id.as_ref().map(|id| node.outcomes.iter().any(|d| d.id == *id)),
+                    // Archived terminal occurrences preserve their historical outcome IDs (spec 27.4).
+                    None if o.status.is_terminal() && arch.is_archived_node(&g.id, &o.node_id) => o.outcome_id.as_ref().map(|_| true),
+                    None => o.outcome_id.as_ref().map(|_| false),
+                };
                 let ok = match (o.status.is_terminal(), declared) {
                     (false, None) => true,
                     (false, Some(_)) => false,
@@ -4606,9 +4897,16 @@ impl OmenDomain {
         // role forbids one, and a history whose each replacement starts where the one before ended and whose last
         // ends at the binding.
         for inst in self.instances.values() {
-            let g = &self.content.graphs[&inst.graph_id];
+            let Some(g) = self.content.graphs.get(&inst.graph_id) else { continue };
             for (rid, b) in &inst.bindings {
-                let def = &g.roles[rid];
+                let Some(def) = g.roles.get(rid) else {
+                    // Archived historical role: verify replacement history chain consistency.
+                    let chained = b.replacement_history.windows(2).all(|w| w[0].1 == w[1].0);
+                    if !chained || b.replacement_history.last().map_or(false, |(_, new, _, _)| *new != b.entities) {
+                        return broken(7, format!("archived role {rid} of instance {} has inconsistent replacement history", inst.instance_id));
+                    }
+                    continue;
+                };
                 let n = b.entities.len();
                 if n < def.min_cardinality || n > def.max_cardinality {
                     return broken(7, format!("role {rid} of instance {} is bound to {n}, outside {}..={}", inst.instance_id, def.min_cardinality, def.max_cardinality));

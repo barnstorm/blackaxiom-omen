@@ -284,3 +284,86 @@ fn in_a_test_build_the_invariants_are_checked_after_every_committed_transaction(
     let err = dom.process_epoch(&w, 10).unwrap_err();
     assert!(err.message.starts_with("invariant 2:"), "{}", err.message);
 }
+
+#[test]
+fn om_r02_t3_archived_reference_policy_handles_removed_definitions_and_migrations() {
+    use omen::schema::ArchivedReferencePolicy;
+
+    let (dom, w, inst) = run();
+    let old_hash = dom.content.manifest_hash();
+    let cp = dom.export_checkpoint();
+
+    // Newer content pack v2 removes node t:open, role t:judge, and obligation t:duty (all terminal/historical),
+    // and renames node t:ask -> t:summon_v2 (which has an active in-flight occurrence!).
+    const GRAPH_V2: &str = r#"{"pack_id": "t:pack", "version": "2", "graphs": {"t:g": {
+        "roles": [{"id": "t:clerk", "entity_type": "person", "mode": "dynamic"},
+                  {"id": "t:pair", "entity_type": "person", "mode": "collective", "min_cardinality": 2, "max_cardinality": 2}],
+        "nodes": [
+            {"id": "t:summon_v2", "kind": "world_action", "roles": ["t:pair"], "exclusion_keys": ["t:k"],
+                "start_effects": [{"type": "request_world_action", "action": "t:summon"}],
+                "outcomes": [{"id": "came", "when": {"op": "request_result_is", "value": "completed"}}]},
+            {"id": "t:tell", "kind": "disclose", "start_effects": [{"type": "request_disclosure", "audience": "a:all", "content": "t:news"}],
+                "outcomes": [{"id": "told", "when": {"op": "request_result_is", "value": "completed"}}]},
+            {"id": "t:settle", "eligibility": {"op": "disclosed", "audience": "a:all", "content": "t:news"},
+                "outcomes": [{"id": "settled", "when": {"op": "lit", "value": "true"}}]}
+        ],
+        "completion_condition": {"op": "lit", "value": "false"}
+    }}}"#;
+    let pack_v2 = load::content_pack(&nexus::json::parse(GRAPH_V2).unwrap()).unwrap();
+
+    // Without an archived reference policy, restoring into v2 fails IncompatibleVersion and leaves domain untouched.
+    let mut strict = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), pack_v2.clone(), &w.capabilities()).unwrap();
+    let strict_err = strict.restore_checkpoint(&cp).unwrap_err();
+    assert_eq!(strict_err.code, nexus::ErrorCode::IncompatibleVersion);
+    assert!(strict.instances.is_empty());
+
+    // With accepted_content_hashes but WITHOUT archiving t:open/t:judge/t:duty or replacing t:ask, restore fails invariant 1 without modifying receiver.
+    let mut partial_cfg = DomainConfig::new("d", "w", 1);
+    partial_cfg.archived_references.accepted_content_hashes.insert(old_hash.clone());
+    let mut partial = OmenDomain::create_domain(partial_cfg, pack_v2.clone(), &w.capabilities()).unwrap();
+    let err = partial.restore_checkpoint(&cp).unwrap_err();
+    assert!(err.message.contains("invariant 1:"), "missing archive rule must fail invariant 1: {}", err.message);
+    assert!(partial.instances.is_empty(), "failed restore must not mutate receiver");
+
+    // Trying to archive an ACTIVE non-terminal node (t:ask) without a replacement rule must STILL fail invariant 1.
+    let mut active_arch_cfg = DomainConfig::new("d", "w", 1);
+    let mut pol = ArchivedReferencePolicy::default();
+    pol.accepted_content_hashes.insert(old_hash.clone());
+    pol.archived_nodes.entry("t:g".into()).or_default().extend(["t:open".into(), "t:ask".into()]);
+    pol.archived_roles.entry("t:g".into()).or_default().insert("t:judge".into());
+    pol.archived_obligations.entry("t:g".into()).or_default().insert("t:duty".into());
+    active_arch_cfg.archived_references = pol.clone();
+    let mut active_arch = OmenDomain::create_domain(active_arch_cfg, pack_v2.clone(), &w.capabilities()).unwrap();
+    let err = active_arch.restore_checkpoint(&cp).unwrap_err();
+    assert!(err.message.contains("invariant 1:"), "active occurrence of archived node must be refused: {}", err.message);
+
+    // With archived terminal definitions (t:open, t:judge, t:duty) AND replacement rule (t:ask -> t:summon_v2), restore succeeds!
+    pol.archived_nodes.get_mut("t:g").unwrap().remove("t:ask");
+    pol.node_replacements.insert(("t:g".into(), "t:ask".into()), "t:summon_v2".into());
+    let mut mig_cfg = DomainConfig::new("d", "w", 1);
+    mig_cfg.archived_references = pol;
+    let mut migrated = OmenDomain::create_domain(mig_cfg, pack_v2.clone(), &w.capabilities()).unwrap();
+    migrated.restore_checkpoint(&cp).unwrap();
+    migrated.check_invariants().unwrap();
+    // Preserved historical terminal occurrence t:open and its outcome, plus migrated active occurrence t:ask -> t:summon_v2!
+    let mig_inst = &migrated.instances[&inst];
+    assert!(mig_inst.occurrences.values().any(|o| o.node_id == "t:open" && o.status == OccurrenceStatus::Resolved && o.outcome_id.as_deref() == Some("opened")));
+    assert!(mig_inst.occurrences.values().any(|o| o.node_id == "t:summon_v2" && o.status == OccurrenceStatus::Active));
+    // And the migrated domain can finish the in-flight request cleanly and keep passing invariants.
+    let req_id = migrated.read_pending_requests(Some("world"))[0].request_id.clone();
+    migrated.submit_input("cmd:finish_migrated", "core:record_task_result", None, Value::map([("request_id", req_id.as_str().into()), ("status", "completed".into())])).unwrap();
+    assert!(migrated.instances[&inst].occurrences.values().any(|o| o.node_id == "t:summon_v2" && o.status == OccurrenceStatus::Resolved && o.outcome_id.as_deref() == Some("came")));
+    migrated.process_epoch(&w, 10).unwrap();
+    migrated.check_invariants().unwrap();
+
+    // Archiving an entire removed graph keeps its historical instance readable across restore and epochs.
+    let empty_pack = omen::ContentPack::new("t:pack", "3");
+    let mut arch_graph_cfg = DomainConfig::new("d", "w", 1);
+    arch_graph_cfg.archived_references.accepted_content_hashes.insert(old_hash);
+    arch_graph_cfg.archived_references.archived_graphs.insert("t:g".into());
+    let mut archived_dom = OmenDomain::create_domain(arch_graph_cfg, empty_pack, &w.capabilities()).unwrap();
+    archived_dom.restore_checkpoint(&cp).unwrap();
+    archived_dom.process_epoch(&w, 10).unwrap();
+    archived_dom.check_invariants().unwrap();
+    assert!(archived_dom.instances.contains_key(&inst));
+}

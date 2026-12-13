@@ -547,3 +547,47 @@ impl ContentPack {
         QualifiedId::parse(id).is_ok()
     }
 }
+
+/// Explicit policy for handling runtime references to definitions removed in a newer content pack
+/// (spec 27.4: "Map removed definitions to archived definitions or explicit replacement rules";
+/// spec 30.1 invariant 1: "Every runtime reference resolves or has an explicit archived reference policy").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchivedReferencePolicy {
+    /// Prior content manifest hashes accepted for migration into this domain's content pack.
+    /// Empty means only exact content-hash matches are accepted (AT-40).
+    pub accepted_content_hashes: BTreeSet<String>,
+    /// Removed graph IDs retained as archived historical graphs (terminal/historical state remains readable).
+    pub archived_graphs: BTreeSet<String>,
+    /// Explicit replacement rules for renamed/moved graphs: `old_graph_id -> new_graph_id`.
+    pub graph_replacements: BTreeMap<String, String>,
+    /// Removed node IDs per graph archived for historical terminal occurrences.
+    pub archived_nodes: BTreeMap<String, BTreeSet<String>>,
+    /// Explicit replacement rules for renamed/moved nodes: `(graph_id, old_node_id) -> new_node_id`.
+    pub node_replacements: BTreeMap<(String, String), String>,
+    /// Removed role IDs per graph archived for historical bindings.
+    pub archived_roles: BTreeMap<String, BTreeSet<String>>,
+    /// Explicit replacement rules for renamed/moved roles: `(graph_id, old_role_id) -> new_role_id`.
+    pub role_replacements: BTreeMap<(String, String), String>,
+    /// Removed obligation definition IDs per graph archived for historical terminal obligations.
+    pub archived_obligations: BTreeMap<String, BTreeSet<String>>,
+    /// Explicit replacement rules for renamed/moved obligations: `(graph_id, old_ob_id) -> new_ob_id`.
+    pub obligation_replacements: BTreeMap<(String, String), String>,
+}
+
+impl ArchivedReferencePolicy {
+    pub fn is_archived_graph(&self, graph_id: &str) -> bool {
+        self.archived_graphs.contains(graph_id)
+    }
+
+    pub fn is_archived_node(&self, graph_id: &str, node_id: &str) -> bool {
+        self.archived_nodes.get(graph_id).map_or(false, |s| s.contains(node_id))
+    }
+
+    pub fn is_archived_role(&self, graph_id: &str, role_id: &str) -> bool {
+        self.archived_roles.get(graph_id).map_or(false, |s| s.contains(role_id))
+    }
+
+    pub fn is_archived_obligation(&self, graph_id: &str, ob_id: &str) -> bool {
+        self.archived_obligations.get(graph_id).map_or(false, |s| s.contains(ob_id))
+    }
+}

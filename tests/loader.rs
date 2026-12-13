@@ -380,3 +380,108 @@ fn om_r01_t4_loaded_fixed_context_and_inherited_roles_enforce_required_fact_and_
     assert!(reason_of("t:n_inh_type").contains("wrong entity type"), "inherited type reason: {}", reason_of("t:n_inh_type"));
     assert!(reason_of("t:n_inh_fact").contains("REQUIRED_FACT_NOT_KNOWN"), "inherited fact reason: {}", reason_of("t:n_inh_fact"));
 }
+
+#[test]
+fn om_r02_t3_validate_content_diagnoses_invalid_references_across_all_definitions() {
+    let pack_json = r#"{
+        "pack_id": "t:bad_refs",
+        "graphs": {
+            "t:g": {
+                "roles": [
+                    {"id": "t:hero", "entity_type": "person", "mode": "dynamic"}
+                ],
+                "nodes": [
+                    {
+                        "id": "t:n1",
+                        "roles": ["t:hero"],
+                        "eligibility": {
+                            "op": "all",
+                            "args": [
+                                {"op": "outcome_is", "node": "t:missing_node", "outcome": "ok"},
+                                {"op": "outcome_is", "node": "t:n1", "outcome": "t:missing_outcome"},
+                                {"op": "obligation_is", "obligation": "t:missing_ob", "status": "open"},
+                                {"op": "latest_obligation_is", "obligation": "t:missing_ob2", "status": "fulfilled"},
+                                {"op": "event_matched", "event_type": "t:ev", "scope": "role", "role": "t:missing_role_ev"},
+                                {"op": "available", "role": "t:missing_role_avail"},
+                                {"op": "attr_equals", "role": "t:missing_role_attr", "key": "k", "value": 1},
+                                {"op": "knows", "observer": "t:missing_role_knows", "fact": "t:f"},
+                                {"op": "relationship_at_least", "source": "t:missing_role_src", "target": "t:missing_role_dst", "dimension": "trust", "value": 5}
+                            ]
+                        },
+                        "start_effects": [
+                            {"type": "open_obligation", "obligation": "t:missing_open_ob"},
+                            {"type": "dispose_obligation", "obligation": "t:real_ob", "disposition": "unpermitted_disp", "status": "fulfilled"},
+                            {"type": "dispose_obligation", "obligation": "t:missing_disp_ob", "disposition": "done", "status": "fulfilled"},
+                            {"type": "adjust_urgency", "node": "t:missing_urg_node", "delta": 5},
+                            {"type": "request_world_action", "action": "t:act", "actor": "t:missing_actor_role"}
+                        ],
+                        "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]
+                    }
+                ],
+                "obligations": [
+                    {
+                        "id": "t:real_ob",
+                        "open_on": "t:n1",
+                        "permitted_dispositions": ["done"],
+                        "deadline_ticks": 10,
+                        "escalation": [{"id": "esc1", "after_ticks": 5, "urgency_delta": 5, "target_node": "t:missing_esc_target"}]
+                    }
+                ],
+                "constraints": [
+                    {
+                        "id": "t:c1",
+                        "target_node": "t:missing_constraint_target",
+                        "condition": {"op": "obligation_is", "obligation": "t:missing_constraint_ob", "status": "open"},
+                        "hard": true,
+                        "reason_code": "C1"
+                    }
+                ],
+                "outcome_groups": [
+                    {
+                        "id": "t:og1",
+                        "min_count": 1,
+                        "max_count": 1,
+                        "members": [
+                            {"node": "t:missing_og_node", "outcome": "done"},
+                            {"node": "t:n1", "outcome": "t:missing_og_outcome"}
+                        ]
+                    }
+                ],
+                "completion_condition": {"op": "lit", "value": "false"}
+            }
+        }
+    }"#;
+    let pack = load::content_pack(&json::parse(pack_json).unwrap()).unwrap();
+    let report = OmenDomain::validate_content(&pack);
+    assert!(!report.valid, "invalid references must fail validation");
+    let has_ref_err = |needle: &str| {
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == "error" && d.code == "UNKNOWN_REFERENCE" && d.message.contains(needle))
+    };
+    for expected in [
+        "t:missing_node",
+        "t:missing_outcome",
+        "t:missing_ob",
+        "t:missing_ob2",
+        "t:missing_role_ev",
+        "t:missing_role_avail",
+        "t:missing_role_attr",
+        "t:missing_role_knows",
+        "t:missing_role_src",
+        "t:missing_role_dst",
+        "t:missing_open_ob",
+        "unpermitted_disp",
+        "t:missing_disp_ob",
+        "t:missing_urg_node",
+        "t:missing_actor_role",
+        "t:missing_esc_target",
+        "t:missing_constraint_target",
+        "t:missing_constraint_ob",
+        "t:missing_og_node",
+        "t:missing_og_outcome",
+    ] {
+        assert!(has_ref_err(expected), "missing UNKNOWN_REFERENCE diagnostic for {expected:?}; got: {:?}", report.diagnostics);
+    }
+}
