@@ -402,9 +402,10 @@ fn a_run_restored_from_a_format_1_checkpoint_goes_on_exactly_as_the_unbroken_run
 
 // ------------------------------------------------------------------- checkpoints the format-1 engine wrote
 
-/// The two files were written by the engine at commit bbc69ac, in checkpoint format 1, from the reference scenario
-/// as it ran then (BA-CAR-002 fix round 2, before format 2): one mid-run with the report's request pending, one
-/// after the deadline resolved the inquiry as impossible. The hashes are what that engine printed for their states.
+/// The two files were written by the engine at commit f76f035, in checkpoint format 1, from the reference scenario
+/// as it ran then (BA-CAR-002 fix round 2, before format 2 existed): one mid-run with the report's request pending,
+/// one after the deadline resolved the inquiry as impossible. The hashes are what that engine printed for their
+/// states when it wrote them.
 const MIDRUN: (&str, &str) = ("tests/fixtures/checkpoint_format1_inquiry_midrun.json", "d7562d13a8ef3accfd3950bc55f41016c10b4aabe5ad21dad2652fa616261a30");
 const IMPOSSIBLE: (&str, &str) = ("tests/fixtures/checkpoint_format1_inquiry_impossible.json", "1abf2ea75bb42f82fee9e5cb6ec1c8a10bb97fdfb8039d1f40d9d08eade68baa");
 
