@@ -21,7 +21,7 @@ pub mod vocabulary;
 pub use domain::{
     ActivationDecision, CandidateExplanation, CandidateStatus, DomainConfig, EpochResult, EpochWork,
     BudgetScope, BudgetUnit, NarrativeBudget, BUDGET_EXHAUSTED, OmenDomain, RankedCandidate, ReachabilityClass, ReachabilityReport, ScoreOverflow, ScorePolicy, ScoreTerms, SCORE_OVERFLOW, SelectionExplanation, ValidationDiagnostic,
-    BINDING_SEARCH_LIMIT, REBOUND_UNAVAILABLE,
+    BINDING_SEARCH_LIMIT, REBOUND_UNAVAILABLE, LIMIT_EXCEEDED, ExpiredDetail,
     ValidationReport, ValidationRules,
 };
 pub use decision::{DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
@@ -31,7 +31,7 @@ pub use provider::{EntityTypeAnswer, ReferenceNarrativeWorld, WorldView};
 pub use schema::{
     ArchivedReferencePolicy, ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind,
     EscalationStep, FailurePolicy, GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect,
-    NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, RoleDef, RoleMode,
+    NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, RetentionLimits, RoleDef, RoleMode,
 };
 pub use state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,

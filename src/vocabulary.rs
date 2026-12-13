@@ -169,10 +169,14 @@ pub enum JournalEventType {
     CycleDetected,
     EpochResumed,
     EpochRestarted,
+    /// A configured runtime limit was reached (spec 28); the payload names the limit.
+    LimitReached,
+    /// Retained journal events were compacted (spec 23, 28); written where the events were.
+    JournalCompacted,
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 28] = [
+    pub const ALL: [JournalEventType; 30] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphResolved,
         JournalEventType::GraphCancelled,
@@ -201,6 +205,8 @@ impl JournalEventType {
         JournalEventType::CycleDetected,
         JournalEventType::EpochResumed,
         JournalEventType::EpochRestarted,
+        JournalEventType::LimitReached,
+        JournalEventType::JournalCompacted,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -233,6 +239,8 @@ impl JournalEventType {
             JournalEventType::CycleDetected => "diagnostic.cycle_detected",
             JournalEventType::EpochResumed => "epoch.resumed",
             JournalEventType::EpochRestarted => "epoch.restarted",
+            JournalEventType::LimitReached => "diagnostic.limit_reached",
+            JournalEventType::JournalCompacted => "diagnostic.journal_compacted",
         }
     }
 
@@ -270,6 +278,8 @@ impl JournalEventType {
             JournalEventType::CycleDetected => "A reaction chain repeated a state within one tick and was stopped",
             JournalEventType::EpochResumed => "An epoch resumed the work an earlier epoch's limit left, at the same frontier",
             JournalEventType::EpochRestarted => "The work an earlier epoch's limit left was restarted at a newer frontier",
+            JournalEventType::LimitReached => "A configured runtime limit was reached and work was left for a later epoch",
+            JournalEventType::JournalCompacted => "Retained journal events before this point were compacted into a summary",
         }
     }
 
@@ -311,6 +321,8 @@ impl JournalEventType {
                 carried("to_revision", "int"),
                 carried("to_cursor", "int"),
             ],
+            JournalEventType::LimitReached => vec![text("limit"), carried("count", "int"), carried("maximum", "int")],
+            JournalEventType::JournalCompacted => vec![carried("events_compacted", "int"), carried("through_sequence", "int")],
         }
     }
 }

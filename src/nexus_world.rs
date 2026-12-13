@@ -14,12 +14,21 @@ pub struct ProviderView<'a> {
     pub observer: Observer,
     /// The provider's instance id, read once: it is the domain's `world_id`.
     id: String,
+    /// How many events one page of the world's journal holds (spec 28: "event page size"): the domain's configured
+    /// `RetentionLimits::event_page_size`, or the default page.
+    page_size: usize,
 }
 
 impl<'a> ProviderView<'a> {
     pub fn new(provider: &'a dyn Provider, observer: Observer) -> Self {
         let id = provider.describe().instance_id;
-        ProviderView { provider, observer, id }
+        ProviderView { provider, observer, id, page_size: crate::schema::RetentionLimits::default().event_page_size }
+    }
+
+    /// A view whose pages of the world's journal hold `page_size` events (the domain's `event_page_size()`).
+    pub fn with_page_size(provider: &'a dyn Provider, observer: Observer, page_size: usize) -> Self {
+        let id = provider.describe().instance_id;
+        ProviderView { provider, observer, id, page_size: page_size.max(1) }
     }
 }
 
@@ -110,14 +119,14 @@ impl WorldView for ProviderView<'_> {
     fn events_since(&self, after_cursor: u64) -> Vec<nexus::Event> {
         // The world's events as the observer may read them, unchanged: one event type (rule 2).
         // The world's journal through the contract (NEXUS §8): the whole range after the cursor that one page may hold.
-        self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, 4096).map(|page| page.events).unwrap_or_default()
+        self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, self.page_size).map(|page| page.events).unwrap_or_default()
     }
 
     fn events_page_since(&self, after_cursor: u64) -> Result<(Vec<nexus::Event>, u64)> {
         // The world's journal through the contract (NEXUS §8): the whole range after the cursor that one page may
         // hold, as the observer may read it, and the page's own cursor, which advances past what the observer may not
         // read (NEXUS §10, I-16). A read that fails reads as no events, as before.
-        let (events, next_cursor) = match self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, 4096) {
+        let (events, next_cursor) = match self.provider.read_events(nexus::journal::WORLD, after_cursor, None, &nexus::EventFilter::any(), &self.observer, self.page_size) {
             Ok(page) => (page.events, page.next_cursor),
             Err(_) => (Vec::new(), after_cursor),
         };
@@ -142,7 +151,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
     /// work"); the candidates are in `deferred` and a later epoch selects them. An epoch stopped by a gap selects
     /// nothing, so the two never meet.
     fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
-        let view = ProviderView::new(world, observer.clone());
+        let view = ProviderView::with_page_size(world, observer.clone(), self.event_page_size());
         let r = self.process_epoch(&view, budget)?;
         Ok(Value::map([
             ("tick", r.tick.into()),

@@ -7,7 +7,7 @@ use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBo
 use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
-    ArchivedReferencePolicy, ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
+    ArchivedReferencePolicy, ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope, RetentionLimits, RoleMode,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
@@ -78,6 +78,21 @@ pub struct DomainConfig {
     /// Explicit policy for archived or replaced definitions when validating invariants and migrating checkpoints
     /// across content pack versions (spec 27.4, spec 30.1 invariant 1). Empty by default (every reference must resolve).
     pub archived_references: ArchivedReferencePolicy,
+    /// Configurable operational and retention limits (spec 28). Zero means no limit; the defaults keep what the
+    /// engine always did.
+    pub limits: RetentionLimits,
+}
+
+/// The diagnostic code of a definition that exceeds a configured static limit, or of a runtime limit reached.
+pub const LIMIT_EXCEEDED: &str = "LIMIT_EXCEEDED";
+
+/// What retention has expired or compacted so far (spec 28: expired detail is reported, not fabricated).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpiredDetail {
+    pub selection_traces_expired: u64,
+    pub activation_decisions_expired: u64,
+    pub journal_events_compacted: u64,
+    pub consumed_event_records_expired: u64,
 }
 
 /// What a narrative budget is kept for (spec 15.2: "A budget shall define its scope"): one account for the domain,
@@ -278,6 +293,7 @@ impl DomainConfig {
             execution_epoch: None,
             late_result_policy: LateResultPolicy::JournalOnly,
             archived_references: ArchivedReferencePolicy::default(),
+            limits: RetentionLimits::default(),
         }
     }
 }
@@ -644,6 +660,8 @@ pub struct OmenDomain {
     pub analysis_mode: bool,
     /// Optional active execution epoch fence enforced on `Provider::submit`.
     pub execution_epoch: Option<u64>,
+    /// What retention has expired or compacted (reported by `expired_detail_report`, in the checkpoint).
+    expired: ExpiredDetail,
     /// Whoever answers the domain's choices (spec 11; rule 3; D5). With none, every choice takes its fixed-order
     /// default. A host's point is live-side state: a clone (an analysis branch) has none.
     decision_point: Option<Box<dyn DecisionPoint>>,
@@ -680,6 +698,7 @@ impl Clone for OmenDomain {
             next_event_seq: self.next_event_seq,
             analysis_mode: self.analysis_mode,
             execution_epoch: self.execution_epoch,
+            expired: self.expired,
             decision_point: None,
         }
     }
@@ -696,7 +715,110 @@ impl OmenDomain {
     /// when validation identifies a fatal schema or dependency error. Classify other diagnostics as warnings or
     /// informational findings according to configured rules").
     pub fn validate_content_with(pack: &ContentPack, rules: &ValidationRules) -> ValidationReport {
+        Self::validate_content_with_limits(pack, rules, &RetentionLimits::default())
+    }
+
+    /// Static validation with the configured limits (spec 28: "Reject definitions that exceed static limits"): a
+    /// graph with more nodes than `max_nodes_per_graph`, a condition deeper than `max_predicate_depth`, a role set
+    /// whose binding combinations exceed `max_binding_combinations`, or a dependency chain deeper than
+    /// `max_causal_depth` is an error (`LIMIT_EXCEEDED`).
+    pub fn validate_content_with_limits(pack: &ContentPack, rules: &ValidationRules, limits: &RetentionLimits) -> ValidationReport {
         let mut diagnostics = Vec::new();
+        for (gid, g) in &pack.graphs {
+            if limits.max_nodes_per_graph > 0 && g.nodes.len() > limits.max_nodes_per_graph {
+                diagnostics.push(ValidationDiagnostic {
+                    definition_id: gid.clone(),
+                    severity: "error".into(),
+                    code: LIMIT_EXCEEDED.into(),
+                    message: format!("graph {gid} has {} nodes, over the limit of {} nodes per graph", g.nodes.len(), limits.max_nodes_per_graph),
+                });
+            }
+            fn depth(c: &crate::logic::CondExpr) -> usize {
+                use crate::logic::CondExpr;
+                match c {
+                    CondExpr::All(args) | CondExpr::Any(args) => 1 + args.iter().map(depth).max().unwrap_or(0),
+                    CondExpr::Not(inner) => 1 + depth(inner),
+                    _ => 1,
+                }
+            }
+            let check_depth = |def_id: String, cond: &crate::logic::CondExpr, diagnostics: &mut Vec<ValidationDiagnostic>| {
+                let d = depth(cond);
+                if limits.max_predicate_depth > 0 && d > limits.max_predicate_depth {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: def_id,
+                        severity: "error".into(),
+                        code: LIMIT_EXCEEDED.into(),
+                        message: format!("condition has depth {d}, over the limit of {} predicate depth", limits.max_predicate_depth),
+                    });
+                }
+            };
+            check_depth(gid.clone(), &g.completion_condition, &mut diagnostics);
+            for c in &g.constraints {
+                check_depth(c.id.clone(), &c.condition, &mut diagnostics);
+            }
+            for (nid, n) in &g.nodes {
+                check_depth(nid.clone(), &n.eligibility, &mut diagnostics);
+                if let Some(inv) = &n.invalidation {
+                    check_depth(nid.clone(), &inv.when, &mut diagnostics);
+                }
+                for o in &n.outcomes {
+                    check_depth(format!("{nid}/{}", o.id), &o.when, &mut diagnostics);
+                }
+                // Binding combinations: the product of each role's maximum cardinality, an upper bound on the
+                // assignments the search may have to enumerate.
+                if limits.max_binding_combinations > 0 {
+                    let mut combos: u128 = 1;
+                    let mut over = false;
+                    for r in &n.roles {
+                        if let Some(rd) = g.roles.get(r) {
+                            combos = combos.saturating_mul(rd.max_cardinality.max(1) as u128);
+                            if combos > limits.max_binding_combinations as u128 {
+                                over = true;
+                                break;
+                            }
+                        }
+                    }
+                    if over {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: nid.clone(),
+                            severity: "error".into(),
+                            code: LIMIT_EXCEEDED.into(),
+                            message: format!("node {nid} binds roles with more than {} binding combinations", limits.max_binding_combinations),
+                        });
+                    }
+                }
+            }
+            for t in &g.activation_triggers {
+                if let Some(cond) = &t.condition {
+                    check_depth(t.id.clone(), cond, &mut diagnostics);
+                }
+            }
+            // Causal depth: the longest chain of requires/enables edges (the depth a source outcome can cause).
+            if limits.max_causal_depth > 0 && !g.edges.is_empty() {
+                let mut depth_of: BTreeMap<&str, usize> = BTreeMap::new();
+                for _ in 0..=g.nodes.len() {
+                    let mut changed = false;
+                    for e in g.edges.iter().filter(|e| matches!(e.kind, EdgeKind::Requires | EdgeKind::Enables)) {
+                        let d = depth_of.get(e.source_node.as_str()).copied().unwrap_or(0) + 1;
+                        if d > depth_of.get(e.target_node.as_str()).copied().unwrap_or(0) {
+                            depth_of.insert(e.target_node.as_str(), d);
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                if let Some((node, d)) = depth_of.iter().find(|(_, d)| **d > limits.max_causal_depth) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: (*node).to_string(),
+                        severity: "error".into(),
+                        code: LIMIT_EXCEEDED.into(),
+                        message: format!("node {node} sits at causal depth {d}, over the limit of {} causal depth", limits.max_causal_depth),
+                    });
+                }
+            }
+        }
         if !ContentPack::is_valid_id(&pack.pack_id) {
             diagnostics.push(ValidationDiagnostic {
                 definition_id: pack.pack_id.clone(),
@@ -1140,7 +1262,7 @@ impl OmenDomain {
                 ));
             }
         }
-        let rep = Self::validate_content_with(&content, &cfg.validation);
+        let rep = Self::validate_content_with_limits(&content, &cfg.validation, &cfg.limits);
         if !rep.valid {
             let msg = rep.diagnostics.iter().filter(|d| d.severity == "error").map(|d| d.message.as_str()).collect::<Vec<_>>().join("; ");
             return Err(NexusError::new(ErrorCode::InvalidSchema, format!("invalid content pack: {msg}")));
@@ -1185,6 +1307,7 @@ impl OmenDomain {
             next_event_seq: 1,
             analysis_mode: false,
             execution_epoch,
+            expired: ExpiredDetail::default(),
             decision_point: None,
         })
     }
@@ -1267,6 +1390,17 @@ impl OmenDomain {
     fn start_instance(&mut self, graph_id: &str, context: BTreeMap<String, Value>) -> Result<String> {
         if !self.content.graphs.contains_key(graph_id) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown graph {graph_id}")));
+        }
+        // Spec 28: "Define configurable limits for ... concurrent instances ... Return a diagnostic and a continuation
+        // token when a runtime limit is reached."
+        if self.cfg.limits.max_concurrent_instances > 0 {
+            let live = self.instances.values().filter(|i| !i.status.is_terminal()).count();
+            if live >= self.cfg.limits.max_concurrent_instances {
+                return Err(NexusError::new(
+                    ErrorCode::WorkLimitReached,
+                    format!("{} concurrent instances are running, the limit of max_concurrent_instances; the start is refused until one ends", live),
+                ));
+            }
         }
         let inst_id = self.alloc_id("instance");
         let inst = GraphInstance::new(&inst_id, graph_id, context);
@@ -2357,22 +2491,34 @@ impl OmenDomain {
         // Step 1-3: read the committed inputs after the cursor; a gap in them stops the epoch here, the cursor
         // where it was and nothing else done (spec 19.1 step 2, 20; AT-33). The cursor is the view's: a page may
         // advance past events the observer may not read, which is not a gap (NEXUS §10, I-16).
-        let (world_events, next_cursor) = match world.events_page_since(self.world_cursor) {
-            Err(e) if e.code == ErrorCode::HistoryGap => {
-                return Ok(EpochResult {
-                    tick: self.tick,
-                    revision: self.revision,
-                    events_processed: 0,
-                    occurrences_selected: 0,
-                    requests_created: 0,
-                    work_limit_reached: false,
-                    history_gap: true,
-                    deferred: Vec::new(),
-                    continuation: self.continuation().map(str::to_string),
-                });
+        // Read all pages of committed events up to the world frontier using the view's page size (spec 19.1 step 2, 28).
+        let mut world_events: Vec<nexus::Event> = Vec::new();
+        let mut next_cursor = self.world_cursor;
+        let target_cursor = world.cursor();
+        loop {
+            let (page, advanced) = match world.events_page_since(next_cursor) {
+                Err(e) if e.code == ErrorCode::HistoryGap => {
+                    return Ok(EpochResult {
+                        tick: self.tick,
+                        revision: self.revision,
+                        events_processed: 0,
+                        occurrences_selected: 0,
+                        requests_created: 0,
+                        work_limit_reached: false,
+                        history_gap: true,
+                        deferred: Vec::new(),
+                        continuation: self.continuation().map(str::to_string),
+                    });
+                }
+                other => other?,
+            };
+            let progressed = advanced > next_cursor;
+            world_events.extend(page);
+            next_cursor = advanced;
+            if !progressed || next_cursor >= target_cursor {
+                break;
             }
-            other => other?,
-        };
+        }
         // The work an earlier epoch's limit left (spec 19.1): resumed at its own frontier, or restarted at this newer
         // one with the restart recorded (spec 20). Either way it is this epoch's work now. The record is the
         // domain's own, under the domain's id.
@@ -2723,6 +2869,60 @@ impl OmenDomain {
                     self.event_index.leave_eligible(&iid, &nid, EXCLUSION_RESERVED);
                     continue;
                 }
+                // Spec 28: "Define configurable limits for ... active occurrences ... requests per epoch ... Return a
+                // diagnostic and a continuation token when a runtime limit is reached."
+                if self.cfg.limits.max_active_occurrences > 0 && self.active_occurrences() >= self.cfg.limits.max_active_occurrences {
+                    work_limit_reached = true;
+                    self.revision += 1;
+                    let domain_id = self.cfg.domain_id.clone();
+                    let count = self.active_occurrences() as i64;
+                    let maximum = self.cfg.limits.max_active_occurrences as i64;
+                    self.emit_event(
+                        JournalEventType::LimitReached,
+                        &domain_id,
+                        None,
+                        None,
+                        Value::map([("limit", "max_active_occurrences".into()), ("count", count.into()), ("maximum", maximum.into())]),
+                        vec![],
+                        PUBLIC_POLICY,
+                    );
+                    self.event_index.leave_eligible(&iid, &nid, WORK_LIMIT_REACHED);
+                    for (_, i, n, _, _, _, _) in ranked.by_ref() {
+                        self.event_index.leave_eligible(&i, &n, WORK_LIMIT_REACHED);
+                    }
+                    break;
+                }
+                let node_reqs = self
+                    .content
+                    .graphs
+                    .get(&self.instances[&iid].graph_id)
+                    .and_then(|g| g.nodes.get(&nid))
+                    .map_or(0, |n| {
+                        n.start_effects
+                            .iter()
+                            .filter(|e| matches!(e, NarrativeEffect::RequestWorldAction { .. } | NarrativeEffect::RequestHostTask { .. } | NarrativeEffect::RequestDisclosure { .. }))
+                            .count()
+                    });
+                if self.cfg.limits.max_requests_per_epoch > 0 && node_reqs > 0 && requests_created + node_reqs > self.cfg.limits.max_requests_per_epoch {
+                    work_limit_reached = true;
+                    self.revision += 1;
+                    let domain_id = self.cfg.domain_id.clone();
+                    let maximum = self.cfg.limits.max_requests_per_epoch as i64;
+                    self.emit_event(
+                        JournalEventType::LimitReached,
+                        &domain_id,
+                        None,
+                        None,
+                        Value::map([("limit", "max_requests_per_epoch".into()), ("count", ((requests_created + node_reqs) as i64).into()), ("maximum", maximum.into())]),
+                        vec![],
+                        PUBLIC_POLICY,
+                    );
+                    self.event_index.leave_eligible(&iid, &nid, WORK_LIMIT_REACHED);
+                    for (_, i, n, _, _, _, _) in ranked.by_ref() {
+                        self.event_index.leave_eligible(&i, &n, WORK_LIMIT_REACHED);
+                    }
+                    break;
+                }
                 // A narrative budget it counts against has too little left in its period (spec 15.2 step 6): it
                 // stays eligible and waits for the budget.
                 let graph_of = self.instances[&iid].graph_id.clone();
@@ -2858,6 +3058,7 @@ impl OmenDomain {
                 self.instances.get_mut(&iid).unwrap().occurrences.get_mut(&occ_id).unwrap().transition(OccurrenceStatus::Active)?;
                 let created_reqs = self.apply_effects(&iid, &occ_id, &nid, &node.start_effects, &bindings)?;
                 requests_created += created_reqs;
+                self.compact_traces();
 
                 // Open any obligations configured with `open_on == nid`
                 let obs_to_open: Vec<crate::schema::ObligationDef> = self.content.graphs[&graph_id]
@@ -2901,6 +3102,7 @@ impl OmenDomain {
             }
         }
 
+        self.compact_traces();
         // Spec 15.2 step 8: "Record deferred candidates and the exact reason for deferral." The rounds stopped on
         // a limit (the budget, the depth of a zero-time chain) with candidates not evaluated since the last
         // selection: they are evaluated now, at this frontier, and none is selected. One that could have been is
@@ -3892,6 +4094,136 @@ impl OmenDomain {
         self.instances.values().filter_map(|i| i.occurrences.get(occ_id)).any(|o| observer.may_read(&o.visibility_policy))
     }
 
+    /// How many events one page of the world's journal holds (spec 28).
+    pub fn event_page_size(&self) -> usize {
+        self.cfg.limits.event_page_size.max(1)
+    }
+
+    /// The occurrences in flight domain-wide.
+    fn active_occurrences(&self) -> usize {
+        self.instances.values().flat_map(|i| i.occurrences.values()).filter(|o| !o.status.is_terminal()).count()
+    }
+
+    /// Applies the retention limits after a committed change (spec 23: "Record truncation when a diagnostic budget
+    /// limits alternatives"; spec 28: "retained trace size"): the oldest selection explanations and activation
+    /// decisions past the limit are expired, and what was expired is counted so it is reported, never fabricated.
+    fn compact_traces(&mut self) {
+        let l = &self.cfg.limits;
+        if l.max_selection_traces > 0 && self.selection_traces.len() > l.max_selection_traces {
+            let mut ids: Vec<(u64, String)> = self.selection_traces.keys().map(|k| (id_number(k), k.clone())).collect();
+            ids.sort();
+            let drop_n = self.selection_traces.len() - l.max_selection_traces;
+            for (_, id) in ids.into_iter().take(drop_n) {
+                self.selection_traces.remove(&id);
+                self.expired.selection_traces_expired += 1;
+            }
+        }
+        if l.max_activation_trace > 0 && self.activation_trace.len() > l.max_activation_trace {
+            let drop_n = self.activation_trace.len() - l.max_activation_trace;
+            self.expired.activation_decisions_expired += drop_n as u64;
+            self.activation_trace.drain(..drop_n);
+        }
+        self.compact_journal();
+        self.compact_consumed_event_records();
+    }
+
+    /// Compacts the oldest journal events past `max_journal_events` into one `diagnostic.journal_compacted` record
+    /// that stands where they were: the retained tail's causal references into the compacted range resolve to it
+    /// (spec 23: "Preserve event IDs"; spec 27.1). The record carries the count and the last sequence compacted, so
+    /// what was dropped is reported and nothing is invented in its place.
+    fn compact_journal(&mut self) {
+        let max = self.cfg.limits.max_journal_events;
+        if max < 2 || self.journal.len() <= max {
+            return;
+        }
+        let kept_n = max - 1; // the summary record takes one of the limit's places
+        let drop_end = self.journal.len() - kept_n;
+        let prev_compacted = self.journal.first().and_then(|e| (e.event_type == JournalEventType::JournalCompacted.as_str()).then(|| e.payload.get("events_compacted").and_then(Value::as_int).unwrap_or(0) as u64));
+        let newly_compacted = if prev_compacted.is_some() { (drop_end - 1) as u64 } else { drop_end as u64 };
+        let total_compacted = prev_compacted.unwrap_or(0) + newly_compacted;
+        let compacted_through = self.journal[drop_end - 1].sequence;
+        let summary_seq = self.journal[0].sequence;
+        let mut kept: Vec<NarrativeEvent> = self.journal[drop_end..].to_vec();
+        // Spec 23: "Preserve event IDs": retained events keep their original sequence and event_id; only causal
+        // references pointing into the compacted range are redirected to the summary record that replaces it.
+        for e in kept.iter_mut() {
+            for c in e.cause_event_refs.iter_mut() {
+                if let Some(n) = c.strip_prefix("cng:event:").and_then(|x| x.parse::<u64>().ok()) {
+                    if n <= compacted_through {
+                        *c = format!("cng:event:{summary_seq}");
+                    }
+                }
+            }
+            e.cause_event_refs.sort();
+            e.cause_event_refs.dedup();
+        }
+        let summary = NarrativeEvent {
+            event_id: format!("cng:event:{summary_seq}"),
+            sequence: summary_seq,
+            tick: self.journal[0].tick,
+            event_type: JournalEventType::JournalCompacted.as_str().into(),
+            instance_id: self.cfg.domain_id.clone(),
+            node_id: None,
+            occurrence_id: None,
+            payload: Value::map([("events_compacted", (total_compacted as i64).into()), ("through_sequence", (compacted_through as i64).into())]),
+            cause_event_refs: Vec::new(),
+            visibility: PUBLIC_POLICY.into(),
+        };
+        let mut journal = Vec::with_capacity(max);
+        journal.push(summary);
+        journal.extend(kept);
+        self.journal = journal;
+        self.expired.journal_events_compacted += newly_compacted;
+    }
+
+    /// Compacts the full records of taken (consumed) events an instance keeps past `max_consumed_event_records`:
+    /// the ids stay recorded under their consumption scopes, which are the causal references (spec 9.3), and the
+    /// occurrences they caused are kept with their causes.
+    fn compact_consumed_event_records(&mut self) {
+        let max = self.cfg.limits.max_consumed_event_records;
+        if max == 0 {
+            return;
+        }
+        for inst in self.instances.values_mut() {
+            let taken: BTreeSet<String> = inst.consumed_events.values().flatten().cloned().collect();
+            let mut by_seq: Vec<(u64, String)> = inst
+                .matched_events
+                .iter()
+                .filter(|m| taken.contains(&m.event_id))
+                .map(|m| (m.sequence, m.event_id.clone()))
+                .collect();
+            if by_seq.len() > max {
+                by_seq.sort();
+                let drop_n = by_seq.len() - max;
+                let to_drop: BTreeSet<String> = by_seq.into_iter().take(drop_n).map(|(_, id)| id).collect();
+                inst.matched_events.retain(|m| !to_drop.contains(&m.event_id));
+                self.expired.consumed_event_records_expired += drop_n as u64;
+            }
+        }
+    }
+
+    /// What retention has expired or compacted so far (spec 28: expired detail is reported, not fabricated).
+    pub fn expired_detail_report(&self) -> Value {
+        Value::map([
+            ("selection_traces_expired", (self.expired.selection_traces_expired as i64).into()),
+            ("activation_decisions_expired", (self.expired.activation_decisions_expired as i64).into()),
+            ("journal_events_compacted", (self.expired.journal_events_compacted as i64).into()),
+            ("consumed_event_records_expired", (self.expired.consumed_event_records_expired as i64).into()),
+        ])
+    }
+
+    /// The occurrences whose selection explanation is still retained, oldest first.
+    pub fn retained_selection_trace_ids(&self) -> Vec<String> {
+        let mut ids: Vec<(u64, String)> = self.selection_traces.keys().map(|k| (id_number(k), k.clone())).collect();
+        ids.sort();
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// How many selection explanations are retained.
+    pub fn retained_selection_trace_count(&self) -> usize {
+        self.selection_traces.len()
+    }
+
     fn visibility_of(&self, instance_id: &str, node_id: Option<&str>, occurrence_id: Option<&str>, payload: &Value) -> String {
         let Some(inst) = self.instances.get(instance_id) else { return PUBLIC_POLICY.into() };
         let of_occ = |o: &str| inst.occurrences.get(o).map(|o| o.visibility_policy.clone());
@@ -3980,6 +4312,21 @@ impl OmenDomain {
 
     pub fn explain_selection(&self, occurrence_id: &str) -> Option<&SelectionExplanation> {
         self.selection_traces.get(occurrence_id)
+    }
+
+    /// The selection trace of an occurrence that was selected, as `explain_selection`, but saying when the trace
+    /// has been expired by the retained-trace limit rather than silently answering none: `STALE_CURSOR` naming the
+    /// expiry (spec 23: "Record truncation when a diagnostic budget limits alternatives"; spec 28).
+    pub fn explain_selection_reported(&self, occurrence_id: &str) -> Result<&SelectionExplanation> {
+        let selected = self.journal.iter().any(|e| e.event_type == "node.selected" && e.occurrence_id.as_deref() == Some(occurrence_id));
+        match self.selection_traces.get(occurrence_id) {
+            Some(t) => Ok(t),
+            None if selected && self.expired.selection_traces_expired > 0 => Err(NexusError::new(
+                ErrorCode::StaleCursor,
+                format!("the selection trace of occurrence {occurrence_id} has expired: the retained-trace limit dropped it ({} expired so far)", self.expired.selection_traces_expired),
+            )),
+            None => Err(NexusError::new(ErrorCode::UnknownReference, format!("no selection trace of occurrence {occurrence_id}"))),
+        }
     }
 
     /// The selection trace, filtered for `observer`: none for an occurrence of a node whose visibility the observer
@@ -4571,6 +4918,12 @@ impl OmenDomain {
                 m.insert("execution_epoch".into(), (ep as i64).into());
             }
         }
+        // What retention expired, once anything has (a checkpoint written before limits existed has none).
+        if self.expired != ExpiredDetail::default() {
+            if let Value::Map(m) = &mut state {
+                m.insert("expired_detail".into(), self.expired_detail_report());
+            }
+        }
         state
     }
 
@@ -4766,6 +5119,15 @@ impl OmenDomain {
             next_id: u64::try_from(req_int(state, "next_id")?).map_err(|_| bad("next_id out of range".into()))?,
             next_event_seq: u64::try_from(req_int(state, "next_event_seq")?).map_err(|_| bad("next_event_seq out of range".into()))?,
             analysis_mode: self.analysis_mode,
+            expired: match state.get("expired_detail") {
+                None => ExpiredDetail::default(),
+                Some(x) => ExpiredDetail {
+                    selection_traces_expired: u64::try_from(req_int(x, "selection_traces_expired")?).map_err(|_| bad("expired_detail out of range".into()))?,
+                    activation_decisions_expired: u64::try_from(req_int(x, "activation_decisions_expired")?).map_err(|_| bad("expired_detail out of range".into()))?,
+                    journal_events_compacted: u64::try_from(req_int(x, "journal_events_compacted")?).map_err(|_| bad("expired_detail out of range".into()))?,
+                    consumed_event_records_expired: u64::try_from(req_int(x, "consumed_event_records_expired")?).map_err(|_| bad("expired_detail out of range".into()))?,
+                },
+            },
             execution_epoch: match state.get("execution_epoch") {
                 None | Some(Value::Null) => self.cfg.execution_epoch,
                 Some(Value::Int(n)) if *n >= 0 => Some(*n as u64),
@@ -4865,7 +5227,8 @@ impl OmenDomain {
                 return Err(bad(format!("restored state hashes to {hash}, not the saved {saved_hash}")));
             }
         }
-        if restored.next_event_seq != restored.journal.len() as u64 + 1 {
+        let expected_head = restored.journal.last().map_or(1, |e| e.sequence + 1);
+        if restored.next_event_seq != expected_head {
             return Err(bad("the journal cursor is not the journal's head".into()));
         }
         restored.check_invariants()?;
@@ -5099,10 +5462,13 @@ impl OmenDomain {
         }
 
         // 6: Event sequences increase and causal references do not form cycles: every narrative cause is earlier.
+        let mut prev_seq = 0u64;
         for (idx, ev) in self.journal.iter().enumerate() {
-            if ev.sequence != idx as u64 + 1 || ev.event_id != format!("cng:event:{}", ev.sequence) {
+            let dense_ok = self.expired.journal_events_compacted > 0 || ev.sequence == idx as u64 + 1;
+            if ev.sequence <= prev_seq || !dense_ok || ev.event_id != format!("cng:event:{}", ev.sequence) {
                 return broken(6, format!("journal event {} at position {} has sequence {}", ev.event_id, idx + 1, ev.sequence));
             }
+            prev_seq = ev.sequence;
             for c in &ev.cause_event_refs {
                 if let Some(n) = c.strip_prefix("cng:event:").and_then(|x| x.parse::<u64>().ok()) {
                     if n >= ev.sequence {
@@ -5151,8 +5517,13 @@ impl OmenDomain {
 
         // 8: Narrative state changes arise from authorized commands or committed effects: each instance, occurrence,
         // ending, obligation, disposal, assertion and disclosure has the journal record the command or effect that
-        // made it wrote.
+        // made it wrote (unless earlier journal records were compacted into a recorded diagnostic.journal_compacted summary).
+        let journal_compacted = self.expired.journal_events_compacted > 0
+            && self.journal.first().map_or(false, |e| e.event_type == JournalEventType::JournalCompacted.as_str());
         for inst in self.instances.values() {
+            if journal_compacted {
+                continue;
+            }
             let iid = &inst.instance_id;
             if !recorded("graph.instantiated", iid)
                 || (inst.status == InstanceStatus::Resolved && !recorded("graph.resolved", iid))
@@ -5309,8 +5680,8 @@ impl nexus::Provider for OmenDomain {
             return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
         }
         let end = through.min(after.saturating_add(limit as u64));
-        let slice = &self.journal[after as usize..end as usize];
-        let next_cursor = end;
+        let slice: Vec<&NarrativeEvent> = self.journal.iter().filter(|e| e.sequence > after && e.sequence <= end).take(limit).collect();
+        let next_cursor = slice.last().map_or(end, |e| e.sequence);
         let source = format!("omen:{}", self.cfg.domain_id);
         let events = slice
             .iter()

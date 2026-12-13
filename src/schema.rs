@@ -548,7 +548,67 @@ impl ContentPack {
     }
 }
 
-/// Explicit policy for handling runtime references to definitions removed in a newer content pack
+/// Configurable operational and retention limits (spec 28: "Define configurable limits for nodes per graph,
+/// concurrent instances, active occurrences, predicate depth, binding combinations, requests per epoch, causal depth,
+/// retained trace size, event page size, and total work per epoch. Return a diagnostic and a continuation token when a
+/// runtime limit is reached. Reject definitions that exceed static limits."; spec 23: "Record truncation when a diagnostic
+/// budget limits alternatives. Keep sufficient committed inputs, configuration, and random state to reproduce decisions
+/// even when optional detailed traces are compacted").
+///
+/// Zero means no limit. The defaults keep what the engine always did: no static limit, the epoch's work limit
+/// (
+/// `DomainConfig::max_occurrences_per_epoch`) as the limit on active occurrences per epoch, and whole traces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetentionLimits {
+    /// Static: the most nodes a graph may have.
+    pub max_nodes_per_graph: usize,
+    /// Static: the most a condition may nest (a leaf is depth 1).
+    pub max_predicate_depth: usize,
+    /// Static: an upper bound on the assignments a node's roles may need enumerated.
+    pub max_binding_combinations: usize,
+    /// Static: the longest chain of `requires`/`enables` edges.
+    pub max_causal_depth: usize,
+    /// Runtime: instances that may be running, created or suspended at once.
+    pub max_concurrent_instances: usize,
+    /// Runtime: occurrences in flight (selected, active or suspended) at once, domain-wide.
+    pub max_active_occurrences: usize,
+    /// Runtime: external requests one epoch may create.
+    pub max_requests_per_epoch: usize,
+    /// Runtime: node candidates one epoch may evaluate.
+    pub max_total_work_per_epoch: usize,
+    /// Retention: selection explanations kept (the oldest are expired first).
+    pub max_selection_traces: usize,
+    /// Retention: activation decisions kept.
+    pub max_activation_trace: usize,
+    /// Retention: journal events kept in full before the oldest are compacted into one summary record. Causal
+    /// references into the compacted range resolve to that record.
+    pub max_journal_events: usize,
+    /// Retention: full records of taken (consumed) events an instance keeps; the ids stay recorded under their
+    /// consumption scopes, which are the causal references (spec 9.3).
+    pub max_consumed_event_records: usize,
+    /// How many events one page of the world's journal holds.
+    pub event_page_size: usize,
+}
+
+impl Default for RetentionLimits {
+    fn default() -> Self {
+        RetentionLimits {
+            max_nodes_per_graph: 0,
+            max_predicate_depth: 0,
+            max_binding_combinations: 0,
+            max_causal_depth: 0,
+            max_concurrent_instances: 0,
+            max_active_occurrences: 0,
+            max_requests_per_epoch: 0,
+            max_total_work_per_epoch: 0,
+            max_selection_traces: 0,
+            max_activation_trace: 0,
+            max_journal_events: 0,
+            max_consumed_event_records: 0,
+            event_page_size: 4096,
+        }
+    }
+}
 /// (spec 27.4: "Map removed definitions to archived definitions or explicit replacement rules";
 /// spec 30.1 invariant 1: "Every runtime reference resolves or has an explicit archived reference policy").
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
