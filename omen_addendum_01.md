@@ -17,7 +17,8 @@ disagree, the disagreement is listed in section 12 and is the owner's to settle.
   loader does not know, is refused as `INCOMPATIBLE_VERSION` (`tests/loader.rs`). No migration is needed from version 1
   to version 2: every valid version 1 pack runs with identical semantics under version 2.
 
-**Checkpoint format:** 1 (`omen::domain::CHECKPOINT_FORMAT_VERSION`), with the optional body field of section 9.
+**Checkpoint format:** 2 (`omen::CHECKPOINT_FORMAT_VERSION`), with the optional body field of section 9; format 1 is
+restored through the declared migration of section 15.
 
 Sections 1 to 3 change the content schema (spec 7.1, 17). Sections 4 to 11 and 13 are configuration, run-time behaviour
 and records within what the specification requires, made concrete; each names the sentence it implements.
@@ -168,6 +169,35 @@ scope"), are kept, as are the occurrences they caused.
 `epoch.resumed` (`token`) and `epoch.restarted` (`token`, `from_tick`, `from_revision`, `from_cursor`, `to_tick`,
 `to_revision`, `to_cursor`), written under the domain's id; in `omen::builtin_vocabulary()`.
 
+## 11A. Names and encodings added in BA-CAR-002 fix round 2
+
+All of them are concrete forms of `SPECIFICATION.md` 1.0 requirements, accepted in schema version 1 packs, and are the
+owner's to ratify with section 14:
+
+- Inputs `core:suspend_obligation` and `core:resume_obligation` (`{instance_id, obligation_def_id}`): specification 22.1
+  ("Required input types include ... suspension, resumption ...") applied to an obligation, and 17 ("Obligation states:
+  `open`, `suspended`, `fulfilled`, `broken`, `waived`, `invalidated`"). While an obligation is suspended its deadline
+  and escalations wait (they are read for open obligations), a node may wait on the state (`obligation_is`), authority
+  may still dispose of it, and a graph does not complete while it is suspended.
+- Journal events `graph.failed` (`graph_id`, `reason`; specification 7.2 instance state `failed`),
+  `graph.milestone_blocked` (`group_id`, `code` `MILESTONE_BLOCKED`, `count`, `min_count`, `max_count`, `arc_id`,
+  `fallback`; specification 13), `obligation.suspended` and `obligation.resumed` (`obligation_id`).
+- `edge.instance_scope`: `"instance"` (the default: the two nodes are read and act within one instance) or `"graph"` (a
+  declared shared scope, AT-42: a source occurrence in any instance of the graph acts on, or is read by, the target in
+  every instance; an `excludes` edge's key is one key for them all).
+- `edge.binding_correlation`: `"any"`, `"latest"`, `"same_binding_key"` (with `{"kind": "same_binding_key", "roles": [..]}`
+  to name the roles; none named: every role both nodes have) or `{"kind": "occurrence", "ordinal": n}`. A dependency
+  edge (`requires`, `enables`, `excludes`) chooses the source occurrences it reads; an effect edge chooses the target
+  occurrences it acts on (an edge with no correlation holds the target node whole). An edge between two nodes that
+  repeat with no correlation is `AMBIGUOUS_REFERENCE`; a role both nodes do not have, or an occurrence that cannot
+  exist, is `UNKNOWN_REFERENCE`; a correlation on an `escalates` or `resolves` edge is `INVALID_SCHEMA`.
+- `outcome_group.resolution_scope`: `"instance"` (the default), `"arc"` (each arc a member node belongs to must be in
+  range) or `"graph"` (the outcomes of every instance of the graph).
+- `outcome_group.fallback`: `"record"` (the default: `MILESTONE_BLOCKED` is recorded and the instance runs on), `"fail"`
+  (the instance fails: its open occurrences are invalidated, their requests are asked to cancel) or `{"set_gate": <gate>}`
+  (the gate is activated so authored fallback nodes take over). A group is blocked when it has more outcomes than its
+  maximum, or fewer than its minimum and no member can still end with one.
+
 ## 12. Disagreements for the owner
 
 1. Section 1 against `BA-CAR-001-decisions.md` 5.2 ("Does OMEN itself start a graph? No."). The code follows D9 for
@@ -241,4 +271,45 @@ owner ratification (`OWNER OM-R04.T1`):
    - `graph.default_policy` (spec §7.1, §13), `graph.allow_partial_binding_search` (spec §11.1),
      `graph.late_result_policy` / `node.late_result_policy` (spec §16.2), `role.binding_scope` (spec §11),
      `node.failure_policy: "substitute" | { kind: "substitute", role, max_substitutions }` (spec §8, §11),
-     `edge.instance_scope` / `edge.binding_correlation` (spec §10), `outcome_group.resolution_scope` (spec §7.1).
+     `edge.instance_scope` / `edge.binding_correlation` (spec §10), `outcome_group.resolution_scope` (spec §7.1) and
+     `outcome_group.fallback` (spec §13: "A required milestone shall define ... a fallback policy").
+
+## 15. Checkpoint format 2 and its declared migration (27.1, 27.3, 27.4; OM-R04.T5)
+
+**Format 2** (`omen::CHECKPOINT_FORMAT_VERSION`) is what this release writes: `{ body: { format_version, engine_version,
+domain_id, world_id, content_hash, state, state_hash, journal, traces, migrations: [id], request_schema_version },
+checksum }` (specification 27.1: "Store format and engine versions"; the `traces` of section 9 are optional on reading).
+**Format 1** is what the engine wrote before (BA-CAR-001 and BA-CAR-002 fix round 2's first commits): the same records
+with the fields they did not carry yet left unsaid.
+
+The migration is declared (`omen::CheckpointMigration`, `omen::registered_checkpoint_migrations()`): source format 1,
+target format 2, id `omen:checkpoint:1>2`, a pure transformation of the serialized envelope (specification 28: "A
+migration extension shall implement a pure transformation of serialized records"). It reads the format-1 records with
+the meaning each unsaid field has (no attempt number is attempt 1; no matched-event sequence is "first in the order
+recorded" (section 10); no request binding references, expected provider revision or record schema is `[]`, none and 1
+(section 13); no obligation priority is zero (section 3); no traces are none (section 9)), verifies the state against
+the hash its writer recorded, and writes the state again in the canonical form of format 2 with the migration in the
+body's ledger. Stable ids, terminal outcomes and the journal's events are carried as they are; the content hash, the
+domain and the world are the checkpoint's own. `omen::OmenDomain::migrate_checkpoint(&cp)` returns the checkpoint in
+the current format on a copy; `restore_checkpoint` and `validate_checkpoint_compatibility` apply it themselves
+(specification 27.3 step 2: "Apply registered migrations to copies of the records").
+
+Refused, with the source and the receiving domain untouched:
+
+- `INCOMPATIBLE_VERSION`: a checkpoint of a format no declared migration starts from ("unsupported omen checkpoint
+  format N"), and a pending request at a record schema this engine does not read (specification 27.4: "Migrate pending
+  request schemas only when the receiving adapter supports the migration": `REQUEST_SCHEMA_VERSION` is 1 and no request
+  migration is declared). A finished request's record is history and is kept as it is.
+- `INVALID_SCHEMA`: a body that does not match its checksum, a state that does not match its hash, and a record whose
+  attempt number or record schema is not one (never coerced to 1).
+
+A definition's content hash is over its derived form, so an engine release can change the hash of unchanged content.
+A host that upgrades accepts the earlier hash of the same definitions in
+`DomainConfig::archived_references.accepted_content_hashes` (as for specification 27.4's replacement rules); the
+restored state is then verified under the hash the checkpoint was made with, and recorded afterwards under the
+engine's own.
+
+Content schema version 1 and version 2 run the same version-1 content to the same state hashes, step for step
+(`tests/checkpoint_migration.rs`). Two of its checkpoints are files the format-1 engine wrote
+(`tests/fixtures/checkpoint_format1_inquiry_*.json`); they restore with the state hash that engine recorded, and a run
+resumed from one ends in the state the run that never stopped ends in.

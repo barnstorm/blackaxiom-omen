@@ -29,7 +29,7 @@
 //! | AT-24 | `outcomes::at24_by_default_a_rejected_request_that_matches_no_outcome_fails_its_occurrence`, `outcomes::at24_a_retry_policy_asks_again_under_a_new_request_id_and_keeps_every_attempt`, `outcomes::at24_a_resolve_policy_commits_its_outcome_and_its_effects`, `outcomes::at24_suspend_and_invalidate_policies_end_or_hold_the_occurrence_as_they_say` |
 //! | AT-25 | `node_lifecycle::a_timeout_loaded_from_data_expires_the_occurrence_at_its_deadline_and_releases_what_it_held` |
 //! | AT-26 | `node_lifecycle::at26_at_the_deadline_tick_an_input_committed_before_the_epoch_wins_over_the_deadline` |
-//! | AT-27 | `omen_acceptance::at27_a_required_open_obligation_prevents_graph_completion` |
+//! | AT-27 | `omen_acceptance::at27_a_required_open_obligation_prevents_graph_completion`, `obligation_suspension::a_suspended_obligation_holds_its_deadline_and_escalations_and_blocks_completion_until_resumed`, `milestones::a_graph_resolves_only_when_a_required_group_has_a_count_within_its_bounds` |
 //! | AT-28 | `omen_acceptance::at28_each_escalation_threshold_adjusts_urgency_once` |
 //! | AT-29 | `omen_acceptance::at29_an_authorized_non_fulfillment_permits_graph_completion` |
 //! | AT-30 | `omen_acceptance::at30_a_world_fact_does_not_become_audience_knowledge_without_acknowledgment` |
@@ -41,10 +41,10 @@
 //! | AT-36 | `omen_acceptance::at36_an_exhausted_reachability_search_reports_unknown_not_unreachable` |
 //! | AT-37 | `omen_acceptance::at37_replay_matches_every_expected_semantic_hash` |
 //! | AT-38 | `omen_acceptance::at38_analysis_changes_neither_live_state_nor_dispatches_live_work` |
-//! | AT-39 | `restore::a_restored_domain_is_the_saved_one_and_its_next_epoch_is_the_originals` |
-//! | AT-40 | `omen_acceptance::at40_an_incompatible_checkpoint_is_rejected_and_neither_checkpoint_nor_domain_changes`, `restore::a_checkpoint_from_another_pack_or_a_tampered_one_is_refused_and_nothing_changes` |
+//! | AT-39 | `restore::a_restored_domain_is_the_saved_one_and_its_next_epoch_is_the_originals`, `checkpoint_migration::the_checkpoints_the_format_1_engine_wrote_restore_through_the_declared_migration_with_the_state_that_engine_hashed` |
+//! | AT-40 | `omen_acceptance::at40_an_incompatible_checkpoint_is_rejected_and_neither_checkpoint_nor_domain_changes`, `restore::a_checkpoint_from_another_pack_or_a_tampered_one_is_refused_and_nothing_changes`, `checkpoint_migration::a_checkpoint_of_a_format_no_migration_is_declared_for_is_refused_and_neither_it_nor_the_domain_changes` |
 //! | AT-41 | `omen_acceptance::at41_queries_and_inspectors_change_no_state_and_no_budget` |
-//! | AT-42 | `omen_acceptance::at42_one_instance_does_not_alter_another_except_through_a_declared_shared_key` |
+//! | AT-42 | `omen_acceptance::at42_one_instance_does_not_alter_another_except_through_a_declared_shared_key`, `edge_scope::an_effect_edge_acts_across_instances_only_when_it_declares_the_graph_scope`, `edge_scope::an_excludes_edge_with_the_graph_scope_is_one_key_for_all_the_instances_and_one_achievement_for_all` |
 //! | AT-43 | `adapter_loop::at43_a_queued_command_and_its_correlated_final_result_follow_the_adapter_loop` |
 //! | AT-44 | `omen_acceptance::at44_the_reference_scenario_completes_without_a_world_engine_or_a_host`, `alone::at_44_no_other_engine_in_cargo_tree` |
 //! | AT-45 | `omen_acceptance::at45_limited_and_unlimited_execution_give_equal_semantic_results` |

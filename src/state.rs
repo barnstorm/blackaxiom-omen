@@ -669,6 +669,13 @@ impl BindingReference {
 impl ExternalRequest {
     pub const SCHEMA_VERSION: u32 = REQUEST_SCHEMA_VERSION;
 
+    /// Whether this engine reads the request record's schema ([`REQUEST_SCHEMA_VERSION`]). A pending request at
+    /// another version needs a declared request migration (spec 27.4: "Migrate pending request schemas only when the
+    /// receiving adapter supports the migration"); none is declared, so a checkpoint holding one is refused.
+    pub fn schema_is_current(&self) -> bool {
+        self.schema_version == REQUEST_SCHEMA_VERSION
+    }
+
     pub fn to_value(&self) -> Value {
         let mut v = Value::map([
             ("request_id", self.request_id.as_str().into()),
@@ -719,14 +726,24 @@ impl ExternalRequest {
             parameters: req(v, "parameters")?.clone(),
             payload_hash: req_str(v, "payload_hash")?,
             binding_references,
-            schema_version: opt_int(v, "schema_version")?.unwrap_or(Self::SCHEMA_VERSION as i64).max(1) as u32,
+            // Absent in a record written before the field was (read as version 1); a value that is not a version is
+            // refused, never coerced (the migration of an older record is declared in `domain.rs`, not made here).
+            schema_version: match opt_int(v, "schema_version")? {
+                None => Self::SCHEMA_VERSION as i64,
+                Some(n) if n >= 1 => n,
+                Some(n) => return Err(bad(&format!("request {}: schema_version {n} is not a schema version", req_str(v, "request_id")?))),
+            } as u32,
             expected_provider_revision: opt_str(v, "expected_provider_revision")?,
             created_tick: req_int(v, "created_tick")?,
             deadline_tick: opt_int(v, "deadline_tick")?,
             correlation_id: req_str(v, "correlation_id")?,
             status: status(v, "status", RequestStatus::parse, "request status")?,
             result_payload: req(v, "result_payload")?.clone(),
-            attempt: opt_int(v, "attempt")?.unwrap_or(1).max(1) as u32,
+            attempt: match opt_int(v, "attempt")? {
+                None => 1,
+                Some(n) if n >= 1 => n,
+                Some(n) => return Err(bad(&format!("request {}: attempt {n} is not an attempt number", req_str(v, "request_id")?))),
+            } as u32,
         })
     }
 }

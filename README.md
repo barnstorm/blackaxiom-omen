@@ -31,12 +31,11 @@ The content schema defaults to version 1 (`load::DEFAULT_CONTENT_SCHEMA_VERSION`
 
 Built since BA-CAR-001 (BA-CAR-002 fix round 1): the `substitute` failure policy, binding scopes (occurrence, arc, instance), graph-permitted partial binding search, configurable late-result dispositions, an archived reference policy, cancellation inputs and `Dispatched` tracking, receipt-store reconciliation on restore, issuer/epoch/revision validation at the public inputs, observer-scoped traces and journals, old-frontier epoch resumption with a recorded restart reason, the section 28 limits and retention (`RetentionLimits`), and property and fault-injection tests.
 
+Built in BA-CAR-002 fix round 2: edge `instance_scope` (instance, graph) and `binding_correlation` (any, latest, same binding key, a specified occurrence), with ambiguous and impossible references refused at validation (`tests/edge_scope.rs`); required outcome groups with `resolution_scope` (instance, arc, graph) and a fallback, `MILESTONE_BLOCKED`, and the `failed` instance state (`tests/milestones.rs`); `core:suspend_obligation` and `core:resume_obligation`, which give the `suspended` obligation state its run-time meaning (`tests/obligation_suspension.rs`); and checkpoint format 2 with the declared migration from format 1 (`tests/checkpoint_migration.rs`; see "Checkpoint formats and migrations").
+
 Still specified and not built:
 
-- Edge `instance_scope` and `binding_correlation` (spec 10): refused `UNSUPPORTED`.
-- `MILESTONE_BLOCKED` (spec 13), outcome-group `resolution_scope` (spec 7.1; refused `UNSUPPORTED`), and the `Suspended` obligation state.
 - `Directed` and `Scripted` control policies carry no planner (Rule 3, D5): they are refused `UNSUPPORTED`.
-- Declared checkpoint migrations beyond the archived-reference policy (spec 27.4).
 
 ## Pending request records
 
@@ -57,6 +56,34 @@ the top level by NEXUS B6 under NEXUS §14):
 A host reading `NarrativeRunner::pending_requests` sees these three fields added beside the existing keys; existing
 fields and NEXUS's `PendingRequest` contract are unchanged, and checkpoints written before these fields were added
 restore cleanly with defaults (`[]`, `1`, `None`). See `omen_addendum_01.md` section 13. Tests: `tests/contract.rs`.
+
+## Checkpoint formats and migrations
+
+Spec 27.1, 27.3 and 27.4. A checkpoint is `{ body, checksum }`. The body names `format_version`, `engine_version`,
+the domain, the world and the content hash, and holds the canonical state with its hash, the journal, the traces, the
+migrations applied (`migrations`; `[]` for a state exported as it ran) and the record schema of its pending requests.
+
+- **Format 2** (`domain::CHECKPOINT_FORMAT_VERSION`) is this release's. **Format 1** (BA-CAR-001 and BA-CAR-002 fix
+  round 1) is restored through the one declared migration, `omen:checkpoint:1>2`
+  (`domain::registered_checkpoint_migrations()`): it reads the format-1 records with the meaning each field the writer
+  left unsaid has (no attempt number, no matched-event sequence, no request binding references, expected provider
+  revision or record schema, no obligation priority, no traces), verifies the state against the hash its writer
+  recorded, and writes the state again in the canonical form of format 2. Stable ids, terminal outcomes and the
+  journal are carried as they are.
+- `OmenDomain::migrate_checkpoint(&cp)` returns the checkpoint in the current format, on a copy; the source is never
+  modified. `restore_checkpoint` and `validate_checkpoint_compatibility` apply it themselves.
+- Refused (`INCOMPATIBLE_VERSION`), with the source and the domain untouched: a format no declared migration starts
+  from, and a pending request at a record schema this engine does not read (no request migration is declared; a
+  finished request's record is history and is kept). Refused (`INVALID_SCHEMA`): a body that does not match its
+  checksum, a state that does not match its hash, and a record whose attempt number or record schema is not one
+  (never coerced).
+- A definition's hash is over its derived form, so an engine release can change the content hash of unchanged
+  content. A host accepts an earlier hash of the same definitions in
+  `DomainConfig::archived_references.accepted_content_hashes`; the restored state is then verified under the hash the
+  checkpoint was made with.
+
+Tests: `tests/checkpoint_migration.rs` (two of its checkpoints are files the format-1 engine wrote,
+`tests/fixtures/checkpoint_format1_inquiry_*.json`, restored with the state hash that engine recorded).
 
 ## Conditions the world answers
 

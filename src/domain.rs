@@ -13,7 +13,7 @@ use crate::schema::{
 use crate::state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
     InstanceStatus, NarrativeEvent, ObligationRecord, ObligationStatus, Occurrence,
-    OccurrenceStatus, RequestStatus,
+    OccurrenceStatus, RequestStatus, REQUEST_SCHEMA_VERSION,
 };
 use crate::vocabulary::{InputType, JournalEventType, DISCLOSE, PLACE_HOLD, PUBLIC_POLICY, RELEASE_HOLD};
 use nexus::message::{req, req_int, req_str};
@@ -21,10 +21,40 @@ use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Status, Tick
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The format of the checkpoint envelope [`OmenDomain::export_checkpoint`] writes and [`OmenDomain::restore_checkpoint`]
-/// reads (spec 27.1): `{ body: { format_version, domain_id, world_id, content_hash, state, state_hash, journal,
-/// traces: { selection: { occurrence: trace }, activation: [decision] } }, checksum }`, the checksum over the body.
-/// `traces` is optional on reading: a checkpoint without it restores with no traces.
-pub const CHECKPOINT_FORMAT_VERSION: i64 = 1;
+/// reads (spec 27.1): `{ body: { format_version, engine_version, domain_id, world_id, content_hash, state, state_hash,
+/// journal, traces: { selection: { occurrence: trace }, activation: [decision] }, migrations: [id], request_schema_version },
+/// checksum }`, the checksum over the body. `traces` is optional on reading: a checkpoint without it restores with no
+/// traces. Format 2 is this release's; format 1 is restored through [`CHECKPOINT_MIGRATION_1_TO_2`].
+pub const CHECKPOINT_FORMAT_VERSION: i64 = 2;
+
+/// The checkpoint format this engine wrote before this release (BA-CAR-001, BA-CAR-002 fix round 1): the same records
+/// with the fields listed at [`OmenDomain::migrate_checkpoint`] left unsaid.
+pub const LEGACY_CHECKPOINT_FORMAT_VERSION: i64 = 1;
+
+/// The id of the declared migration from checkpoint format 1 to format 2.
+pub const CHECKPOINT_MIGRATION_1_TO_2: &str = "omen:checkpoint:1>2";
+
+/// A declared checkpoint migration (spec 27.4: "A migration shall declare source and target versions. Preserve
+/// stable IDs, terminal outcomes, and historical event meanings ... Migrate pending request schemas only when the
+/// receiving adapter supports the migration. Validate graph references, reservations, and obligations after
+/// migration. Reject an incompatible checkpoint without modifying its source data"; spec 28: "A migration extension
+/// shall implement a pure transformation of serialized records").
+#[derive(Clone, Copy, Debug)]
+pub struct CheckpointMigration {
+    pub id: &'static str,
+    /// The format the migration reads.
+    pub from: i64,
+    /// The format it writes.
+    pub to: i64,
+    /// The pure transformation: a verified checkpoint envelope in format `from` in, the same checkpoint in format
+    /// `to` out; the source is not modified.
+    pub transform: fn(&Value) -> Result<Value>,
+}
+
+/// The migrations this engine declares, in the order they are applied: from format 1 to the current format 2.
+pub fn registered_checkpoint_migrations() -> &'static [CheckpointMigration] {
+    &[CheckpointMigration { id: CHECKPOINT_MIGRATION_1_TO_2, from: LEGACY_CHECKPOINT_FORMAT_VERSION, to: CHECKPOINT_FORMAT_VERSION, transform: OmenDomain::migrate_format_1_to_2 }]
+}
 
 /// The cause recorded when the scheduler binds a role again because the entity bound to it no longer meets the
 /// role's requirements and its replacement policy allows a change (spec 11).
@@ -5564,10 +5594,16 @@ impl OmenDomain {
     /// state in a checkpoint), the selection explanations (a diagnostic, spec 24.2), the decision point (the
     /// host's, set again after a load) and the analysis mode (the receiver's own).
     pub fn canonical_state(&self) -> Value {
+        self.state_value(&self.content.manifest_hash())
+    }
+
+    /// [`Self::canonical_state`] with the content hash the state is recorded under: this domain's own, or the one a
+    /// checkpoint being migrated was made from ([`Self::migrate_checkpoint`]).
+    fn state_value(&self, content_hash: &str) -> Value {
         let mut state = Value::map([
             ("domain_id", self.cfg.domain_id.as_str().into()),
             ("world_id", self.cfg.world_id.as_str().into()),
-            ("content_hash", self.content.manifest_hash().as_str().into()),
+            ("content_hash", content_hash.into()),
             ("tick", self.tick.into()),
             ("revision", (self.revision as i64).into()),
             ("world_cursor", (self.world_cursor as i64).into()),
@@ -5672,13 +5708,25 @@ impl OmenDomain {
     /// the body names the format, the domain, the world and the content it was made from, and holds the canonical
     /// state with its hash and the journal; the checksum is over the body.
     pub fn export_checkpoint(&self) -> Value {
+        self.checkpoint_envelope(&self.content.manifest_hash(), &[])
+    }
+
+    /// The envelope [`Self::export_checkpoint`] writes, for a state recorded under `content_hash` that has had
+    /// `migrations` applied to it (none for a state exported as it ran). The body names the format and the engine
+    /// version (spec 27.1: "Store format and engine versions"), the domain, the world and the content, the canonical
+    /// state with its hash, the journal, the traces, the migrations applied and the record schema of the pending
+    /// requests in the state; the checksum is over the body.
+    fn checkpoint_envelope(&self, content_hash: &str, migrations: &[&'static str]) -> Value {
+        let state = self.state_value(content_hash);
+        let state_hash = json::hash(&state).as_str().into();
         let body = Value::map([
             ("format_version", CHECKPOINT_FORMAT_VERSION.into()),
+            ("engine_version", crate::vocabulary::VERSION.into()),
             ("domain_id", self.cfg.domain_id.as_str().into()),
             ("world_id", self.cfg.world_id.as_str().into()),
-            ("content_hash", self.content.manifest_hash().as_str().into()),
-            ("state", self.canonical_state()),
-            ("state_hash", self.state_hash().as_str().into()),
+            ("content_hash", content_hash.into()),
+            ("state", state),
+            ("state_hash", state_hash),
             ("journal", Value::List(self.journal.iter().map(NarrativeEvent::to_value).collect())),
             (
                 "traces",
@@ -5687,6 +5735,8 @@ impl OmenDomain {
                     ("activation", Value::List(self.activation_trace.iter().map(ActivationDecision::to_value).collect())),
                 ]),
             ),
+            ("migrations", Value::List(migrations.iter().map(|m| Value::from(*m)).collect())),
+            ("request_schema_version", (REQUEST_SCHEMA_VERSION as i64).into()),
         ]);
         let checksum = json::hash(&body);
         Value::map([("body", body), ("checksum", checksum.as_str().into())])
@@ -5727,10 +5777,68 @@ impl OmenDomain {
         Ok(())
     }
 
+    /// The checkpoint in the current format ([`CHECKPOINT_FORMAT_VERSION`]), on a copy: the checkpoint itself when it
+    /// already is, else with the registered migrations ([`registered_checkpoint_migrations`]) applied in order, each
+    /// a pure transformation of the serialized envelope that declares its source and target versions (spec 27.3 step
+    /// 2: "Apply registered migrations to copies of the records"; 27.4). The source is not modified. A checkpoint of a
+    /// format no declared migration starts from is refused `IncompatibleVersion`, as is one whose pending requests are
+    /// at a record schema this engine does not read.
+    pub fn migrate_checkpoint(checkpoint: &Value) -> Result<Value> {
+        Ok(Self::migrated(checkpoint)?.unwrap_or_else(|| checkpoint.clone()))
+    }
+
+    /// [`Self::migrate_checkpoint`] without the copy when the checkpoint is already current: `None` then.
+    fn migrated(checkpoint: &Value) -> Result<Option<Value>> {
+        let mut version = req_int(Self::checkpoint_body(checkpoint)?, "format_version")?;
+        if version == CHECKPOINT_FORMAT_VERSION {
+            return Ok(None);
+        }
+        let mut current = checkpoint.clone();
+        while version != CHECKPOINT_FORMAT_VERSION {
+            let Some(migration) = registered_checkpoint_migrations().iter().find(|m| m.from == version) else {
+                let declared: Vec<String> = registered_checkpoint_migrations().iter().map(|m| format!("{} (format {} to {})", m.id, m.from, m.to)).collect();
+                return Err(NexusError::new(
+                    ErrorCode::IncompatibleVersion,
+                    format!("unsupported omen checkpoint format {version}: this engine reads format {CHECKPOINT_FORMAT_VERSION} and has the declared migrations {}", declared.join(", ")),
+                ));
+            };
+            current = (migration.transform)(&current)?;
+            version = req_int(Self::checkpoint_body(&current)?, "format_version")?;
+        }
+        Ok(Some(current))
+    }
+
+    /// The declared migration from checkpoint format 1 to 2 ([`CHECKPOINT_MIGRATION_1_TO_2`]). Format 1 (BA-CAR-001
+    /// and BA-CAR-002 fix round 1) is the state of this engine with the record fields it did not write yet left
+    /// unsaid: a matched event's `sequence`, a request's `attempt`, `schema_version`, `binding_references` and
+    /// `expected_provider_revision`, an obligation's `priority`, an instance's `blocked_milestones`, and the traces.
+    /// The migration reads the format-1 records with the meaning each unsaid field has (the readers' declared
+    /// defaults), verifies the state against the hash its writer recorded, and writes the state again in the
+    /// canonical form of format 2, with the migration in the body's ledger. Stable ids, terminal outcomes and the
+    /// journal's events are carried as they are. A pending request at another record schema is refused: no request
+    /// migration is declared.
+    fn migrate_format_1_to_2(checkpoint: &Value) -> Result<Value> {
+        let body = Self::checkpoint_body(checkpoint)?;
+        let version = req_int(body, "format_version")?;
+        if version != LEGACY_CHECKPOINT_FORMAT_VERSION {
+            return Err(NexusError::new(
+                ErrorCode::IncompatibleVersion,
+                format!("migration {CHECKPOINT_MIGRATION_1_TO_2} reads checkpoint format {LEGACY_CHECKPOINT_FORMAT_VERSION}, not {version}"),
+            ));
+        }
+        let (domain_id, world_id, content_hash) = (req_str(body, "domain_id")?, req_str(body, "world_id")?, req_str(body, "content_hash")?);
+        // A domain to read the records into that has no content and configuration of its own: the migration reads
+        // and writes records, and a host's content and configuration are applied when what it returns is restored.
+        let reader = OmenDomain::create_domain(DomainConfig::new(&domain_id, &world_id, 0), ContentPack::new("omen:checkpoint_migration", "1"), &BTreeSet::new())?;
+        let (restored, _) = reader.parse_checkpoint_body(body)?;
+        Ok(restored.checkpoint_envelope(&content_hash, &[CHECKPOINT_MIGRATION_1_TO_2]))
+    }
+
     /// Validates checkpoint compatibility against a world (checksum, format, domain, world, content, and provider
     /// cursor continuity; AT-40, AT-47): what a host with the world in hand asks before a restore.
     pub fn validate_checkpoint_compatibility(&self, cp: &Value, world: &dyn WorldView) -> Result<()> {
-        let body = Self::checkpoint_body(cp)?;
+        let current = Self::migrate_checkpoint(cp)?;
+        let body = Self::checkpoint_body(&current)?;
         self.check_envelope(body)?;
         if req_str(body, "world_id")? != world.world_id() {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, "world_id mismatch"));
@@ -5753,15 +5861,33 @@ impl OmenDomain {
     /// carried in the body are restored with the state, so a decision made before the save is explained after it
     /// (spec 23).
     pub fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
-        let body = Self::checkpoint_body(checkpoint)?;
+        // Steps 1 and 2: the checksum is verified, and the checkpoint is brought to the current format on a copy
+        // through the registered migrations ([`Self::migrate_checkpoint`]); one of a format none is declared for is
+        // refused here, with the domain as it was and the checkpoint as it is.
+        let migrated = Self::migrated(checkpoint)?;
+        let current = migrated.as_ref().unwrap_or(checkpoint);
+        let body = Self::checkpoint_body(current)?;
         self.check_envelope(body)?;
+        let (restored, saved_hash) = self.parse_checkpoint_body(body)?;
+        self.finish_restore(restored, saved_hash, body)
+    }
+
+    /// Spec 27.3 steps 1 and 3 for a body of the current format: the state is verified against its hash, and its
+    /// records are read into a domain that has this domain's configuration and content (nothing is checked against
+    /// the content here: that is [`Self::check_envelope`] and [`Self::finish_restore`]). A field a record does not
+    /// carry is read as what the format leaves unsaid; a value that is not what its field means is refused. A
+    /// pending request at a record schema this engine does not read is refused `INCOMPATIBLE_VERSION` (spec 27.4:
+    /// "Migrate pending request schemas only when the receiving adapter supports the migration": no request
+    /// migration is declared, and a finished request's record is history, kept as it is). Returns the domain and the
+    /// saved state hash.
+    fn parse_checkpoint_body(&self, body: &Value) -> Result<(OmenDomain, String)> {
         let state = req(body, "state")?;
         let saved_hash = req_str(body, "state_hash")?;
         if json::hash(state) != saved_hash {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "omen checkpoint state does not match its state hash"));
         }
         let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, m);
-        let mut restored = OmenDomain {
+        let restored = OmenDomain {
             cfg: self.cfg.clone(),
             content: self.content.clone(),
             tick: req_int(state, "tick")?,
@@ -5898,6 +6024,23 @@ impl OmenDomain {
                 }
             },
         };
+        for r in restored.outbox.values().filter(|r| !r.status.is_terminal()) {
+            if !r.schema_is_current() {
+                return Err(NexusError::new(
+                    ErrorCode::IncompatibleVersion,
+                    format!("pending request {} is at record schema {}; this engine reads schema {} and declares no migration for it", r.request_id, r.schema_version, REQUEST_SCHEMA_VERSION),
+                ));
+            }
+        }
+        Ok((restored, saved_hash))
+    }
+
+    /// Spec 27.3 steps 2 and 4 to 8 on a parsed checkpoint: the archived-reference replacements are applied to
+    /// copies of the records when the checkpoint was made from other content, the state is verified against the saved
+    /// hash when the content is unchanged, the journal cursor is the journal's head, the invariants hold, and the
+    /// domain is replaced. Any refusal leaves the domain as it was.
+    fn finish_restore(&mut self, mut restored: OmenDomain, saved_hash: String, body: &Value) -> Result<()> {
+        let bad = |m: String| NexusError::new(ErrorCode::InvalidSchema, m);
         // Spec 27.3 step 2 & 27.4: apply explicit replacement rules to copies of the restored records when migrating
         // from an accepted earlier content hash.
         let cp_content_hash = req_str(body, "content_hash")?;
@@ -5970,8 +6113,11 @@ impl OmenDomain {
         }
         // Spec 27.3 steps 4-5: verify the state hash when the schema and content are unchanged,
         // the journal cursor is the journal's head, and the invariants hold.
+        // ... under the content hash the checkpoint records its state with: the receiver's own, or an earlier one it
+        // accepts for the same definitions (a definition's hash is over its derived form, which a new engine release
+        // can change without the content changing).
         if !migrated_content {
-            let hash = restored.state_hash();
+            let hash = json::hash(&restored.state_value(cp_content_hash.as_str())).as_str().to_string();
             if hash != saved_hash {
                 return Err(bad(format!("restored state hashes to {hash}, not the saved {saved_hash}")));
             }
