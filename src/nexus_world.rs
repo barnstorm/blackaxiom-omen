@@ -216,6 +216,19 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
     /// resume, replacement), under the caller's operation id (NEXUS §9).
     fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
         let _ = json::hash(&payload);
-        self.submit_input(operation_id, input_type, None, payload)
+        let issuer = payload.get("issuer_id").and_then(Value::as_str).map(str::to_string);
+        let expected_rev = match payload.get("expected_revision") {
+            Some(Value::Int(n)) if *n >= 0 => Some(format!("r{n}")),
+            Some(Value::Str(s)) => Some(s.clone()),
+            _ => None,
+        };
+        self.submit_input_internal(
+            operation_id,
+            input_type,
+            issuer.as_deref(),
+            expected_rev.as_deref(),
+            None,
+            payload,
+        )
     }
 }

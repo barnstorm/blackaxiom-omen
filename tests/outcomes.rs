@@ -179,3 +179,100 @@ fn a_failure_policy_is_content_and_one_the_runtime_does_not_know_is_refused() {
     let report = OmenDomain::validate_content(&p);
     assert!(report.diagnostics.iter().any(|d| d.code == "UNKNOWN_REFERENCE" && d.message.contains("t:nope")), "{:?}", report.diagnostics);
 }
+
+#[test]
+fn om_r02_t2_malformed_wrong_adapter_unauthorized_and_stale_results_are_refused() {
+    let mut cfg = DomainConfig::new("d", "w", 1);
+    cfg.authorized_issuers.insert("world:adapter".into());
+    cfg.authorized_issuers.insert("host:adapter".into());
+    cfg.authorized_issuers.insert("disclosure:adapter".into());
+    cfg.adapter_issuers.insert("world".into(), ["world:adapter".to_string()].into_iter().collect());
+    cfg.adapter_issuers.insert("disclosure".into(), ["disclosure:adapter".to_string()].into_iter().collect());
+    let pack = load::content_pack(&nexus::json::parse(&pack(
+        "",
+        r#"[{"id": "came", "when": {"op": "request_result_is", "value": "completed"},
+             "effects": [{"type": "establish_assertion", "proposition": "t:effect_ran"}]}]"#,
+    )).unwrap()).unwrap();
+    let w = ReferenceNarrativeWorld::new("w");
+    let mut dom = OmenDomain::create_domain(cfg, pack, &w.capabilities()).unwrap();
+    let inst = dom.submit_input_as("cmd:inst", "core:instantiate_graph", "host:adapter", None, Value::map([("graph_id", "t:g".into())])).unwrap().message;
+    dom.process_epoch(&w, 10).unwrap();
+    let req = ask(&dom, &inst).request_ids[0].clone();
+    let rev_before = dom.revision;
+
+    // 1. AcknowledgeDisclosure on a non-disclosure ("world") request must fail without recording a disclosure or resolving.
+    let err = dom
+        .submit_input_as("cmd:wrong_ack", "core:acknowledge_disclosure", "disclosure:adapter", None, Value::map([("request_id", req.as_str().into())]))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidTransition, "world request cannot be acknowledged as disclosure: {}", err.message);
+    assert!(dom.instances[&inst].disclosures.is_empty());
+    assert_eq!(ask(&dom, &inst).status, OccurrenceStatus::Active);
+    assert_eq!(dom.revision, rev_before);
+
+    // 2. RecordTaskResult with malformed/unknown status must fail InvalidSchema (not coerce to Acknowledged).
+    for bad_status in ["bogus", "", "done", "success"] {
+        let err = dom
+            .submit_input_as(
+                &format!("cmd:bad:{bad_status}"),
+                "core:record_task_result",
+                "world:adapter",
+                None,
+                Value::map([("request_id", req.as_str().into()), ("status", bad_status.into())]),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "status {bad_status:?} must fail InvalidSchema");
+    }
+    assert_eq!(dom.outbox[&req].status, RequestStatus::Pending);
+    assert_eq!(dom.revision, rev_before);
+
+    // 3. Unauthorized adapter issuer (host:adapter attempting to resolve a "world" request) is refused NotAuthorised.
+    let err = dom
+        .submit_input_as(
+            "cmd:wrong_issuer",
+            "core:record_task_result",
+            "host:adapter",
+            None,
+            Value::map([("request_id", req.as_str().into()), ("status", "completed".into())]),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    assert_eq!(ask(&dom, &inst).status, OccurrenceStatus::Active);
+    assert_eq!(dom.revision, rev_before);
+
+    // 4. Stale expected_revision via Provider::submit is refused RevisionConflict without mutating state.
+    let domain_id = nexus::Provider::describe(&dom).instance_id;
+    let stale_intent = nexus::Intent {
+        operation_id: "cmd:stale_res".into(),
+        issuer_id: "world:adapter".into(),
+        actor_ref: None,
+        action_type: "core:record_task_result".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: BTreeMap::from([(domain_id.clone(), "r0".to_string())]),
+        execution_epoch: None,
+        parameters: Value::map([("request_id", req.as_str().into()), ("status", "completed".into())]),
+    };
+    assert_eq!(nexus::Provider::submit(&mut dom, &stale_intent).unwrap_err().code, ErrorCode::RevisionConflict);
+    assert_eq!(ask(&dom, &inst).status, OccurrenceStatus::Active);
+
+    // 5. Authorized completion resolves once and produces exactly one assertion.
+    let ok_intent = nexus::Intent {
+        operation_id: "cmd:ok_res".into(),
+        expected_revisions: BTreeMap::from([(domain_id, format!("r{}", dom.revision))]),
+        ..stale_intent
+    };
+    nexus::Provider::submit(&mut dom, &ok_intent).unwrap();
+    assert_eq!(ask(&dom, &inst).status, OccurrenceStatus::Resolved);
+    assert_eq!(dom.instances[&inst].assertions.len(), 1);
+
+    // 6. Duplicate (same command_id) and late second result (new command_id) cannot repeat effects.
+    nexus::Provider::submit(&mut dom, &ok_intent).unwrap();
+    dom.submit_input_as(
+        "cmd:late_res",
+        "core:record_task_result",
+        "world:adapter",
+        None,
+        Value::map([("request_id", req.as_str().into()), ("status", "completed".into())]),
+    ).unwrap();
+    assert_eq!(dom.instances[&inst].assertions.len(), 1, "effects must not repeat");
+}

@@ -115,3 +115,75 @@ fn starting_an_instance_is_one_of_omen_s_published_inputs() {
     let pack: ContentPack = scenario::inquiry_pack();
     let _ = pack.manifest_hash();
 }
+
+#[test]
+fn om_r02_t2_provider_submit_validates_issuer_expected_revisions_and_execution_epoch() {
+    let mut cfg = DomainConfig::new("d", "inquiry_world", 1);
+    cfg.authorized_issuers.insert("host:controller".into());
+    cfg.execution_epoch = Some(7);
+    let mut dom = OmenDomain::create_domain(cfg, scenario::inquiry_pack(), &caps()).unwrap();
+    let domain_id = dom.describe().instance_id;
+
+    let make_intent = |op: &str, issuer: &str, exp_rev: Option<&str>, epoch: Option<u64>| Intent {
+        operation_id: op.into(),
+        issuer_id: issuer.into(),
+        actor_ref: None,
+        action_type: INSTANTIATE.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: exp_rev
+            .map(|r| BTreeMap::from([(domain_id.clone(), r.to_string())]))
+            .unwrap_or_default(),
+        execution_epoch: epoch,
+        parameters: Value::map([("graph_id", "example:inquiry".into())]),
+    };
+
+    let before_rev = dom.revision;
+    // Empty issuer is always refused.
+    let err = Provider::submit(&mut dom, &make_intent("op:empty", "", None, Some(7))).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    // Unauthorized issuer is refused.
+    let err = Provider::submit(&mut dom, &make_intent("op:rogue", "rogue:actor", None, Some(7))).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    // Unauthenticated submit_input is refused when authorized_issuers is configured.
+    let err = dom.submit_input("op:no_issuer", INSTANTIATE, None, Value::map([("graph_id", "example:inquiry".into())])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    // Stale or missing execution_epoch is refused.
+    let err = Provider::submit(&mut dom, &make_intent("op:no_epoch", "host:controller", None, None)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    let err = Provider::submit(&mut dom, &make_intent("op:stale_epoch", "host:controller", None, Some(6))).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    // Stale expected_revisions is refused with RevisionConflict.
+    let err = Provider::submit(&mut dom, &make_intent("op:stale_rev", "host:controller", Some("r999"), Some(7))).unwrap_err();
+    assert_eq!(err.code, ErrorCode::RevisionConflict);
+    // Nothing mutated on any refusal.
+    assert_eq!(dom.revision, before_rev);
+    assert!(dom.instances.is_empty());
+
+    // Valid issuer, matching expected_revisions, and matching execution_epoch succeed.
+    let cur_rev = format!("r{}", dom.revision);
+    let ok = Provider::submit(&mut dom, &make_intent("op:ok", "host:controller", Some(&cur_rev), Some(7))).unwrap();
+    assert_eq!(ok.status, Status::Completed);
+    assert_eq!(dom.instances.len(), 1);
+
+    // Replaying the same operation_id with the same payload by an authorized issuer is idempotent (no second instance),
+    // while an unauthorized issuer cannot replay it, and a different payload is DuplicateConflict.
+    let replay = Provider::submit(&mut dom, &make_intent("op:ok", "host:controller", Some(&cur_rev), Some(7))).unwrap();
+    assert_eq!(replay.message, ok.message);
+    assert_eq!(dom.instances.len(), 1);
+    let rogue_replay = Provider::submit(&mut dom, &make_intent("op:ok", "rogue:actor", Some(&cur_rev), Some(7))).unwrap_err();
+    assert_eq!(rogue_replay.code, ErrorCode::NotAuthorised);
+    let mut conflict = make_intent("op:ok", "host:controller", None, Some(7));
+    conflict.parameters = Value::map([("graph_id", "example:inquiry".into()), ("context", Value::map([("k", "v".into())]))]);
+    assert_eq!(Provider::submit(&mut dom, &conflict).unwrap_err().code, ErrorCode::DuplicateConflict);
+
+    // Direct submit_input_as enforces authorized_issuers and expected_revision too.
+    let err = dom.submit_input_as("op:as_bad", INSTANTIATE, "rogue:actor", None, Value::map([("graph_id", "example:inquiry".into())])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    let err = dom.submit_input_as("op:as_stale", INSTANTIATE, "host:controller", Some(0), Value::map([("graph_id", "example:inquiry".into())])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::RevisionConflict);
+    let cur = dom.revision;
+    let ok2 = dom.submit_input_as("op:as_ok", INSTANTIATE, "host:controller", Some(cur), Value::map([("graph_id", "example:inquiry".into())])).unwrap();
+    assert_eq!(ok2.status, Status::Completed);
+    assert_eq!(dom.instances.len(), 2);
+}

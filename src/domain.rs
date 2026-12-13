@@ -62,6 +62,17 @@ pub struct DomainConfig {
     /// exclusion keys, narrative budgets, and reservations"). None by default. `max_occurrences_per_epoch` is the
     /// epoch's own work limit beside them (spec 19.2).
     pub budgets: Vec<NarrativeBudget>,
+    /// Issuers authorised to submit inputs to this domain (spec 22.1: "Validate issuer authority").
+    /// When empty, any non-empty issuer (or direct `submit_input`) is accepted; when non-empty, an input
+    /// without a matching issuer is refused with `NOT_AUTHORISED`.
+    pub authorized_issuers: BTreeSet<String>,
+    /// Per-adapter issuer allowlists (keys: `"world"`, `"host"`, `"disclosure"`). When configured for a
+    /// request's `target_adapter`, only a listed issuer may submit acks, task results, or disclosure
+    /// acknowledgments for requests targeting that adapter (`NOT_AUTHORISED`).
+    pub adapter_issuers: BTreeMap<String, BTreeSet<String>>,
+    /// Optional execution epoch fence enforced on `Provider::submit` (NEXUS §9, OMEN §22.1). When set,
+    /// intents without a matching `execution_epoch` are refused with `NOT_AUTHORISED`.
+    pub execution_epoch: Option<u64>,
 }
 
 /// What a narrative budget is kept for (spec 15.2: "A budget shall define its scope"): one account for the domain,
@@ -257,6 +268,9 @@ impl DomainConfig {
             validation: ValidationRules::default(),
             score: ScorePolicy::default(),
             budgets: Vec::new(),
+            authorized_issuers: BTreeSet::new(),
+            adapter_issuers: BTreeMap::new(),
+            execution_epoch: None,
         }
     }
 }
@@ -621,6 +635,8 @@ pub struct OmenDomain {
     next_event_seq: u64,
     /// When true, this domain is an isolated counterfactual analysis branch (AT-38).
     pub analysis_mode: bool,
+    /// Optional active execution epoch fence enforced on `Provider::submit`.
+    pub execution_epoch: Option<u64>,
     /// Whoever answers the domain's choices (spec 11; rule 3; D5). With none, every choice takes its fixed-order
     /// default. A host's point is live-side state: a clone (an analysis branch) has none.
     decision_point: Option<Box<dyn DecisionPoint>>,
@@ -656,6 +672,7 @@ impl Clone for OmenDomain {
             next_id: self.next_id,
             next_event_seq: self.next_event_seq,
             analysis_mode: self.analysis_mode,
+            execution_epoch: self.execution_epoch,
             decision_point: None,
         }
     }
@@ -925,6 +942,7 @@ impl OmenDomain {
             }
         }
         let event_index = EventIndex::from_pack(&content);
+        let execution_epoch = cfg.execution_epoch;
         Ok(OmenDomain {
             cfg,
             content,
@@ -953,8 +971,14 @@ impl OmenDomain {
             next_id: 1,
             next_event_seq: 1,
             analysis_mode: false,
+            execution_epoch,
             decision_point: None,
         })
+    }
+
+    /// Updates the domain's execution epoch fence (persisted in checkpoints when set).
+    pub fn set_execution_epoch(&mut self, epoch: Option<u64>) {
+        self.execution_epoch = epoch;
     }
 
     /// Gives the domain a decision point: a host callback or any decision provider that answers who fills a role
@@ -1045,6 +1069,38 @@ impl OmenDomain {
         self.last_epoch_work
     }
 
+    /// Validates issuer authority against domain-wide and adapter-specific allowlists (spec 22.1).
+    fn authorize_issuer(&self, issuer_id: Option<&str>, adapter: Option<&str>) -> Result<()> {
+        if let Some("") = issuer_id {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, "issuer_id must not be empty"));
+        }
+        if !self.cfg.authorized_issuers.is_empty() {
+            match issuer_id {
+                Some(id) if self.cfg.authorized_issuers.contains(id) => {}
+                other => {
+                    return Err(NexusError::new(
+                        ErrorCode::NotAuthorised,
+                        format!("issuer {other:?} is not authorised for domain {}", self.cfg.domain_id),
+                    ));
+                }
+            }
+        }
+        if let Some(ad) = adapter {
+            if let Some(allowed) = self.cfg.adapter_issuers.get(ad).filter(|s| !s.is_empty()) {
+                match issuer_id {
+                    Some(id) if allowed.contains(id) => {}
+                    other => {
+                        return Err(NexusError::new(
+                            ErrorCode::NotAuthorised,
+                            format!("issuer {other:?} is not authorised for target adapter {ad:?}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Submits an authorized host input with idempotency, conflict detection, and expected revision check (spec 22.1, AT-20..25, AT-29, AT-30).
     pub fn submit_input(
         &mut self,
@@ -1053,14 +1109,79 @@ impl OmenDomain {
         expected_revision: Option<u64>,
         payload: Value,
     ) -> Result<Receipt> {
-        let receipt = self.apply_input(command_id, input_type, expected_revision, payload)?;
+        let rev = expected_revision.map(|r| format!("r{r}"));
+        self.submit_input_internal(command_id, input_type, None, rev.as_deref(), None, payload)
+    }
+
+    /// Submits a host or adapter input carrying an explicit `issuer_id` validated against the domain's
+    /// authority configuration (spec 22.1: "Validate issuer authority, command schema, target identity,
+    /// and expected revision").
+    pub fn submit_input_as(
+        &mut self,
+        command_id: &str,
+        input_type: &str,
+        issuer_id: &str,
+        expected_revision: Option<u64>,
+        payload: Value,
+    ) -> Result<Receipt> {
+        let rev = expected_revision.map(|r| format!("r{r}"));
+        self.submit_input_internal(command_id, input_type, Some(issuer_id), rev.as_deref(), None, payload)
+    }
+
+    pub(crate) fn submit_input_internal(
+        &mut self,
+        command_id: &str,
+        input_type: &str,
+        issuer_id: Option<&str>,
+        expected_revision: Option<&str>,
+        execution_epoch_check: Option<Option<u64>>,
+        payload: Value,
+    ) -> Result<Receipt> {
+        let receipt = self.apply_input(command_id, input_type, issuer_id, expected_revision, execution_epoch_check, payload)?;
         if cfg!(debug_assertions) {
             self.check_invariants()?;
         }
         Ok(receipt)
     }
 
-    fn apply_input(&mut self, command_id: &str, input_type: &str, expected_revision: Option<u64>, payload: Value) -> Result<Receipt> {
+    fn apply_input(
+        &mut self,
+        command_id: &str,
+        input_type: &str,
+        issuer_id: Option<&str>,
+        expected_revision: Option<&str>,
+        execution_epoch_check: Option<Option<u64>>,
+        payload: Value,
+    ) -> Result<Receipt> {
+        // Spec 22.1: Validate issuer authority and execution epoch before idempotency replay or mutation.
+        self.authorize_issuer(issuer_id, None)?;
+        if let Some(provided_epoch) = execution_epoch_check {
+            if let Some(required_epoch) = self.execution_epoch {
+                if provided_epoch != Some(required_epoch) {
+                    return Err(NexusError::new(
+                        ErrorCode::NotAuthorised,
+                        format!("execution_epoch {provided_epoch:?} does not match domain epoch {required_epoch}"),
+                    ));
+                }
+            }
+        }
+        // Check target-adapter issuer authority upfront when targeting an outbox request so an unauthorized
+        // adapter cannot even replay a cached receipt.
+        let parsed_type = InputType::parse(input_type);
+        match parsed_type {
+            Some(InputType::AcknowledgeDisclosure) => {
+                self.authorize_issuer(issuer_id, Some("disclosure"))?;
+            }
+            Some(InputType::RecordRequestAck | InputType::RecordTaskResult) => {
+                if let Some(req_id) = payload.get("request_id").and_then(Value::as_str) {
+                    if let Some(req) = self.outbox.get(req_id) {
+                        let target_adapter = req.target_adapter.clone();
+                        self.authorize_issuer(issuer_id, Some(&target_adapter))?;
+                    }
+                }
+            }
+            _ => {}
+        }
         let canonical = Value::map([("type", input_type.into()), ("payload", payload.clone())]);
         let hash = json::hash(&canonical);
         if let Some(prev) = self.input_receipts.get(command_id) {
@@ -1070,14 +1191,15 @@ impl OmenDomain {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("command {command_id} reused with different payload")));
         }
         if let Some(exp) = expected_revision {
-            if exp != self.revision {
-                return Err(NexusError::new(ErrorCode::RevisionConflict, format!("expected revision {exp}, domain at {}", self.revision)));
+            let current = format!("r{}", self.revision);
+            if exp != current {
+                return Err(NexusError::new(ErrorCode::RevisionConflict, format!("expected revision {exp}, domain at {current}")));
             }
         }
         let s = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         // What the input made, for the receipt's message: the instance an instantiation started.
         let mut made = String::new();
-        match InputType::parse(input_type) {
+        match parsed_type {
             Some(InputType::InstantiateGraph) => {
                 // Spec 7.2, 22.1: graph instantiation is an input, with the context its context roles read.
                 let graph_id = match payload.get("graph_id").and_then(Value::as_str) {
@@ -1093,28 +1215,63 @@ impl OmenDomain {
             }
             Some(InputType::RecordRequestAck) => {
                 // AT-20: Queued/acknowledged receipt does NOT resolve the occurrence.
-                let req_id = s("request_id");
-                let req = self.outbox.get_mut(&req_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
-                if !req.status.is_terminal() {
+                let req_id = payload
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "request_id must be a string"))?
+                    .to_string();
+                let target_adapter = self
+                    .outbox
+                    .get(&req_id)
+                    .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?
+                    .target_adapter
+                    .clone();
+                self.authorize_issuer(issuer_id, Some(&target_adapter))?;
+                let req = self.outbox.get_mut(&req_id).unwrap();
+                if !req.status.is_terminal() && req.status != RequestStatus::CancelRequested {
                     req.status = RequestStatus::Acknowledged;
                 }
             }
             Some(InputType::RecordTaskResult) => {
-                let req_id = s("request_id");
-                let st_str = s("status");
+                let req_id = payload
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "request_id must be a string"))?
+                    .to_string();
+                let st_str = payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "status must be a string"))?
+                    .to_string();
+                let next_status = match st_str.as_str() {
+                    "completed" => RequestStatus::Completed,
+                    "failed" => RequestStatus::Failed,
+                    "cancelled" => RequestStatus::Cancelled,
+                    "expired" => RequestStatus::Expired,
+                    "queued" | "acknowledged" => RequestStatus::Acknowledged,
+                    other => {
+                        return Err(NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            format!("invalid task result status {other:?}; expected completed, failed, cancelled, expired, queued, or acknowledged"),
+                        ));
+                    }
+                };
+                let target_adapter = self
+                    .outbox
+                    .get(&req_id)
+                    .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?
+                    .target_adapter
+                    .clone();
+                self.authorize_issuer(issuer_id, Some(&target_adapter))?;
                 let result_val = payload.get("result").cloned().unwrap_or(Value::Null);
                 let (inst_id, occ_id, already_terminal) = {
-                    let req = self.outbox.get_mut(&req_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
+                    let req = self.outbox.get_mut(&req_id).unwrap();
                     let was_term = req.status.is_terminal();
                     if !was_term {
-                        req.status = match st_str.as_str() {
-                            "completed" => RequestStatus::Completed,
-                            "failed" => RequestStatus::Failed,
-                            "cancelled" => RequestStatus::Cancelled,
-                            "expired" => RequestStatus::Expired,
-                            _ => RequestStatus::Acknowledged,
-                        };
-                        req.result_payload = result_val.clone();
+                        req.status = next_status;
+                        if next_status != RequestStatus::Acknowledged {
+                            req.result_payload = result_val.clone();
+                        }
                     }
                     (req.instance_id.clone(), req.occurrence_id.clone(), was_term)
                 };
@@ -1122,6 +1279,8 @@ impl OmenDomain {
                 if already_terminal {
                     // AT-25: Late result recorded in journal, terminal occurrence unchanged.
                     self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], PUBLIC_POLICY);
+                } else if next_status == RequestStatus::Acknowledged {
+                    // AT-20: Queued/acknowledged status does not resolve the occurrence.
                 } else if occ_id.is_empty() {
                     // A request the domain made for itself (a role's world hold): nothing to resolve, but say how it went.
                     self.emit_event(JournalEventType::HoldResult, &inst_id, None, None, Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], PUBLIC_POLICY);
@@ -1131,11 +1290,28 @@ impl OmenDomain {
             }
             Some(InputType::AcknowledgeDisclosure) => {
                 // AT-30: Audience disclosure recorded ONLY upon host acknowledgment.
-                let req_id = s("request_id");
+                let req_id = payload
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "request_id must be a string"))?
+                    .to_string();
+                let (target_adapter, already_terminal, inst_id, occ_id) = {
+                    let req = self
+                        .outbox
+                        .get(&req_id)
+                        .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
+                    (req.target_adapter.clone(), req.status.is_terminal(), req.instance_id.clone(), req.occurrence_id.clone())
+                };
+                if target_adapter != "disclosure" {
+                    return Err(NexusError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("request {req_id} targets adapter {target_adapter:?}, not \"disclosure\""),
+                    ));
+                }
+                self.authorize_issuer(issuer_id, Some("disclosure"))?;
                 // A request already finished is acknowledged once (spec 16.2; AT-21): a second acknowledgment is a
                 // late result in the journal and records no second disclosure.
-                if let Some(done) = self.outbox.get(&req_id).filter(|r| r.status.is_terminal()) {
-                    let (inst_id, occ_id) = (done.instance_id.clone(), done.occurrence_id.clone());
+                if already_terminal {
                     self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into()), ("status", "completed".into())]), vec![], PUBLIC_POLICY);
                     self.revision += 1;
                     let mut receipt = Receipt::new(command_id, Status::Completed);
@@ -1143,12 +1319,10 @@ impl OmenDomain {
                     self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
                     return Ok(receipt);
                 }
-                let (inst_id, occ_id, audience, content_ref) = {
-                    let req = self.outbox.get_mut(&req_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?;
+                let (audience, content_ref) = {
+                    let req = self.outbox.get_mut(&req_id).unwrap();
                     req.status = RequestStatus::Completed;
                     (
-                        req.instance_id.clone(),
-                        req.occurrence_id.clone(),
                         req.parameters.get("audience_id").and_then(Value::as_str).unwrap_or("audience").to_string(),
                         req.parameters.get("content_ref").and_then(Value::as_str).unwrap_or("").to_string(),
                     )
@@ -3607,6 +3781,11 @@ impl OmenDomain {
                 m.insert("world_provider_id".into(), pid.as_str().into());
             }
         }
+        if let Some(ep) = self.execution_epoch {
+            if let Value::Map(m) = &mut state {
+                m.insert("execution_epoch".into(), (ep as i64).into());
+            }
+        }
         state
     }
 
@@ -3800,6 +3979,11 @@ impl OmenDomain {
             next_id: u64::try_from(req_int(state, "next_id")?).map_err(|_| bad("next_id out of range".into()))?,
             next_event_seq: u64::try_from(req_int(state, "next_event_seq")?).map_err(|_| bad("next_event_seq out of range".into()))?,
             analysis_mode: self.analysis_mode,
+            execution_epoch: match state.get("execution_epoch") {
+                None | Some(Value::Null) => self.cfg.execution_epoch,
+                Some(Value::Int(n)) if *n >= 0 => Some(*n as u64),
+                Some(_) => return Err(bad("field \"execution_epoch\" must be a non-negative integer".into())),
+            },
             decision_point: None,
             event_index: EventIndex::from_pack(&self.content),
             last_epoch_work: EpochWork::default(),
@@ -4217,7 +4401,20 @@ impl nexus::Provider for OmenDomain {
     }
 
     fn submit(&mut self, intent: &nexus::Intent) -> Result<Receipt> {
-        self.submit_input(&intent.operation_id, &intent.action_type, None, intent.parameters.clone())
+        let domain_id = format!("omen:{}", self.cfg.domain_id);
+        let expected_rev = intent
+            .expected_revisions
+            .get(&domain_id)
+            .or_else(|| intent.expected_revisions.get(&self.cfg.domain_id))
+            .map(String::as_str);
+        self.submit_input_internal(
+            &intent.operation_id,
+            &intent.action_type,
+            Some(intent.issuer_id.as_str()),
+            expected_rev,
+            Some(intent.execution_epoch),
+            intent.parameters.clone(),
+        )
     }
 
     fn status(&self, operation_id: &str) -> Result<Receipt> {
