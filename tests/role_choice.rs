@@ -310,3 +310,89 @@ fn a_role_that_requires_a_fact_binds_the_first_who_knows_it_whatever_the_order_o
     assert!(dom.instances[&inst].assertions.values().any(|a| a.proposition == "example:report_shared" && a.active), "active assertion example:report_shared");
     dom.check_invariants().unwrap();
 }
+
+#[test]
+fn om_r01_t4_reused_bindings_revalidate_required_fact_entity_type_and_distinct_from() {
+    use omen::TriBool;
+    let mut g = GraphDef::new("example:reval", 1);
+    let mut r_witness = RoleDef::dynamic("example:witness", "person");
+    r_witness.required_fact = Some("example:saw_crime".into());
+    r_witness.replacement_allowed = false;
+    g.add_role(r_witness);
+
+    let mut r_guard = RoleDef::dynamic("example:guard", "guard");
+    r_guard.mode = RoleMode::Fixed("p:guard".into());
+    r_guard.replacement_allowed = true;
+    g.add_role(r_guard);
+
+    let mut r_other = RoleDef::dynamic("example:other", "person");
+    r_other.mode = RoleMode::Fixed("p:1".into());
+    r_other.distinct_from = vec!["example:witness".into()];
+    g.add_role(r_other);
+
+    let mut step1 = NodeDef::new("example:step1", "arc", NodeKind::Observe);
+    step1.roles = vec!["example:witness".into()];
+    step1.outcomes = vec![OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] }];
+    g.add_node(step1);
+
+    let mut step2 = NodeDef::new("example:step2", "arc", NodeKind::Observe);
+    step2.roles = vec!["example:witness".into()];
+    step2.eligibility = CondExpr::NodeOutcomeIs { node_id: "example:step1".into(), outcome_id: "ok".into() };
+    step2.outcomes = vec![OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] }];
+    g.add_node(step2);
+
+    let mut check_guard = NodeDef::new("example:check_guard", "arc", NodeKind::Observe);
+    check_guard.roles = vec!["example:guard".into()];
+    check_guard.eligibility = CondExpr::TickAtLeast(2);
+    check_guard.outcomes = vec![OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] }];
+    g.add_node(check_guard);
+
+    let mut conflict = NodeDef::new("example:conflict", "arc", NodeKind::Observe);
+    conflict.roles = vec!["example:other".into()];
+    conflict.eligibility = CondExpr::TickAtLeast(2);
+    conflict.outcomes = vec![OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] }];
+    g.add_node(conflict);
+    g.completion_condition = CondExpr::Lit(TriBool::False);
+
+    let mut pack = ContentPack::new("example:reval_pack", "1");
+    pack.add_graph(g);
+    let mut w = ReferenceNarrativeWorld::new("w");
+    w.add_entity("p:1", "person", true);
+    w.add_entity("p:guard", "guard", true);
+    w.add_entity("p:civilian", "person", true);
+    w.set_belief("p:1", "example:saw_crime", true);
+
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), pack, &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("example:reval", BTreeMap::new(), "i1").unwrap();
+    // Tick 1: step1 binds example:witness -> p:1; step2 is blocked until step1 resolves, wait: step1 resolves immediately!
+    // Limit epoch to 1 selection so step2 runs at tick 2 AFTER p:1 loses its required_fact!
+    w.advance_tick(1);
+    dom.process_epoch(&w, 1).unwrap();
+    assert!(dom.instances[&inst].occurrences.values().any(|o| o.node_id == "example:step1"));
+    assert_eq!(dom.instances[&inst].bindings["example:witness"].entities, vec!["p:1".to_string()]);
+
+    // Now p:1 forgets the required fact, and example:guard is replaced with p:civilian (wrong entity_type for guard).
+    w.set_belief("p:1", "example:saw_crime", false);
+    dom.submit_input(
+        "rep:guard",
+        "core:replace_binding",
+        None,
+        Value::map([
+            ("instance_id", inst.as_str().into()),
+            ("role_id", "example:guard".into()),
+            ("entity_id", "p:civilian".into()),
+            ("cause", "bad_swap".into()),
+        ]),
+    )
+    .unwrap();
+    // Make p:guard unavailable so replacement fails instead of rebounding silently to p:guard.
+    w.set_available("p:guard", false);
+
+    w.advance_tick(1);
+    let r = dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(r.occurrences_selected, 0, "no invalid reused or conflicting binding may authorize selection; deferred={:?}", r.deferred);
+    let why = |nid: &str| r.deferred.iter().find(|(_, n, _)| n == nid).map(|(_, _, w)| w.as_str()).unwrap_or("");
+    assert!(why("example:step2").contains("BINDING_UNAVAILABLE"), "lost required_fact on reused binding: {}", why("example:step2"));
+    assert!(why("example:check_guard").contains("BINDING_UNAVAILABLE"), "wrong entity_type on replaced binding: {}", why("example:check_guard"));
+    assert!(why("example:conflict").contains("DISTINCT_FROM"), "distinct_from clash: {}", why("example:conflict"));
+}

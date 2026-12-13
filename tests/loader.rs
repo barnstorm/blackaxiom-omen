@@ -335,3 +335,48 @@ fn a_pack_declares_its_content_schema_version_and_a_version_that_lacks_what_it_u
     }
     assert_eq!(pack_with(r#", "schema_version": "2""#, plain).unwrap_err().code, ErrorCode::InvalidSchema);
 }
+
+#[test]
+fn om_r01_t4_loaded_fixed_context_and_inherited_roles_enforce_required_fact_and_entity_type() {
+    let pack_json = r#"{
+        "pack_id": "t:invalid_cands",
+        "graphs": {
+            "t:g": {
+                "roles": [
+                    {"id": "t:fix", "entity_type": "person", "mode": "fixed", "entity": "p:1", "required_fact": "t:secret"},
+                    {"id": "t:ctx", "entity_type": "person", "mode": "context", "context_key": "who", "required_fact": "t:secret"},
+                    {"id": "t:src", "entity_type": "person", "mode": "fixed", "entity": "p:2"},
+                    {"id": "t:inh_type", "entity_type": "officer", "mode": "inherited", "from_node": "t:seed", "from_role": "t:src"},
+                    {"id": "t:inh_fact", "entity_type": "person", "mode": "inherited", "from_node": "t:seed", "from_role": "t:src", "required_fact": "t:secret"}
+                ],
+                "nodes": [
+                    {"id": "t:seed", "roles": ["t:src"], "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+                    {"id": "t:n_fix", "roles": ["t:fix"], "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+                    {"id": "t:n_ctx", "roles": ["t:ctx"], "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+                    {"id": "t:n_inh_type", "roles": ["t:inh_type"], "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+                    {"id": "t:n_inh_fact", "roles": ["t:inh_fact"], "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}
+                ],
+                "edges": [
+                    {"id": "t:e1", "kind": "requires", "source": "t:seed", "target": "t:n_inh_type", "source_outcome": "ok"},
+                    {"id": "t:e2", "kind": "requires", "source": "t:seed", "target": "t:n_inh_fact", "source_outcome": "ok"}
+                ],
+                "completion_condition": {"op": "lit", "value": "false"}
+            }
+        }
+    }"#;
+    let pack = load::content_pack(&json::parse(pack_json).unwrap()).unwrap();
+    let mut w = ReferenceNarrativeWorld::new("w");
+    w.add_entity("p:1", "person", true);
+    w.add_entity("p:2", "person", true);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), pack, &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::from([("who".into(), "p:1".into())]), "cmd:1").unwrap();
+    let r = dom.process_epoch(&w, 10).unwrap();
+    // Only t:seed may select; all four invalid-candidate nodes must NOT be selected.
+    let selected: Vec<&str> = dom.instances[&inst].occurrences.values().map(|o| o.node_id.as_str()).collect();
+    assert_eq!(selected, vec!["t:seed"], "no invalid candidate may authorize a selection; deferred={:?}", r.deferred);
+    let reason_of = |nid: &str| r.deferred.iter().find(|(_, n, _)| n == nid).map(|(_, _, why)| why.as_str()).unwrap_or("");
+    assert!(reason_of("t:n_fix").contains("REQUIRED_FACT_NOT_KNOWN"), "fixed role reason: {}", reason_of("t:n_fix"));
+    assert!(reason_of("t:n_ctx").contains("REQUIRED_FACT_NOT_KNOWN"), "context role reason: {}", reason_of("t:n_ctx"));
+    assert!(reason_of("t:n_inh_type").contains("wrong entity type"), "inherited type reason: {}", reason_of("t:n_inh_type"));
+    assert!(reason_of("t:n_inh_fact").contains("REQUIRED_FACT_NOT_KNOWN"), "inherited fact reason: {}", reason_of("t:n_inh_fact"));
+}

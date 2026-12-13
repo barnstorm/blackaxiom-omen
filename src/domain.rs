@@ -2959,22 +2959,6 @@ impl OmenDomain {
                 .roles
                 .get(role_id)
                 .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown role {role_id}")))?;
-            // Reuse existing stable instance binding if still valid (spec 11: "A binding shall remain stable within
-            // its scope unless the replacement policy authorizes a change").
-            if let Some(existing) = inst.bindings.get(role_id) {
-                if !existing.entities.is_empty()
-                    && (!rdef.require_available || existing.entities.iter().all(|e| world.entity_available(e) == Some(true)))
-                {
-                    out.insert(role_id.clone(), existing.entities.clone());
-                    continue;
-                }
-                if !existing.entities.is_empty() && !rdef.replacement_allowed {
-                    return Err(NexusError::new(
-                        ErrorCode::PreconditionFailed,
-                        format!("role {role_id} is bound to {} and forbids replacement; the binding no longer holds", existing.entities.join("+")),
-                    ));
-                }
-            }
             // Distinctness (spec 11.1 step 5) holds both ways: the entities of every role this role must differ from,
             // or that must differ from it, as bound for this node or, if not yet, for the instance.
             let forbidden: BTreeSet<String> = graph
@@ -2991,23 +2975,62 @@ impl OmenDomain {
                     None => Ok(ents),
                 }
             };
-            // A fixed or context role names its entity; it binds only one of the role's type (spec 11, 11.1 step 4),
-            // checked after its availability (an entity the world does not hold is reported unavailable).
+            // A fixed, context, or inherited role checks entity type, required fact, availability, cardinality, and distinctness (spec 11, 11.1 step 4).
             let typed = |kind: &str, ent: &str| -> Result<()> {
                 match wrong_entity_type(world, rdef, ent) {
                     Some(why) => Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{kind} role {role_id} entity {ent} {why}"))),
                     None => Ok(()),
                 }
             };
+            let has_fact = |kind: &str, ent: &str| -> Result<()> {
+                if let Some(fact) = &rdef.required_fact {
+                    if world.observer_knows(ent, fact) != Some(true) {
+                        return Err(NexusError::new(
+                            ErrorCode::PreconditionFailed,
+                            format!("{}: {kind} role {role_id} entity {ent} does not know required fact {fact}", reason::REQUIRED_FACT_NOT_KNOWN),
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            // Reuse existing stable instance binding ONLY if it still satisfies cardinality, availability, entity_type,
+            // required_fact, and distinct_from (spec 11: "A binding shall remain stable within its scope unless the
+            // replacement policy authorizes a change").
+            if let Some(existing) = inst.bindings.get(role_id) {
+                let valid_existing = !existing.entities.is_empty()
+                    && existing.entities.len() >= rdef.min_cardinality
+                    && existing.entities.len() <= rdef.max_cardinality
+                    && (!rdef.require_available || existing.entities.iter().all(|e| world.entity_available(e) == Some(true)))
+                    && existing.entities.iter().all(|e| wrong_entity_type(world, rdef, e).is_none())
+                    && rdef.required_fact.as_deref().map_or(true, |fact| existing.entities.iter().all(|e| world.observer_knows(e, fact) == Some(true)))
+                    && existing.entities.iter().all(|e| !forbidden.contains(e));
+                if valid_existing {
+                    out.insert(role_id.clone(), existing.entities.clone());
+                    continue;
+                }
+                if !existing.entities.is_empty() && !rdef.replacement_allowed {
+                    return Err(NexusError::new(
+                        ErrorCode::PreconditionFailed,
+                        format!("role {role_id} is bound to {} and forbids replacement; the binding no longer holds", existing.entities.join("+")),
+                    ));
+                }
+            }
             let assigned = match &rdef.mode {
                 RoleMode::Fixed(ent) => {
+                    if rdef.min_cardinality > 1 || rdef.max_cardinality < 1 {
+                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("fixed role {role_id} cardinality {}..={} cannot bind one entity", rdef.min_cardinality, rdef.max_cardinality)));
+                    }
                     if rdef.require_available && world.entity_available(ent) != Some(true) {
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("fixed role {role_id} entity {ent} unavailable")));
                     }
                     typed("fixed", ent)?;
+                    has_fact("fixed", ent)?;
                     not_forbidden(vec![ent.clone()])?
                 }
                 RoleMode::Context(key) => {
+                    if rdef.min_cardinality > 1 || rdef.max_cardinality < 1 {
+                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("context role {role_id} cardinality {}..={} cannot bind one entity", rdef.min_cardinality, rdef.max_cardinality)));
+                    }
                     let ent = inst
                         .context
                         .get(key)
@@ -3017,6 +3040,7 @@ impl OmenDomain {
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("context role {role_id} entity {ent} unavailable")));
                     }
                     typed("context", ent)?;
+                    has_fact("context", ent)?;
                     not_forbidden(vec![ent.to_string()])?
                 }
                 RoleMode::Inherited { from_node, role_id: src_role } => {
@@ -3030,10 +3054,20 @@ impl OmenDomain {
                         .and_then(|o| o.bindings.get(src_role))
                         .cloned()
                         .ok_or_else(|| NexusError::new(ErrorCode::PreconditionFailed, format!("no prior binding for {from_node}.{src_role}")))?;
+                    if prev.len() < rdef.min_cardinality || prev.len() > rdef.max_cardinality {
+                        return Err(NexusError::new(
+                            ErrorCode::PreconditionFailed,
+                            format!("inherited role {role_id} cardinality {}..={} rejects {} inherited entities", rdef.min_cardinality, rdef.max_cardinality, prev.len()),
+                        ));
+                    }
                     if rdef.require_available {
                         if let Some(e) = prev.iter().find(|e| world.entity_available(e) != Some(true)) {
                             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("inherited role {role_id} entity {e} unavailable")));
                         }
+                    }
+                    for e in &prev {
+                        typed("inherited", e)?;
+                        has_fact("inherited", e)?;
                     }
                     not_forbidden(prev)?
                 }

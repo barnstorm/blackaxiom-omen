@@ -102,7 +102,12 @@ impl GraphSubscriptions {
             let mut volatile = n.repeat.cooldown_ticks > 0;
             volatile |= s.scan(&n.eligibility, &LeafTarget::Node(nid.clone()));
             for role_id in &n.roles {
-                volatile |= g.roles.get(role_id).map_or(false, |r| matches!(r.mode, RoleMode::Dynamic | RoleMode::Collective) || r.require_available);
+                volatile |= g.roles.get(role_id).map_or(false, |r| {
+                    matches!(r.mode, RoleMode::Dynamic | RoleMode::Collective)
+                        || r.require_available
+                        || r.required_fact.is_some()
+                        || !r.entity_type.is_empty()
+                });
             }
             if let Some(invalidation) = &n.invalidation {
                 s.scan(&invalidation.when, &LeafTarget::StateOnly);

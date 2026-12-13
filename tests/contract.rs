@@ -641,3 +641,127 @@ fn pending_requests_carry_spec_16_binding_references_schema_version_and_expected
         ]))
     );
 }
+
+#[test]
+fn om_r03_t2_indexed_and_reference_processing_match_through_provider_view_and_narrative_runner() {
+    use omen::provider::ReferenceNarrativeWorld;
+    use std::collections::BTreeMap;
+    struct RefProv {
+        w: ReferenceNarrativeWorld,
+    }
+    impl Provider for RefProv {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new(self.w.world_id(), "ref", "1");
+            d.capabilities = self.w.capabilities();
+            d
+        }
+        fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+            Ok(Frontier { revision: Revision(format!("r{}", self.w.revision())), cursor: self.w.cursor(), tick: self.w.tick() })
+        }
+        fn query_at(&self, _f: Option<&Frontier>, q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+            let items = match SharedQuery::try_from_value(q)? {
+                Some(SharedQuery::EntitiesOfType { entity_type }) => {
+                    self.w.entities_of_type(&entity_type).into_iter().map(|id| Value::map([("id", s(&id))])).collect()
+                }
+                Some(SharedQuery::EntityAvailable { entity_id }) => {
+                    self.w.entity_available(&entity_id).map(|a| Value::map([("available", a.into())])).into_iter().collect()
+                }
+                Some(SharedQuery::ObserverKnows { observer_id, predicate }) => {
+                    self.w.observer_knows(&observer_id, &predicate).map(|k| Value::map([("knows", k.into())])).into_iter().collect()
+                }
+                _ => vec![],
+            };
+            Ok(ProjectionPage { frontier: self.get_frontier("world")?, items })
+        }
+        fn read_events(&self, _scope: &str, after: Cursor, through: Option<Cursor>, _f: &nexus::EventFilter, _o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+            let mut evs: Vec<Event> = self.w.events_since(after).into_iter().filter(|e| through.map_or(true, |t| e.sequence <= t)).collect();
+            evs.truncate(limit);
+            let next_cursor = evs.last().map_or(after, |e| e.sequence);
+            Ok(nexus::provider::EventPage { events: evs, next_cursor, frontier: self.get_frontier("world")? })
+        }
+        fn submit(&mut self, _i: &Intent) -> Result<nexus::Receipt> {
+            Err(nexus::NexusError::new(nexus::ErrorCode::Unsupported, "read-only"))
+        }
+        fn status(&self, _id: &str) -> Result<nexus::Receipt> {
+            Err(nexus::NexusError::new(nexus::ErrorCode::UnknownReference, "none"))
+        }
+    }
+
+    let mut g = GraphDef::new("example:pv_equiv", 1);
+    let mut fixed = RoleDef::dynamic("example:envoy", "envoy");
+    fixed.mode = omen::RoleMode::Fixed("p:envoy".into());
+    fixed.require_available = false;
+    fixed.required_fact = Some("example:codeword".into());
+    g.add_role(fixed);
+
+    let mut ctx = RoleDef::dynamic("example:target", "person");
+    ctx.mode = omen::RoleMode::Context("subject".into());
+    ctx.require_available = false;
+    g.add_role(ctx);
+
+    let mut n1 = NodeDef::new("example:deliver", "arc", NodeKind::Observe);
+    n1.roles = vec!["example:envoy".into(), "example:target".into()];
+    n1.eligibility = CondExpr::EventMatched {
+        event_type: "example:dispatch".into(),
+        scope: omen::EventScope::Role,
+        role_id: Some("example:target".into()),
+        payload_equals: BTreeMap::from([("urgent".into(), Value::Bool(true))]),
+        consume: Some("example:deliver_scope".into()),
+    };
+    n1.repeat = omen::RepeatPolicy { max_count: 3, ..Default::default() };
+    n1.outcomes = vec![OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] }];
+    g.add_node(n1);
+    g.completion_condition = CondExpr::Lit(TriBool::False);
+
+    let mut pack = ContentPack::new("example:pv_pack", "1");
+    pack.add_graph(g);
+
+    let mut wp = RefProv { w: ReferenceNarrativeWorld::new("w:pv") };
+    wp.w.add_entity("p:target", "person", true);
+    let make = |indexed: bool| {
+        let mut cfg = DomainConfig::new("dom:pv", "w:pv", 1);
+        cfg.indexed_routing = indexed;
+        let mut d = OmenDomain::create_domain(cfg, pack.clone(), &wp.w.capabilities()).unwrap();
+        d.instantiate_graph("example:pv_equiv", BTreeMap::from([("subject".into(), s("p:target"))]), "cmd:start").unwrap();
+        d
+    };
+    let mut indexed = make(true);
+    let mut reference = make(false);
+    let obs = Observer::unrestricted("omen");
+
+    // Tick 1: dispatch event arrives, but p:envoy does not exist and lacks codeword.
+    wp.w.advance_tick(1);
+    wp.w.emit_event_with("example:dispatch", None, vec!["p:target".into()], Value::map([("urgent", true.into())]));
+    let r_i = NarrativeRunner::run_epoch(&mut indexed, &wp, &obs, 10).unwrap();
+    let r_f = NarrativeRunner::run_epoch(&mut reference, &wp, &obs, 10).unwrap();
+    assert_eq!(r_i, r_f);
+    assert_eq!(indexed.state_hash(), reference.state_hash());
+    assert_eq!(r_f.get("occurrences_selected"), Some(&Value::Int(0)));
+
+    // Tick 2: p:envoy added with no event and still lacks codeword -> still 0 selections on both.
+    wp.w.advance_tick(1);
+    wp.w.add_entity("p:envoy", "envoy", false);
+    let r_i = NarrativeRunner::run_epoch(&mut indexed, &wp, &obs, 10).unwrap();
+    let r_f = NarrativeRunner::run_epoch(&mut reference, &wp, &obs, 10).unwrap();
+    assert_eq!(r_i, r_f);
+    assert_eq!(indexed.state_hash(), reference.state_hash());
+    assert_eq!(r_f.get("occurrences_selected"), Some(&Value::Int(0)));
+
+    // Tick 3: codeword belief granted with NO event -> BOTH indexed and full scan select example:deliver and consume the event once!
+    wp.w.advance_tick(1);
+    wp.w.set_belief("p:envoy", "example:codeword", true);
+    let r_i = NarrativeRunner::run_epoch(&mut indexed, &wp, &obs, 10).unwrap();
+    let r_f = NarrativeRunner::run_epoch(&mut reference, &wp, &obs, 10).unwrap();
+    assert_eq!(r_i, r_f);
+    assert_eq!(indexed.state_hash(), reference.state_hash());
+    assert_eq!(indexed.journal, reference.journal);
+    assert_eq!(r_f.get("occurrences_selected"), Some(&Value::Int(1)));
+
+    // Tick 4: consumed event is NOT re-consumed on either path.
+    wp.w.advance_tick(1);
+    let r_i = NarrativeRunner::run_epoch(&mut indexed, &wp, &obs, 10).unwrap();
+    let r_f = NarrativeRunner::run_epoch(&mut reference, &wp, &obs, 10).unwrap();
+    assert_eq!(r_i, r_f);
+    assert_eq!(indexed.state_hash(), reference.state_hash());
+    assert_eq!(r_f.get("occurrences_selected"), Some(&Value::Int(0)));
+}

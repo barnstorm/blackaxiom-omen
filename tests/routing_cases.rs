@@ -506,3 +506,37 @@ fn a_spent_budget_leaves_the_other_candidates_for_the_next_epochs_with_no_event(
     }
     assert_eq!(p.tick_under(1), vec![], "tick 4: all three have acted");
 }
+
+#[test]
+fn om_r03_t2_non_dynamic_roles_with_require_available_false_stay_equivalent_when_world_adds_entity_or_fact() {
+    let mut g = graph("example:g", vec![]);
+    let mut fixed = RoleDef::dynamic("example:fixed_late", "envoy");
+    fixed.mode = RoleMode::Fixed("envoy:1".into());
+    fixed.require_available = false;
+    g.add_role(fixed);
+
+    let mut ctx = RoleDef::dynamic("example:ctx_fact", "person");
+    ctx.mode = RoleMode::Context("subject".into());
+    ctx.require_available = false;
+    ctx.required_fact = Some("example:clue".into());
+    g.add_role(ctx);
+
+    let mut n_fixed = node("example:wait_envoy", NodeKind::Observe, CondExpr::Lit(TriBool::True));
+    n_fixed.roles = vec!["example:fixed_late".into()];
+    g.add_node(n_fixed);
+
+    let mut n_ctx = node("example:wait_clue", NodeKind::Observe, CondExpr::Lit(TriBool::True));
+    n_ctx.roles = vec!["example:ctx_fact".into()];
+    g.add_node(n_ctx);
+
+    let mut p = Pair::new(vec![g]);
+    p.start("example:g", "person:a");
+    // Tick 1: envoy:1 does not exist yet and person:a lacks example:clue -> neither selected on indexed or full scan.
+    assert_eq!(p.tick(), names(&[]), "tick 1: neither role valid yet");
+    // Tick 2: world adds envoy:1 (unavailable, since require_available is false!) with NO event.
+    p.world.add_entity("envoy:1", "envoy", false);
+    assert_eq!(p.tick(), names(&["example:wait_envoy"]), "tick 2: indexed and full scan both see envoy:1 added");
+    // Tick 3: world grants example:clue to person:a with NO event.
+    p.world.set_belief("person:a", "example:clue", true);
+    assert_eq!(p.tick(), names(&["example:wait_clue"]), "tick 3: indexed and full scan both see required_fact satisfied");
+}
