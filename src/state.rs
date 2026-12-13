@@ -427,6 +427,8 @@ pub struct GraphInstance {
     /// event trigger, store the event ID and consumption scope"; AT-07).
     pub consumed_events: BTreeMap<String, BTreeSet<String>>,
     pub terminal_outcome: Option<String>,
+    /// The outcome groups no permitted resolution is left for, recorded once each as `MILESTONE_BLOCKED` (spec 13).
+    pub blocked_milestones: BTreeSet<String>,
     /// Node id -> the tick from which the node has been a candidate without being selected (spec 15.1
     /// `age_adjustment`): set when the scheduler first finds it a candidate, kept while it is deferred, removed when
     /// it is selected or is no longer a candidate. Logical ticks only, so repeated epochs at one tick do not age it
@@ -448,6 +450,7 @@ impl GraphInstance {
         Value::map([
             ("status", self.status.as_str().into()),
             ("bindings", Value::Map(self.bindings.iter().map(|(r, b)| (r.clone(), strs(b.entities.iter().cloned()))).collect())),
+            ("blocked_milestones", strs(self.blocked_milestones.iter().cloned())),
             ("gates", strs(self.active_gates.iter().cloned())),
             ("assertions", Value::List(assertions.into_iter().map(|(p, v)| Value::List(vec![p.into(), v.into()])).collect())),
             ("obligations", Value::List(obligations)),
@@ -487,6 +490,7 @@ impl GraphInstance {
             node_suspensions: BTreeMap::new(),
             consumed_events: BTreeMap::new(),
             terminal_outcome: None,
+            blocked_milestones: BTreeSet::new(),
             eligible_since: BTreeMap::new(),
         }
     }
@@ -922,6 +926,12 @@ impl GraphInstance {
                 m.insert("eligible_since".into(), ints(&self.eligible_since));
             }
         }
+        // Likewise only once an outcome group has been found blocked.
+        if !self.blocked_milestones.is_empty() {
+            if let Value::Map(m) = &mut val {
+                m.insert("blocked_milestones".into(), strs(self.blocked_milestones.iter().cloned()));
+            }
+        }
         // Likewise only when an event has been consumed.
         if !self.consumed_events.is_empty() {
             if let Value::Map(m) = &mut val {
@@ -1007,6 +1017,10 @@ impl GraphInstance {
                 Some(_) => return Err(bad("field \"consumed_events\" must be a map")),
             },
             terminal_outcome: opt_str(v, "terminal_outcome")?,
+            blocked_milestones: match v.get("blocked_milestones") {
+                None => BTreeSet::new(),
+                Some(x) => str_set(x)?,
+            },
             eligible_since: match v.get("eligible_since") {
                 None => BTreeMap::new(),
                 Some(x) => ints_back(x)?,

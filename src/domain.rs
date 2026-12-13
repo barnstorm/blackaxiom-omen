@@ -1932,6 +1932,34 @@ impl OmenDomain {
                 self.event_index.touch(&inst_id);
                 self.emit_event(JournalEventType::ObligationDisposed, &inst_id, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disp.as_str().into())]), vec![], PUBLIC_POLICY);
             }
+            Some(t @ (InputType::SuspendObligation | InputType::ResumeObligation)) => {
+                // Spec 17: obligation states `open` and `suspended`. A suspended obligation is still unresolved (a graph
+                // does not complete while it is), and its deadline and escalations wait: they are read for open
+                // obligations only, so a deadline that passed while it was suspended is read in the first epoch after it
+                // is resumed.
+                let suspending = t == InputType::SuspendObligation;
+                let inst_id = s("instance_id");
+                let ob_def = s("obligation_def_id");
+                let (from, to, event) = if suspending {
+                    (ObligationStatus::Open, ObligationStatus::Suspended, JournalEventType::ObligationSuspended)
+                } else {
+                    (ObligationStatus::Suspended, ObligationStatus::Open, JournalEventType::ObligationResumed)
+                };
+                let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                if inst.status.is_terminal() {
+                    return Err(NexusError::new(ErrorCode::InvalidTransition, format!("instance {inst_id} has ended")));
+                }
+                let ob = inst
+                    .obligations
+                    .values_mut()
+                    .filter(|o| o.definition_id == ob_def && o.status == from)
+                    .min_by_key(|o| (o.created_tick, id_number(&o.obligation_id)))
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidTransition, format!("instance {inst_id} has no {} obligation {ob_def}", from.as_str())))?;
+                ob.status = to;
+                let ob_id = ob.obligation_id.clone();
+                self.event_index.touch(&inst_id);
+                self.emit_event(event, &inst_id, None, None, Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
+            }
             Some(InputType::SuspendInstance) => {
                 let inst_id = s("instance_id");
                 let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
@@ -3652,6 +3680,11 @@ impl OmenDomain {
         // With the index, of the instances something happened to and of those whose completion the world or the
         // clock decides; without, of every running instance.
         for iid in self.event_index.take_completions(&self.instances, indexed) {
+            // Spec 13: a required outcome group nothing can resolve any more is recorded as `MILESTONE_BLOCKED`.
+            self.evaluate_milestones(&iid)?;
+            if self.instances[&iid].status != InstanceStatus::Running {
+                continue;
+            }
             let resolves = {
                 let inst = &self.instances[&iid];
                 let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
@@ -3659,15 +3692,8 @@ impl OmenDomain {
                 !has_open_required
                     && !inst.occurrences.is_empty()
                     && evaluate_cond(&graph.completion_condition, world, inst, &BTreeMap::new(), None).value == TriBool::True
-                    // Check outcome groups if configured
-                    && graph.outcome_groups.iter().all(|grp| {
-                        let count = inst
-                            .occurrences
-                            .values()
-                            .filter(|o| o.outcome_id.as_ref().map_or(false, |oid| grp.member_outcomes.iter().any(|(mn, mo)| mn == &o.node_id && mo == oid)))
-                            .count();
-                        count >= grp.min_count && count <= grp.max_count
-                    })
+                    // The required outcome groups (spec 7.1): each has the outcomes its scope counts within its bounds.
+                    && graph.outcome_groups.iter().all(|grp| self.group_satisfied(graph, inst, grp))
             };
             if resolves {
                 let graph_id = self.instances[&iid].graph_id.clone();
@@ -3704,6 +3730,131 @@ impl OmenDomain {
             deferred,
             continuation: self.continuation().map(str::to_string),
         })
+    }
+
+    /// How many occurrences have ended with one of an outcome group's member outcomes, by the group's resolution
+    /// scope (spec 7.1): the instance's own (`None`), the instance's in each arc a member node belongs to (`Some(arc)`),
+    /// or those of every instance of the graph (`None`).
+    fn group_counts(&self, graph: &GraphDef, inst: &GraphInstance, grp: &crate::schema::OutcomeGroupDef) -> Vec<(Option<String>, usize)> {
+        use crate::schema::ResolutionScope;
+        let member = |o: &Occurrence| o.outcome_id.as_ref().map_or(false, |oid| grp.member_outcomes.iter().any(|(mn, mo)| *mn == o.node_id && mo == oid));
+        match grp.resolution_scope {
+            ResolutionScope::Instance => vec![(None, inst.occurrences.values().filter(|o| member(o)).count())],
+            ResolutionScope::Graph => vec![(None, self.instances.values().filter(|i| i.graph_id == inst.graph_id).flat_map(|i| i.occurrences.values()).filter(|o| member(o)).count())],
+            ResolutionScope::Arc => {
+                let arcs: BTreeSet<&str> = grp.member_outcomes.iter().filter_map(|(n, _)| graph.nodes.get(n).map(|nd| nd.arc_id.as_str())).collect();
+                arcs.into_iter()
+                    .map(|arc| (Some(arc.to_string()), inst.occurrences.values().filter(|o| member(o) && graph.nodes.get(&o.node_id).map_or(false, |n| n.arc_id == arc)).count()))
+                    .collect()
+            }
+        }
+    }
+
+    /// Whether an outcome group's counts are all within its minimum and maximum: what the graph needs of it to reach
+    /// `resolved` (spec 7.1).
+    fn group_satisfied(&self, graph: &GraphDef, inst: &GraphInstance, grp: &crate::schema::OutcomeGroupDef) -> bool {
+        self.group_counts(graph, inst, grp).iter().all(|(_, n)| *n >= grp.min_count && *n <= grp.max_count)
+    }
+
+    /// Whether some member of a group can still end with an outcome of the group (in `arc`, for an arc scope): a
+    /// member node has an occurrence in flight, or its repeat policy allows another one (a limit counted per binding
+    /// always may, for a new entity). What cannot be known, the world's conditions, is not counted against it: a
+    /// member that is only waiting for its conditions is a permitted resolution still available.
+    fn group_can_still_resolve(graph: &GraphDef, inst: &GraphInstance, grp: &crate::schema::OutcomeGroupDef, arc: Option<&str>) -> bool {
+        use crate::schema::ResolutionScope;
+        if grp.resolution_scope == ResolutionScope::Graph {
+            // Another instance of the graph can always be started.
+            return true;
+        }
+        grp.member_outcomes.iter().filter(|(nid, _)| arc.map_or(true, |a| graph.nodes.get(nid).map_or(false, |n| n.arc_id == a))).any(|(nid, _)| {
+            let Some(node) = graph.nodes.get(nid) else { return false };
+            if inst.occurrences.values().any(|o| o.node_id == *nid && !o.status.is_terminal()) {
+                return true;
+            }
+            match &node.repeat.scope {
+                RepeatScope::Binding { .. } => true,
+                RepeatScope::Instance => {
+                    let counts = if node.repeat.count_on_select { &inst.repeat_selected_counts } else { &inst.repeat_terminal_counts };
+                    counts.get(nid).copied().unwrap_or(0) < node.repeat.max_count
+                }
+            }
+        })
+    }
+
+    /// Spec 13: "A required milestone shall define acceptable resolutions, a deadline or evaluation boundary, and a
+    /// fallback policy. If no permitted resolution is available, record `MILESTONE_BLOCKED`. Do not manufacture a world
+    /// event." An outcome group is the milestone: its members are the acceptable resolutions, each epoch's look at a
+    /// running instance is the evaluation boundary. A group is blocked, once, when it has more outcomes than its
+    /// maximum (they cannot be taken back) or fewer than its minimum and no member can still end with one. The block is
+    /// recorded in the journal and the instance, then the group's fallback applies: nothing more, a gate set so
+    /// authored fallback nodes can take over, or the instance failed.
+    fn evaluate_milestones(&mut self, iid: &str) -> Result<()> {
+        let blocked: Vec<(crate::schema::OutcomeGroupDef, Option<String>, usize)> = {
+            let inst = &self.instances[iid];
+            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { return Ok(()) };
+            let mut blocked = Vec::new();
+            for grp in graph.outcome_groups.iter().filter(|g| !inst.blocked_milestones.contains(&g.id)) {
+                let violation = self.group_counts(graph, inst, grp).into_iter().find(|(arc, n)| *n > grp.max_count || (*n < grp.min_count && !Self::group_can_still_resolve(graph, inst, grp, arc.as_deref())));
+                if let Some((arc, n)) = violation {
+                    blocked.push((grp.clone(), arc, n));
+                }
+            }
+            blocked
+        };
+        for (grp, arc, count) in blocked {
+            if self.instances[iid].status != InstanceStatus::Running {
+                break;
+            }
+            self.instances.get_mut(iid).unwrap().blocked_milestones.insert(grp.id.clone());
+            self.event_index.touch(iid);
+            self.revision += 1;
+            let payload = Value::map([
+                ("group_id", grp.id.as_str().into()),
+                ("code", "MILESTONE_BLOCKED".into()),
+                ("count", (count as i64).into()),
+                ("min_count", (grp.min_count as i64).into()),
+                ("max_count", (grp.max_count as i64).into()),
+                ("arc_id", arc.as_deref().map_or(Value::Null, Value::from)),
+                ("fallback", grp.fallback.as_str().into()),
+            ]);
+            let event = self.emit_event(JournalEventType::GraphMilestoneBlocked, iid, None, None, payload, vec![], PUBLIC_POLICY);
+            match &grp.fallback {
+                crate::schema::MilestoneFallback::Record => {}
+                crate::schema::MilestoneFallback::SetGate { gate_id } => {
+                    self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
+                }
+                crate::schema::MilestoneFallback::Fail => self.fail_instance(iid, &format!("MILESTONE_BLOCKED: {}", grp.id), &event),
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends an instance as `failed` (spec 7.2) because a required milestone cannot be met: what it has in flight is
+    /// invalidated (the condition it needed became impossible, spec 12) with its requests asked to cancel, and the
+    /// holds and reservations it has are released.
+    fn fail_instance(&mut self, iid: &str, reason: &str, cause: &str) {
+        let (graph_id, open) = {
+            let inst = self.instances.get_mut(iid).unwrap();
+            inst.status = InstanceStatus::Failed;
+            let mut open = Vec::new();
+            for o in inst.occurrences.values_mut().filter(|o| !o.status.is_terminal()) {
+                o.status = OccurrenceStatus::Invalidated;
+                open.push((o.occurrence_id.clone(), o.node_id.clone(), o.visibility_policy.clone(), o.exclusion_keys.clone(), o.request_ids.clone()));
+            }
+            (inst.graph_id.clone(), open)
+        };
+        for (oid, nid, vis, keys, requests) in open {
+            self.end_occurrence_holdings(&oid, &keys, &requests, RequestStatus::CancelRequested);
+            let payload = Value::map([("occurrence_id", oid.as_str().into()), ("condition", Value::List(vec![])), ("edge_id", Value::Null)]);
+            self.emit_event(JournalEventType::NodeInvalidated, iid, Some(&nid), Some(&oid), payload, vec![cause.to_string()], &vis);
+        }
+        let held: Vec<(String, String)> = self.holds.values().filter(|(i, _, _)| i == iid).map(|(_, r, e)| (r.clone(), e.clone())).collect();
+        for (r, e) in held {
+            self.release_hold(iid, &r, &e);
+        }
+        self.event_index.drop_instance(&self.content, &self.instances[iid]);
+        self.revision += 1;
+        self.emit_event(JournalEventType::GraphFailed, iid, None, None, Value::map([("graph_id", graph_id.as_str().into()), ("reason", reason.into())]), vec![cause.to_string()], PUBLIC_POLICY);
     }
 
     /// The first narrative budget that has too little left for an occurrence of `node` in `instance_id` at the
@@ -5906,7 +6057,8 @@ impl OmenDomain {
         let mut terminal_records: BTreeMap<&str, usize> = BTreeMap::new();
         for e in &self.journal {
             let key = match e.event_type.as_str() {
-                "graph.instantiated" | "graph.resolved" | "graph.cancelled" => Some(e.instance_id.clone()),
+                "graph.instantiated" | "graph.resolved" | "graph.cancelled" | "graph.failed" => Some(e.instance_id.clone()),
+                "graph.milestone_blocked" => named(e, "group_id").map(|g| format!("{}|{g}", e.instance_id)),
                 "node.selected" => e.occurrence_id.clone(),
                 "node.resolved" | "node.expired" | "node.invalidated" | "node.failed" | "node.cancelled" => {
                     if let Some(o) = e.occurrence_id.as_deref() {
@@ -5914,7 +6066,7 @@ impl OmenDomain {
                     }
                     e.occurrence_id.clone()
                 }
-                "obligation.opened" | "obligation.disposed" => named(e, "obligation_id"),
+                "obligation.opened" | "obligation.disposed" | "obligation.suspended" => named(e, "obligation_id"),
                 "assertion.established" | "assertion.reinterpreted" => named(e, "assertion_id"),
                 "disclosure.acknowledged" => named(e, "disclosure_id"),
                 _ => None,
@@ -6163,8 +6315,12 @@ impl OmenDomain {
             if !recorded("graph.instantiated", iid)
                 || (inst.status == InstanceStatus::Resolved && !recorded("graph.resolved", iid))
                 || (inst.status == InstanceStatus::Cancelled && !recorded("graph.cancelled", iid))
+                || (inst.status == InstanceStatus::Failed && !recorded("graph.failed", iid))
             {
                 return broken(8, format!("instance {iid} is {} with no record of the command or epoch that made it so", inst.status.as_str()));
+            }
+            if let Some(group) = inst.blocked_milestones.iter().find(|g| !recorded("graph.milestone_blocked", &format!("{iid}|{g}"))) {
+                return broken(8, format!("instance {iid} has outcome group {group} blocked with no record of MILESTONE_BLOCKED"));
             }
             for o in inst.occurrences.values() {
                 let id = &o.occurrence_id;
@@ -6178,7 +6334,7 @@ impl OmenDomain {
             }
             for ob in inst.obligations.values() {
                 let id = &ob.obligation_id;
-                if !recorded("obligation.opened", id) || (ob.status.is_terminal() && !recorded("obligation.disposed", id)) {
+                if !recorded("obligation.opened", id) || (ob.status.is_terminal() && !recorded("obligation.disposed", id)) || (ob.status == ObligationStatus::Suspended && !recorded("obligation.suspended", id)) {
                     return broken(8, format!("obligation {id} is {} with no record of the effect or command that made it so", ob.status.as_str()));
                 }
             }

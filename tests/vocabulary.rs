@@ -112,7 +112,9 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "core:record_task_result",
             "core:replace_binding",
             "core:resume_instance",
+            "core:resume_obligation",
             "core:suspend_instance",
+            "core:suspend_obligation",
         ]
     );
     // The types of event in the narrative journal.
@@ -129,7 +131,9 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "epoch.restarted",
             "epoch.resumed",
             "graph.cancelled",
+            "graph.failed",
             "graph.instantiated",
+            "graph.milestone_blocked",
             "graph.resolved",
             "hold.result",
             "node.cancelled",
@@ -144,6 +148,8 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "obligation.disposed",
             "obligation.escalated",
             "obligation.opened",
+            "obligation.resumed",
+            "obligation.suspended",
             "outcome.ambiguous",
             "request.late_result",
             "request.retried",
@@ -154,7 +160,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     // `public` is owned by NEXUS, so OMEN declares no observer policies of its own.
     assert!(of(SymbolKind::ObserverPolicy).is_empty());
     // OMEN defines no entity type, fact, relationship or resource: those belong to whoever fills the world slot.
-    assert_eq!(v.len(), 12 + 30);
+    assert_eq!(v.len(), 14 + 34);
 
     // An action says what it takes; an event says what it carries.
     let field_names = |k: SymbolKind, id: &str, list: &str| -> Vec<String> {
@@ -165,6 +171,11 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     assert_eq!(field_names(SymbolKind::Action, "core:replace_binding", "parameters"), ["instance_id", "role_id", "entity_id", "cause"]);
     assert_eq!(field_names(SymbolKind::Action, "core:instantiate_graph", "parameters"), ["graph_id", "context"]);
     assert_eq!(field_names(SymbolKind::Action, "core:disclose", "parameters"), ["audience_id", "content_ref", "data"]);
+    assert_eq!(field_names(SymbolKind::Action, "core:suspend_obligation", "parameters"), ["instance_id", "obligation_def_id"]);
+    assert_eq!(field_names(SymbolKind::Action, "core:resume_obligation", "parameters"), ["instance_id", "obligation_def_id"]);
+    assert_eq!(field_names(SymbolKind::Event, "graph.milestone_blocked", "fields"), ["group_id", "code", "count", "min_count", "max_count", "arc_id", "fallback"]);
+    assert_eq!(field_names(SymbolKind::Event, "graph.failed", "fields"), ["graph_id", "reason"]);
+    assert_eq!(field_names(SymbolKind::Event, "obligation.suspended", "fields"), ["obligation_id"]);
     assert_eq!(field_names(SymbolKind::Event, "role.hold_requested", "fields"), ["role", "entity", "hold"]);
     assert_eq!(field_names(SymbolKind::Event, "node.selected", "fields"), ["score"]);
     assert_eq!(field_names(SymbolKind::Event, "epoch.resumed", "fields"), ["token"]);
@@ -197,7 +208,7 @@ fn the_built_in_actions_are_the_inputs_the_domain_accepts() {
     let mut catalog: Vec<&str> = InputType::ALL.iter().map(|t| t.as_str()).collect();
     catalog.sort();
     assert_eq!(inputs, catalog);
-    assert_eq!(inputs.len(), 11);
+    assert_eq!(inputs.len(), 13);
 
     let world = ReferenceNarrativeWorld::new("w");
     let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), ContentPack::new("example:empty", "1"), &world.capabilities()).unwrap();

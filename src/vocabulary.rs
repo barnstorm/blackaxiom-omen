@@ -44,6 +44,10 @@ pub enum InputType {
     RecordTaskResult,
     AcknowledgeDisclosure,
     DisposeObligation,
+    /// Holds an open obligation (specification 17: obligation state `suspended`).
+    SuspendObligation,
+    /// Takes an obligation out of suspension.
+    ResumeObligation,
     SuspendInstance,
     ResumeInstance,
     CancelInstance,
@@ -54,12 +58,14 @@ pub enum InputType {
 }
 
 impl InputType {
-    pub const ALL: [InputType; 11] = [
+    pub const ALL: [InputType; 13] = [
         InputType::RecordRequestDispatched,
         InputType::RecordRequestAck,
         InputType::RecordTaskResult,
         InputType::AcknowledgeDisclosure,
         InputType::DisposeObligation,
+        InputType::SuspendObligation,
+        InputType::ResumeObligation,
         InputType::SuspendInstance,
         InputType::ResumeInstance,
         InputType::CancelInstance,
@@ -75,6 +81,8 @@ impl InputType {
             InputType::RecordTaskResult => "core:record_task_result",
             InputType::AcknowledgeDisclosure => "core:acknowledge_disclosure",
             InputType::DisposeObligation => "core:dispose_obligation",
+            InputType::SuspendObligation => "core:suspend_obligation",
+            InputType::ResumeObligation => "core:resume_obligation",
             InputType::SuspendInstance => "core:suspend_instance",
             InputType::ResumeInstance => "core:resume_instance",
             InputType::CancelInstance => "core:cancel_instance",
@@ -95,6 +103,8 @@ impl InputType {
             InputType::RecordTaskResult => "How a request ended",
             InputType::AcknowledgeDisclosure => "The audience was shown what a disclosure request asked for",
             InputType::DisposeObligation => "Dispose of an open obligation by authority",
+            InputType::SuspendObligation => "Suspend an open obligation: its deadline and escalations wait",
+            InputType::ResumeObligation => "Take a suspended obligation out of suspension",
             InputType::SuspendInstance => "Suspend a graph instance",
             InputType::ResumeInstance => "Resume a suspended graph instance",
             InputType::CancelInstance => "Cancel a graph instance and its open developments",
@@ -127,6 +137,7 @@ impl InputType {
                     &[ObligationStatus::Fulfilled.as_str(), ObligationStatus::Broken.as_str(), ObligationStatus::Waived.as_str(), ObligationStatus::Invalidated.as_str()],
                 ),
             ],
+            InputType::SuspendObligation | InputType::ResumeObligation => vec![instance(), field("obligation_def_id", "string", true)],
             InputType::SuspendInstance | InputType::ResumeInstance => vec![instance()],
             InputType::CancelInstance => vec![instance(), field("reason", "string", false)],
             InputType::CancelOccurrence => vec![instance(), field("occurrence_id", "string", true), field("reason", "string", false)],
@@ -142,6 +153,11 @@ pub enum JournalEventType {
     GraphInstantiated,
     GraphResolved,
     GraphCancelled,
+    /// A graph instance failed: a required outcome group had no permitted resolution left and its fallback was to fail
+    /// (specification 7.2, 13).
+    GraphFailed,
+    /// No permitted resolution was left for a required outcome group (specification 13: `MILESTONE_BLOCKED`).
+    GraphMilestoneBlocked,
     NodeSelected,
     NodeResolved,
     NodeExpired,
@@ -157,6 +173,8 @@ pub enum JournalEventType {
     ObligationEscalated,
     ObligationDeadlineExpired,
     ObligationDisposed,
+    ObligationSuspended,
+    ObligationResumed,
     AssertionEstablished,
     AssertionReinterpreted,
     DisclosureAcknowledged,
@@ -176,10 +194,12 @@ pub enum JournalEventType {
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 30] = [
+    pub const ALL: [JournalEventType; 34] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphResolved,
         JournalEventType::GraphCancelled,
+        JournalEventType::GraphFailed,
+        JournalEventType::GraphMilestoneBlocked,
         JournalEventType::NodeSelected,
         JournalEventType::NodeResolved,
         JournalEventType::NodeExpired,
@@ -194,6 +214,8 @@ impl JournalEventType {
         JournalEventType::ObligationEscalated,
         JournalEventType::ObligationDeadlineExpired,
         JournalEventType::ObligationDisposed,
+        JournalEventType::ObligationSuspended,
+        JournalEventType::ObligationResumed,
         JournalEventType::AssertionEstablished,
         JournalEventType::AssertionReinterpreted,
         JournalEventType::DisclosureAcknowledged,
@@ -214,6 +236,8 @@ impl JournalEventType {
             JournalEventType::GraphInstantiated => "graph.instantiated",
             JournalEventType::GraphResolved => "graph.resolved",
             JournalEventType::GraphCancelled => "graph.cancelled",
+            JournalEventType::GraphFailed => "graph.failed",
+            JournalEventType::GraphMilestoneBlocked => "graph.milestone_blocked",
             JournalEventType::NodeSelected => "node.selected",
             JournalEventType::NodeResolved => "node.resolved",
             JournalEventType::NodeExpired => "node.expired",
@@ -228,6 +252,8 @@ impl JournalEventType {
             JournalEventType::ObligationEscalated => "obligation.escalated",
             JournalEventType::ObligationDeadlineExpired => "obligation.deadline_expired",
             JournalEventType::ObligationDisposed => "obligation.disposed",
+            JournalEventType::ObligationSuspended => "obligation.suspended",
+            JournalEventType::ObligationResumed => "obligation.resumed",
             JournalEventType::AssertionEstablished => "assertion.established",
             JournalEventType::AssertionReinterpreted => "assertion.reinterpreted",
             JournalEventType::DisclosureAcknowledged => "disclosure.acknowledged",
@@ -253,6 +279,8 @@ impl JournalEventType {
             JournalEventType::GraphInstantiated => "A graph instance was created",
             JournalEventType::GraphResolved => "A graph instance reached its resolution",
             JournalEventType::GraphCancelled => "A graph instance was cancelled by authority",
+            JournalEventType::GraphFailed => "A graph instance failed: a required outcome group could no longer be resolved",
+            JournalEventType::GraphMilestoneBlocked => "No permitted resolution is left for a required outcome group (MILESTONE_BLOCKED)",
             JournalEventType::NodeSelected => "A development was selected",
             JournalEventType::NodeResolved => "A development ended with a named outcome",
             JournalEventType::NodeExpired => "A development passed its deadline",
@@ -267,6 +295,8 @@ impl JournalEventType {
             JournalEventType::ObligationEscalated => "An open obligation passed an escalation step",
             JournalEventType::ObligationDeadlineExpired => "An open obligation passed its deadline",
             JournalEventType::ObligationDisposed => "An obligation was disposed of, by a command, an effect, an edge or its deadline",
+            JournalEventType::ObligationSuspended => "An open obligation was suspended: its deadline and escalations wait",
+            JournalEventType::ObligationResumed => "A suspended obligation was taken out of suspension",
             JournalEventType::AssertionEstablished => "A narrative assertion was established",
             JournalEventType::AssertionReinterpreted => "A narrative assertion replaced an earlier one",
             JournalEventType::DisclosureAcknowledged => "The audience was shown a disclosure",
@@ -289,7 +319,8 @@ impl JournalEventType {
         let text = |name: &'static str| carried(name, "string");
         match self {
             JournalEventType::GraphInstantiated | JournalEventType::GraphResolved => vec![text("graph_id")],
-            JournalEventType::GraphCancelled => vec![text("graph_id"), text("reason")],
+            JournalEventType::GraphCancelled | JournalEventType::GraphFailed => vec![text("graph_id"), text("reason")],
+            JournalEventType::GraphMilestoneBlocked => vec![text("group_id"), text("code"), carried("count", "int"), carried("min_count", "int"), carried("max_count", "int"), text("arc_id"), text("fallback")],
             JournalEventType::NodeSelected => vec![carried("score", "int")],
             JournalEventType::NodeResolved => vec![text("outcome")],
             JournalEventType::NodeExpired => vec![text("occurrence_id"), carried("deadline_tick", "int"), text("outcome")],
@@ -302,6 +333,7 @@ impl JournalEventType {
             JournalEventType::ObligationEscalated => vec![text("obligation_id"), text("step")],
             JournalEventType::ObligationDeadlineExpired => vec![text("obligation_id"), carried("deadline_tick", "int"), text("disposition"), carried("escalations", "list")],
             JournalEventType::ObligationDisposed => vec![text("obligation_id"), text("disposition")],
+            JournalEventType::ObligationSuspended | JournalEventType::ObligationResumed => vec![text("obligation_id")],
             JournalEventType::AssertionEstablished => vec![text("assertion_id"), text("proposition")],
             JournalEventType::AssertionReinterpreted => vec![text("assertion_id")],
             JournalEventType::DisclosureAcknowledged => vec![text("disclosure_id"), text("audience_id")],

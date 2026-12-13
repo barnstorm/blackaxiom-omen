@@ -142,7 +142,10 @@ impl GraphSubscriptions {
                 }
             }
         }
-        s.completion_volatile = s.scan(&g.completion_condition, &LeafTarget::Completion);
+        // A group that counts the outcomes of every instance of the graph is not told when another instance ends one:
+        // the completion of each is read in every round.
+        let shared_groups = g.outcome_groups.iter().any(|grp| grp.resolution_scope == crate::schema::ResolutionScope::Graph);
+        s.completion_volatile = s.scan(&g.completion_condition, &LeafTarget::Completion) || shared_groups;
         s
     }
 
