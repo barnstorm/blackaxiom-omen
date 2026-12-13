@@ -30,7 +30,7 @@ pub use nexus_world::ProviderView;
 pub use provider::{EntityTypeAnswer, ReferenceNarrativeWorld, WorldView};
 pub use schema::{
     ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind, EscalationStep, GraphDef,
-    FailurePolicy, GraphTrigger, InvalidationRule, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef,
+    FailurePolicy, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef,
     RepeatPolicy, RepeatScope, RoleDef, RoleMode,
 };
 pub use state::{

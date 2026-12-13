@@ -4,7 +4,7 @@
 use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
     ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, GraphTrigger,
-    FailurePolicy, InvalidationRule, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
+    FailurePolicy, InvalidationRule, LateResultPolicy, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
     RoleDef, RoleMode,
 };
 use crate::state::{ObligationStatus, OccurrenceStatus};
@@ -98,6 +98,9 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     let mut g = GraphDef::new(graph_id, ver);
     if let Some(arcs) = v.get("arcs").and_then(Value::as_list) {
         g.arcs = arcs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    }
+    if let Some(lp) = v.get("late_result_policy").filter(|x| **x != Value::Null) {
+        g.late_result_policy = Some(parse_late_result_policy(&format!("graph {graph_id}"), lp)?);
     }
     if let Some(comp) = v.get("completion_condition") {
         g.completion_condition = parse_cond(comp)?;
@@ -234,6 +237,9 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             parse_timeout(&mut nd, n)?;
             if let Some(p) = n.get("failure_policy").filter(|p| **p != Value::Null) {
                 nd.failure_policy = parse_failure_policy(&nid, p)?;
+            }
+            if let Some(lp) = n.get("late_result_policy").filter(|x| **x != Value::Null) {
+                nd.late_result_policy = Some(parse_late_result_policy(&format!("node {nid}"), lp)?);
             }
             if let Some(rule) = n.get("invalidation").filter(|r| **r != Value::Null) {
                 nd.invalidation = Some(parse_invalidation(&nid, rule)?);
@@ -648,5 +654,46 @@ fn parse_failure_policy(nid: &str, v: &Value) -> Result<FailurePolicy> {
         },
         "substitute" => Err(NexusError::new(ErrorCode::Unsupported, format!("node {nid}: failure_policy substitute is specified (spec 8) and not built"))),
         other => bad(format!("{other:?} is not fail, retry, resolve, suspend or invalidate")),
+    }
+}
+
+/// Parses a configurable late-result disposition (spec 16.2): `"journal_only"`, or a map with `kind` in
+/// `"journal_only"`, `"set_gate"`, `"establish_assertion"`, or `"compensate"`.
+fn parse_late_result_policy(where_at: &str, v: &Value) -> Result<LateResultPolicy> {
+    let bad = |what: String| Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_at}: late_result_policy {what}")));
+    let kind = match v {
+        Value::Str(k) => k.clone(),
+        Value::Map(_) => match v.get("kind").and_then(Value::as_str) {
+            Some(k) => k.to_string(),
+            None => return bad("needs a kind".into()),
+        },
+        _ => return bad("must be a kind string or a map with a kind".into()),
+    };
+    match kind.as_str() {
+        "journal_only" => Ok(LateResultPolicy::JournalOnly),
+        "set_gate" => match v.get("gate").or_else(|| v.get("gate_id")).and_then(Value::as_str) {
+            Some(g) if !g.is_empty() => Ok(LateResultPolicy::SetGate { gate_id: g.into() }),
+            _ => bad("set_gate needs a non-empty \"gate\"".into()),
+        },
+        "establish_assertion" => match v.get("proposition").and_then(Value::as_str) {
+            Some(prop) if !prop.is_empty() => Ok(LateResultPolicy::EstablishAssertion {
+                proposition: prop.into(),
+                perspective: v.get("perspective").and_then(Value::as_str).unwrap_or("narrator").into(),
+            }),
+            _ => bad("establish_assertion needs a non-empty \"proposition\"".into()),
+        },
+        "compensate" => {
+            let target_adapter = v.get("target_adapter").and_then(Value::as_str).unwrap_or("world");
+            if !matches!(target_adapter, "world" | "host" | "disclosure") {
+                return bad(format!("compensate target_adapter {target_adapter:?} must be world, host, or disclosure"));
+            }
+            let action_type = match v.get("action").and_then(Value::as_str) {
+                Some(a) if !a.is_empty() => a.to_string(),
+                _ => return bad("compensate needs a non-empty \"action\"".into()),
+            };
+            let parameters = v.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new()));
+            Ok(LateResultPolicy::Compensate { target_adapter: target_adapter.into(), action_type, parameters })
+        }
+        other => bad(format!("{other:?} is not journal_only, set_gate, establish_assertion, or compensate")),
     }
 }

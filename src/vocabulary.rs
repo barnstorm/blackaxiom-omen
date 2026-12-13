@@ -271,7 +271,7 @@ impl JournalEventType {
             JournalEventType::AssertionEstablished => vec![text("assertion_id"), text("proposition")],
             JournalEventType::AssertionReinterpreted => vec![text("assertion_id")],
             JournalEventType::DisclosureAcknowledged => vec![text("disclosure_id"), text("audience_id")],
-            JournalEventType::RequestLateResult => vec![text("request_id"), text("status")],
+            JournalEventType::RequestLateResult => vec![text("request_id"), text("status"), text("disposition"), text("compensation_request_id")],
             JournalEventType::RequestRetried => vec![text("request_id"), text("previous_request_id"), carried("attempt", "int")],
             JournalEventType::NodeFailed => vec![text("occurrence_id"), text("request_id"), text("status")],
             JournalEventType::RoleHoldRequested | JournalEventType::RoleHoldReleased => vec![text("role"), carried("entity", "entity"), text("hold")],
@@ -430,6 +430,11 @@ impl Uses {
         for o in &n.outcomes {
             self.condition(&o.when);
             o.effects.iter().for_each(|e| self.effect(e));
+        }
+        if let Some(crate::schema::LateResultPolicy::Compensate { target_adapter, action_type, .. }) = &n.late_result_policy {
+            if matches!(target_adapter.as_str(), "world" | "host") {
+                self.name(SymbolKind::Action, action_type);
+            }
         }
         self.name(SymbolKind::ObserverPolicy, &n.visibility_policy);
     }

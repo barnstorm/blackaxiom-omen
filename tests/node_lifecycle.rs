@@ -233,3 +233,180 @@ fn an_invalidation_rule_loaded_from_data_invalidates_an_occurrence_in_the_states
     }
     assert_eq!(pack(&format!(r#"[{}]"#, ask(r#", "invalidation": {"states": ["active"]}"#))).unwrap_err().code, ErrorCode::InvalidSchema);
 }
+
+#[test]
+fn om_r02_t1_configurable_late_result_policies_before_at_and_after_deadline() {
+    use omen::schema::LateResultPolicy;
+
+    let make_pack = |graph_policy: &str, node_policy: &str| {
+        let text = format!(
+            r#"{{
+                "pack_id": "t:late_pack",
+                "graphs": {{
+                    "t:g": {{
+                        {graph_policy}
+                        "nodes": [
+                            {{
+                                "id": "t:ask",
+                                "kind": "world_action",
+                                "timeout_ticks": 2,
+                                {node_policy}
+                                "start_effects": [{{"type": "request_world_action", "action": "t:do"}}],
+                                "outcomes": [{{"id": "done", "when": {{"op": "request_result_is", "value": "completed"}}, "order": 1}}]
+                            }},
+                            {{
+                                "id": "t:followup",
+                                "kind": "narrative",
+                                "eligibility": {{"op": "gate_active", "gate_id": "t:late_gate"}},
+                                "outcomes": [{{"id": "handled", "when": {{"op": "lit", "value": "true"}}, "order": 1}}]
+                            }}
+                        ],
+                        "completion_condition": {{"op": "lit", "value": "false"}}
+                    }}
+                }}
+            }}"#
+        );
+        load::content_pack(&json::parse(&text).unwrap())
+    };
+
+    // Exercise each policy at three timings:
+    //   0 = before deadline (tick 1)
+    //   1 = at deadline before epoch (tick 2, input beats deadline per spec 12.2)
+    //   2 = at deadline after epoch (tick 2, expired -> late result)
+    //   3 = after deadline (tick 4 -> late result)
+    enum PolicyCase {
+        JournalOnly,
+        SetGate,
+        EstablishAssertion,
+        Compensate,
+    }
+    let cases = [
+        (PolicyCase::JournalOnly, "", r#""late_result_policy": "journal_only","#, LateResultPolicy::JournalOnly),
+        (
+            PolicyCase::SetGate,
+            "",
+            r#""late_result_policy": {"kind": "set_gate", "gate": "t:late_gate"},"#,
+            LateResultPolicy::SetGate { gate_id: "t:late_gate".into() },
+        ),
+        (
+            PolicyCase::EstablishAssertion,
+            r#""late_result_policy": {"kind": "establish_assertion", "proposition": "t:arrived_late", "perspective": "narrator"},"#,
+            "",
+            LateResultPolicy::EstablishAssertion { proposition: "t:arrived_late".into(), perspective: "narrator".into() },
+        ),
+        (
+            PolicyCase::Compensate,
+            "",
+            r#""late_result_policy": {"kind": "compensate", "target_adapter": "world", "action": "t:undo_do", "parameters": {"reason": "late"}},"#,
+            LateResultPolicy::Compensate {
+                target_adapter: "world".into(),
+                action_type: "t:undo_do".into(),
+                parameters: Value::map([("reason", "late".into())]),
+            },
+        ),
+    ];
+
+    for (kind, graph_pol, node_pol, expected_pol) in &cases {
+        let p = make_pack(graph_pol, node_pol).expect("valid late_result_policy pack");
+        if !node_pol.is_empty() {
+            assert_eq!(p.graphs["t:g"].nodes["t:ask"].late_result_policy.as_ref(), Some(expected_pol));
+        } else {
+            assert_eq!(p.graphs["t:g"].late_result_policy.as_ref(), Some(expected_pol));
+        }
+
+        for timing in 0..4 {
+            let mut w = ReferenceNarrativeWorld::new("w");
+            let mut dom = domain(p.clone(), &w);
+            let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:start").unwrap();
+            dom.process_epoch(&w, 10).unwrap();
+            let req_id = request_of(&dom, &inst, "t:ask").request_id;
+
+            match timing {
+                0 => {
+                    // Before deadline (tick 1).
+                    w.advance_tick(1);
+                    result(&mut dom, "cmd:res", &req_id, "completed").unwrap();
+                    dom.process_epoch(&w, 10).unwrap();
+                    assert_eq!(occ(&dom, &inst, "t:ask").status, OccurrenceStatus::Resolved);
+                    assert!(dom.journal.iter().all(|e| e.event_type != "request.late_result"));
+                    assert!(!dom.instances[&inst].active_gates.contains("t:late_gate"));
+                    assert!(dom.instances[&inst].assertions.is_empty());
+                    assert_eq!(dom.outbox.len(), 1);
+                }
+                1 => {
+                    // At deadline tick (tick 2), input committed BEFORE epoch -> input wins.
+                    w.advance_tick(2);
+                    result(&mut dom, "cmd:res", &req_id, "completed").unwrap();
+                    dom.process_epoch(&w, 10).unwrap();
+                    assert_eq!(occ(&dom, &inst, "t:ask").status, OccurrenceStatus::Resolved);
+                    assert!(dom.journal.iter().all(|e| e.event_type != "request.late_result"));
+                    assert_eq!(dom.outbox.len(), 1);
+                }
+                2 | 3 => {
+                    // Timing 2: at deadline tick (2), epoch expires occurrence first, then late result arrives at tick 2.
+                    // Timing 3: after deadline (tick 4), late result arrives on a later tick.
+                    w.advance_tick(2);
+                    dom.process_epoch(&w, 10).unwrap();
+                    assert_eq!(occ(&dom, &inst, "t:ask").status, OccurrenceStatus::Expired);
+                    if timing == 3 {
+                        w.advance_tick(2);
+                        dom.process_epoch(&w, 10).unwrap();
+                    }
+                    let before_occ = occ(&dom, &inst, "t:ask").clone();
+                    result(&mut dom, "cmd:late", &req_id, "completed").unwrap();
+                    // Terminal occurrence is NEVER overwritten under any policy.
+                    assert_eq!(*occ(&dom, &inst, "t:ask"), before_occ);
+                    assert!(dom.journal.iter().any(|e| e.event_type == "request.late_result"));
+
+                    match kind {
+                        PolicyCase::JournalOnly => {
+                            assert!(!dom.instances[&inst].active_gates.contains("t:late_gate"));
+                            assert!(dom.instances[&inst].assertions.is_empty());
+                            assert_eq!(dom.outbox.len(), 1);
+                        }
+                        PolicyCase::SetGate => {
+                            assert!(dom.instances[&inst].active_gates.contains("t:late_gate"));
+                            dom.process_epoch(&w, 10).unwrap();
+                            assert_eq!(occ(&dom, &inst, "t:followup").status, OccurrenceStatus::Resolved);
+                        }
+                        PolicyCase::EstablishAssertion => {
+                            assert!(dom.instances[&inst].assertions.values().any(|a| a.proposition == "t:arrived_late" && a.active));
+                            let late_eid = dom.journal.iter().find(|e| e.event_type == "request.late_result").unwrap().event_id.clone();
+                            let ass_ev = dom.journal.iter().find(|e| e.event_type == "assertion.established").unwrap();
+                            assert!(ass_ev.cause_event_refs.contains(&late_eid), "assertion must cite late result event");
+                        }
+                        PolicyCase::Compensate => {
+                            let comp = dom.outbox.values().find(|r| r.action_type == "t:undo_do").expect("compensating request queued");
+                            assert_ne!(comp.request_id, req_id);
+                            assert_eq!(comp.correlation_id, inst);
+                            assert_eq!(comp.status, RequestStatus::Pending);
+                            assert_eq!(comp.parameters.get("reason"), Some(&Value::from("late")));
+                            let late_ev = dom.journal.iter().find(|e| e.event_type == "request.late_result").unwrap();
+                            assert_eq!(late_ev.payload.get("compensation_request_id"), Some(&Value::from(comp.request_id.as_str())));
+                        }
+                    }
+                    dom.check_invariants().unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // DomainConfig fallback applies when graph and node omit late_result_policy, and node overrides graph.
+    let plain = make_pack("", "").unwrap();
+    let mut w = ReferenceNarrativeWorld::new("w");
+    let mut cfg = DomainConfig::new("d", "w", 1);
+    cfg.late_result_policy = LateResultPolicy::SetGate { gate_id: "t:late_gate".into() };
+    let mut dom = OmenDomain::create_domain(cfg, plain, &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    let req_id = request_of(&dom, &inst, "t:ask").request_id;
+    w.advance_tick(2);
+    dom.process_epoch(&w, 10).unwrap();
+    result(&mut dom, "cmd:late", &req_id, "completed").unwrap();
+    assert!(dom.instances[&inst].active_gates.contains("t:late_gate"));
+
+    // Malformed late_result_policy is refused with InvalidSchema.
+    assert_eq!(make_pack("", r#""late_result_policy": "explode","#).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(make_pack("", r#""late_result_policy": {"kind": "compensate"},"#).unwrap_err().code, ErrorCode::InvalidSchema);
+}

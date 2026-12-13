@@ -215,6 +215,9 @@ pub struct NodeDef {
     /// invalidate"; 16.1: "A result that matches no outcome shall use the configured default outcome or a defined
     /// failure policy").
     pub failure_policy: FailurePolicy,
+    /// What a late result arriving after the request or occurrence reached a terminal state does (spec 16.2).
+    /// Overrides graph and domain configuration when set.
+    pub late_result_policy: Option<LateResultPolicy>,
     pub start_effects: Vec<NarrativeEffect>,
     pub outcomes: Vec<OutcomeDef>,
     pub visibility_policy: String,
@@ -238,6 +241,7 @@ impl NodeDef {
             timeout_after_event: None,
             timeout_outcome: None,
             failure_policy: FailurePolicy::Fail,
+            late_result_policy: None,
             start_effects: Vec::new(),
             outcomes: Vec::new(),
             visibility_policy: crate::vocabulary::PUBLIC_POLICY.into(),
@@ -270,6 +274,36 @@ impl FailurePolicy {
             FailurePolicy::Resolve { .. } => "resolve",
             FailurePolicy::Suspend => "suspend",
             FailurePolicy::Invalidate => "invalidate",
+        }
+    }
+}
+
+/// Configurable disposition applied when a request result arrives after its request or occurrence is already
+/// terminal (spec 16.2: "Late results shall remain in the causal journal. Apply the configured late-result
+/// disposition; do not overwrite a terminal occurrence. A compensation is a new authorized action, not deletion
+/// of the original event").
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum LateResultPolicy {
+    /// Record `request.late_result` in the causal journal and change nothing else (default, AT-25).
+    #[default]
+    JournalOnly,
+    /// Record `request.late_result` and activate a named gate so follow-up nodes can react without altering
+    /// the terminal occurrence.
+    SetGate { gate_id: String },
+    /// Record `request.late_result` and establish a narrative assertion citing the late result event.
+    EstablishAssertion { proposition: String, perspective: String },
+    /// Record `request.late_result` and enqueue a new authorized compensating external request without deleting
+    /// the original event or overwriting the terminal occurrence.
+    Compensate { target_adapter: String, action_type: String, parameters: Value },
+}
+
+impl LateResultPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LateResultPolicy::JournalOnly => "journal_only",
+            LateResultPolicy::SetGate { .. } => "set_gate",
+            LateResultPolicy::EstablishAssertion { .. } => "establish_assertion",
+            LateResultPolicy::Compensate { .. } => "compensate",
         }
     }
 }
@@ -395,6 +429,8 @@ pub struct GraphDef {
     pub obligations: BTreeMap<String, ObligationDef>,
     pub outcome_groups: Vec<OutcomeGroupDef>,
     pub default_policy: ControlPolicy,
+    /// Graph-level default disposition for late request results (spec 16.2). Overrides domain configuration.
+    pub late_result_policy: Option<LateResultPolicy>,
     pub completion_condition: CondExpr,
     pub activation_triggers: Vec<GraphTrigger>,
     /// Obligation definition id -> what its deadline does, for the obligations that declare it
@@ -419,6 +455,7 @@ impl GraphDef {
             obligations: BTreeMap::new(),
             outcome_groups: Vec::new(),
             default_policy: ControlPolicy::Hybrid,
+            late_result_policy: None,
             completion_condition: CondExpr::AllObligationsDisposed,
             activation_triggers: Vec::new(),
             deadline_dispositions: BTreeMap::new(),

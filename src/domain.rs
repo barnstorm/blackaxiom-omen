@@ -7,7 +7,7 @@ use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBo
 use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
-    ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
+    ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope, RoleMode,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
@@ -73,6 +73,8 @@ pub struct DomainConfig {
     /// Optional execution epoch fence enforced on `Provider::submit` (NEXUS §9, OMEN §22.1). When set,
     /// intents without a matching `execution_epoch` are refused with `NOT_AUTHORISED`.
     pub execution_epoch: Option<u64>,
+    /// Domain-wide default disposition for late request results (spec 16.2). Overridden by graph or node policy.
+    pub late_result_policy: LateResultPolicy,
 }
 
 /// What a narrative budget is kept for (spec 15.2: "A budget shall define its scope"): one account for the domain,
@@ -271,6 +273,7 @@ impl DomainConfig {
             authorized_issuers: BTreeSet::new(),
             adapter_issuers: BTreeMap::new(),
             execution_epoch: None,
+            late_result_policy: LateResultPolicy::JournalOnly,
         }
     }
 }
@@ -1265,21 +1268,38 @@ impl OmenDomain {
                     .clone();
                 self.authorize_issuer(issuer_id, Some(&target_adapter))?;
                 let result_val = payload.get("result").cloned().unwrap_or(Value::Null);
-                let (inst_id, occ_id, already_terminal) = {
+                let (inst_id, occ_id, already_terminal, was_cancel_requested) = {
                     let req = self.outbox.get_mut(&req_id).unwrap();
                     let was_term = req.status.is_terminal();
+                    let was_cancel_req = req.status == RequestStatus::CancelRequested;
                     if !was_term {
-                        req.status = next_status;
+                        if !(was_cancel_req && next_status == RequestStatus::Acknowledged) {
+                            req.status = next_status;
+                        }
                         if next_status != RequestStatus::Acknowledged {
                             req.result_payload = result_val.clone();
                         }
                     }
-                    (req.instance_id.clone(), req.occurrence_id.clone(), was_term)
+                    (req.instance_id.clone(), req.occurrence_id.clone(), was_term, was_cancel_req)
                 };
                 self.event_index.touch(&inst_id);
-                if already_terminal {
-                    // AT-25: Late result recorded in journal, terminal occurrence unchanged.
-                    self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], PUBLIC_POLICY);
+                let occ_terminal = !occ_id.is_empty()
+                    && self
+                        .instances
+                        .get(&inst_id)
+                        .and_then(|i| i.occurrences.get(&occ_id))
+                        .map_or(false, |o| o.status.is_terminal());
+                if already_terminal || occ_terminal || was_cancel_requested {
+                    let node_id = (!occ_id.is_empty())
+                        .then(|| self.instances.get(&inst_id).and_then(|i| i.occurrences.get(&occ_id)).map(|o| o.node_id.clone()))
+                        .flatten();
+                    self.apply_late_result(
+                        &inst_id,
+                        node_id.as_deref(),
+                        (!occ_id.is_empty()).then_some(occ_id.as_str()),
+                        &req_id,
+                        &st_str,
+                    );
                 } else if next_status == RequestStatus::Acknowledged {
                     // AT-20: Queued/acknowledged status does not resolve the occurrence.
                 } else if occ_id.is_empty() {
@@ -1317,10 +1337,25 @@ impl OmenDomain {
                     ));
                 }
                 self.authorize_issuer(issuer_id, Some("disclosure"))?;
+                let occ_terminal = !occ_id.is_empty()
+                    && self
+                        .instances
+                        .get(&inst_id)
+                        .and_then(|i| i.occurrences.get(&occ_id))
+                        .map_or(false, |o| o.status.is_terminal());
                 // A request already finished is acknowledged once (spec 16.2; AT-21): a second acknowledgment is a
                 // late result in the journal and records no second disclosure.
-                if already_terminal {
-                    self.emit_event(JournalEventType::RequestLateResult, &inst_id, None, Some(&occ_id), Value::map([("request_id", req_id.as_str().into()), ("status", "completed".into())]), vec![], PUBLIC_POLICY);
+                if already_terminal || occ_terminal {
+                    let node_id = (!occ_id.is_empty())
+                        .then(|| self.instances.get(&inst_id).and_then(|i| i.occurrences.get(&occ_id)).map(|o| o.node_id.clone()))
+                        .flatten();
+                    self.apply_late_result(
+                        &inst_id,
+                        node_id.as_deref(),
+                        (!occ_id.is_empty()).then_some(occ_id.as_str()),
+                        &req_id,
+                        "completed",
+                    );
                     self.revision += 1;
                     let mut receipt = Receipt::new(command_id, Status::Completed);
                     receipt.authority_revision = Some(format!("r{}", self.revision));
@@ -1523,6 +1558,109 @@ impl OmenDomain {
         self.emit_event(JournalEventType::RoleHoldReleased, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], &vis);
     }
 
+    /// Resolves the effective late-result disposition (node overrides graph, graph overrides domain) and applies
+    /// it without overwriting any terminal occurrence (spec 16.2).
+    fn apply_late_result(&mut self, inst_id: &str, node_id: Option<&str>, occ_id: Option<&str>, request_id: &str, req_status: &str) {
+        let policy = self
+            .instances
+            .get(inst_id)
+            .and_then(|inst| self.content.graphs.get(&inst.graph_id))
+            .map(|g| {
+                node_id
+                    .and_then(|nid| g.nodes.get(nid))
+                    .and_then(|n| n.late_result_policy.clone())
+                    .or_else(|| g.late_result_policy.clone())
+                    .unwrap_or_else(|| self.cfg.late_result_policy.clone())
+            })
+            .unwrap_or_else(|| self.cfg.late_result_policy.clone());
+        let mut comp_req_id: Option<String> = None;
+        if let LateResultPolicy::Compensate { target_adapter, action_type, parameters } = &policy {
+            if !self.analysis_mode {
+                let comp_id = self.alloc_id("request");
+                let payload_hash = json::hash(parameters);
+                let expected_provider_revision = if target_adapter == "world" { self.world_revision.clone() } else { None };
+                let binding_references = self
+                    .outbox
+                    .get(request_id)
+                    .map(|r| r.binding_references.clone())
+                    .unwrap_or_default();
+                self.outbox.insert(
+                    comp_id.clone(),
+                    ExternalRequest {
+                        request_id: comp_id.clone(),
+                        instance_id: inst_id.into(),
+                        occurrence_id: String::new(),
+                        target_adapter: target_adapter.clone(),
+                        action_type: action_type.clone(),
+                        parameters: parameters.clone(),
+                        payload_hash,
+                        binding_references,
+                        schema_version: ExternalRequest::SCHEMA_VERSION,
+                        expected_provider_revision,
+                        created_tick: self.tick,
+                        deadline_tick: None,
+                        correlation_id: inst_id.into(),
+                        status: RequestStatus::Pending,
+                        result_payload: Value::Null,
+                        attempt: 1,
+                    },
+                );
+                comp_req_id = Some(comp_id);
+            }
+        }
+        let late_payload = BTreeMap::from([
+            ("request_id".into(), Value::from(request_id)),
+            ("status".into(), Value::from(req_status)),
+            ("disposition".into(), Value::from(policy.as_str())),
+            ("compensation_request_id".into(), comp_req_id.as_deref().map_or(Value::Null, Value::from)),
+        ]);
+        let late_eid = self.emit_event(
+            JournalEventType::RequestLateResult,
+            inst_id,
+            node_id,
+            occ_id,
+            Value::Map(late_payload),
+            vec![],
+            PUBLIC_POLICY,
+        );
+        match policy {
+            LateResultPolicy::JournalOnly | LateResultPolicy::Compensate { .. } => {}
+            LateResultPolicy::SetGate { gate_id } => {
+                if let Some(inst) = self.instances.get_mut(inst_id) {
+                    inst.active_gates.insert(gate_id);
+                    self.event_index.touch(inst_id);
+                }
+            }
+            LateResultPolicy::EstablishAssertion { proposition, perspective } => {
+                let aid = self.alloc_id("assertion");
+                let tick = self.tick;
+                if let Some(inst) = self.instances.get_mut(inst_id) {
+                    inst.assertions.insert(
+                        aid.clone(),
+                        AssertionRecord {
+                            assertion_id: aid.clone(),
+                            proposition: proposition.clone(),
+                            perspective,
+                            active: true,
+                            created_tick: tick,
+                            supersedes: None,
+                        },
+                    );
+                    self.event_index.touch(inst_id);
+                }
+                self.emit_event(
+                    JournalEventType::AssertionEstablished,
+                    inst_id,
+                    node_id,
+                    occ_id,
+                    Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]),
+                    vec![late_eid],
+                    PUBLIC_POLICY,
+                );
+            }
+        }
+    }
+
     fn resolve_occurrence_from_request(&mut self, inst_id: &str, occ_id: &str, request_id: &str, req_status: &str) -> Result<()> {
         let (graph_id, node_id, bindings, is_term) = {
             let inst = self.instances.get(inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
@@ -1530,10 +1668,7 @@ impl OmenDomain {
             (inst.graph_id.clone(), occ.node_id.clone(), occ.bindings.clone(), occ.status.is_terminal())
         };
         if is_term {
-            // A result for an occurrence that has ended (expired, invalidated, cancelled): it stays in the journal and
-            // the occurrence is not changed (spec 16.2: "Late results shall remain in the causal journal ... do not
-            // overwrite a terminal occurrence"; AT-25).
-            self.emit_event(JournalEventType::RequestLateResult, inst_id, Some(&node_id), Some(occ_id), Value::map([("request_id", request_id.into()), ("status", req_status.into())]), vec![], PUBLIC_POLICY);
+            self.apply_late_result(inst_id, Some(&node_id), Some(occ_id), request_id, req_status);
             return Ok(());
         }
         // A suspended occurrence keeps the result on its request and takes it when it is resumed (spec 12: a
