@@ -165,7 +165,13 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
             ),
             (
                 "deferred",
-                Value::List(r.deferred.iter().map(|(i, n, why)| Value::map([("instance_id", i.as_str().into()), ("node_id", n.as_str().into()), ("reason", why.as_str().into())])).collect()),
+                Value::List(
+                    r.deferred
+                        .iter()
+                        .filter(|(i, n, _)| observer.may_read(self.node_visibility(i, n)))
+                        .map(|(i, n, why)| Value::map([("instance_id", i.as_str().into()), ("node_id", n.as_str().into()), ("reason", why.as_str().into())]))
+                        .collect(),
+                ),
             ),
         ]))
     }

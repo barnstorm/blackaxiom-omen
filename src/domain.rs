@@ -1058,9 +1058,10 @@ impl OmenDomain {
         let inst_id = self.alloc_id("instance");
         let inst = GraphInstance::new(&inst_id, graph_id, context);
         self.event_index.add_instance(&self.content, &inst);
+        let vis = self.content.graphs.get(graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
         self.instances.insert(inst_id.clone(), inst);
         self.revision += 1;
-        self.emit_event(JournalEventType::GraphInstantiated, &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], PUBLIC_POLICY);
+        self.emit_event(JournalEventType::GraphInstantiated, &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], &vis);
         Ok(inst_id)
     }
 
@@ -1282,8 +1283,15 @@ impl OmenDomain {
                 } else if next_status == RequestStatus::Acknowledged {
                     // AT-20: Queued/acknowledged status does not resolve the occurrence.
                 } else if occ_id.is_empty() {
-                    // A request the domain made for itself (a role's world hold): nothing to resolve, but say how it went.
-                    self.emit_event(JournalEventType::HoldResult, &inst_id, None, None, Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], PUBLIC_POLICY);
+                    // A request the domain made for itself (a role's world hold): nothing to resolve, but say how it went,
+                    // under the held role's visibility policy so secret holds never leak to public observers (AT-31).
+                    let vis = self
+                        .outbox
+                        .get(&req_id)
+                        .and_then(|r| r.binding_references.first())
+                        .map(|b| self.role_event_visibility(&inst_id, &b.role_id))
+                        .unwrap_or_else(|| PUBLIC_POLICY.into());
+                    self.emit_event(JournalEventType::HoldResult, &inst_id, None, None, Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], &vis);
                 } else {
                     self.resolve_occurrence_from_request(&inst_id, &occ_id, &req_id, &st_str)?;
                 }
@@ -1501,7 +1509,8 @@ impl OmenDomain {
             params.push(("reason", hold.reason.as_str().into()));
         }
         self.world_request(inst_id, role_id, entity, PLACE_HOLD, Value::map(params));
-        self.emit_event(JournalEventType::RoleHoldRequested, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], PUBLIC_POLICY);
+        let vis = self.role_event_visibility(inst_id, role_id);
+        self.emit_event(JournalEventType::RoleHoldRequested, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], &vis);
     }
 
     fn release_hold(&mut self, inst_id: &str, role_id: &str, entity: &str) {
@@ -1510,7 +1519,8 @@ impl OmenDomain {
             return;
         }
         self.world_request(inst_id, role_id, entity, RELEASE_HOLD, Value::map([("hold", id.as_str().into()), ("holder", format!("omen:{inst_id}").as_str().into())]));
-        self.emit_event(JournalEventType::RoleHoldReleased, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], PUBLIC_POLICY);
+        let vis = self.role_event_visibility(inst_id, role_id);
+        self.emit_event(JournalEventType::RoleHoldReleased, inst_id, None, None, Value::map([("role", role_id.into()), ("entity", entity.into()), ("hold", id.as_str().into())]), vec![], &vis);
     }
 
     fn resolve_occurrence_from_request(&mut self, inst_id: &str, occ_id: &str, request_id: &str, req_status: &str) -> Result<()> {
@@ -3274,6 +3284,73 @@ impl OmenDomain {
     /// The policy a journal record about this work is written under (AT-31): the first restricted one of the
     /// occurrence it names, the source occurrence or the obligation's opening occurrence its payload names, and its
     /// node; public when all are.
+    pub(crate) fn node_visibility<'a>(&'a self, inst_id: &str, node_id: &str) -> &'a str {
+        self.instances
+            .get(inst_id)
+            .and_then(|i| self.content.graphs.get(&i.graph_id))
+            .and_then(|g| g.nodes.get(node_id))
+            .map(|n| n.visibility_policy.as_str())
+            .unwrap_or(PUBLIC_POLICY)
+    }
+
+    fn graph_visible_to(graph: &GraphDef, observer: &Observer) -> bool {
+        observer.unrestricted || graph.nodes.is_empty() || graph.nodes.values().any(|n| observer.may_read(&n.visibility_policy))
+    }
+
+    fn graph_event_visibility(graph: &GraphDef) -> String {
+        if !graph.nodes.is_empty() && graph.nodes.values().all(|n| n.visibility_policy != PUBLIC_POLICY) {
+            graph.nodes.values().next().map(|n| n.visibility_policy.clone()).unwrap_or_else(|| PUBLIC_POLICY.into())
+        } else {
+            PUBLIC_POLICY.into()
+        }
+    }
+
+    fn role_visible_to(graph: &GraphDef, role_id: &str, observer: &Observer) -> bool {
+        if observer.unrestricted {
+            return true;
+        }
+        let referencing: Vec<&NodeDef> = graph.nodes.values().filter(|n| n.roles.iter().any(|r| r == role_id)).collect();
+        if referencing.is_empty() {
+            Self::graph_visible_to(graph, observer)
+        } else {
+            referencing.iter().any(|n| observer.may_read(&n.visibility_policy))
+        }
+    }
+
+    fn role_event_visibility(&self, inst_id: &str, role_id: &str) -> String {
+        let Some(graph) = self.instances.get(inst_id).and_then(|i| self.content.graphs.get(&i.graph_id)) else {
+            return PUBLIC_POLICY.into();
+        };
+        let referencing: Vec<&NodeDef> = graph.nodes.values().filter(|n| n.roles.iter().any(|r| r == role_id)).collect();
+        if !referencing.is_empty() && referencing.iter().all(|n| n.visibility_policy != PUBLIC_POLICY) {
+            referencing[0].visibility_policy.clone()
+        } else if referencing.is_empty() {
+            Self::graph_event_visibility(graph)
+        } else {
+            PUBLIC_POLICY.into()
+        }
+    }
+
+    fn filter_context(graph: &GraphDef, ctx: &BTreeMap<String, Value>, observer: &Observer) -> BTreeMap<String, Value> {
+        if observer.unrestricted || graph.nodes.values().all(|n| observer.may_read(&n.visibility_policy)) {
+            return ctx.clone();
+        }
+        let allowed_keys: BTreeSet<&str> = graph
+            .roles
+            .values()
+            .filter(|r| Self::role_visible_to(graph, &r.id, observer))
+            .filter_map(|r| match &r.mode {
+                RoleMode::Context(k) => Some(k.as_str()),
+                _ => None,
+            })
+            .collect();
+        ctx.iter().filter(|(k, _)| allowed_keys.contains(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    fn occurrence_visible_to(&self, occ_id: &str, observer: &Observer) -> bool {
+        self.instances.values().filter_map(|i| i.occurrences.get(occ_id)).any(|o| observer.may_read(&o.visibility_policy))
+    }
+
     fn visibility_of(&self, instance_id: &str, node_id: Option<&str>, occurrence_id: Option<&str>, payload: &Value) -> String {
         let Some(inst) = self.instances.get(instance_id) else { return PUBLIC_POLICY.into() };
         let of_occ = |o: &str| inst.occurrences.get(o).map(|o| o.visibility_policy.clone());
@@ -3283,14 +3360,20 @@ impl OmenDomain {
             named("source_occurrence_id").and_then(of_occ),
             named("obligation_id").and_then(|ob| inst.obligations.get(ob)).and_then(|ob| of_occ(&ob.opening_occurrence_id)),
             node_id.and_then(|n| self.content.graphs.get(&inst.graph_id)?.nodes.get(n)).map(|n| n.visibility_policy.clone()),
+            named("role").map(|r| self.role_event_visibility(instance_id, r)),
+            named("request_id")
+                .and_then(|rid| self.outbox.get(rid))
+                .and_then(|req| req.binding_references.first())
+                .map(|b| self.role_event_visibility(instance_id, &b.role_id)),
         ];
         candidates.into_iter().flatten().find(|v| v != PUBLIC_POLICY).unwrap_or_else(|| PUBLIC_POLICY.into())
     }
 
     /// What an observer may see of the domain (spec 8 "visibility_policy | Observer and audience access controls";
-    /// AT-31): each instance with the occurrences of nodes whose visibility the observer may read, the bindings,
-    /// requests, reservations, obligations, assertions and disclosures that came of them, and nothing of the rest;
-    /// no internal counters, receipts or copies of world events (the world answers for those under its own policy).
+    /// AT-31): each visible instance with the occurrences of nodes whose visibility the observer may read, the
+    /// bindings, context keys, requests, reservations, obligations, assertions and disclosures that came of them,
+    /// and nothing of the rest; hidden-only instances are omitted completely; no internal counters, receipts or
+    /// copies of world events (the world answers for those under its own policy).
     pub fn observer_view(&self, observer: &Observer) -> Value {
         let journal_visibility: BTreeMap<&str, &str> = self
             .journal
@@ -3301,11 +3384,21 @@ impl OmenDomain {
         let mut visible_occurrences = BTreeSet::new();
         let mut instances = BTreeMap::new();
         for (iid, inst) in &self.instances {
+            let graph = self.content.graphs.get(&inst.graph_id);
+            if !observer.unrestricted && graph.map_or(false, |g| !Self::graph_visible_to(g, observer)) {
+                continue;
+            }
             let occurrences: Vec<&Occurrence> = inst.occurrences.values().filter(|o| observer.may_read(&o.visibility_policy)).collect();
             visible_occurrences.extend(occurrences.iter().map(|o| o.occurrence_id.clone()));
             let hidden_roles: BTreeSet<&String> = inst.occurrences.values().filter(|o| !observer.may_read(&o.visibility_policy)).flat_map(|o| o.bindings.keys()).collect();
             let shown_roles: BTreeSet<&String> = occurrences.iter().flat_map(|o| o.bindings.keys()).collect();
-            let bindings = inst.bindings.iter().filter(|(r, _)| !hidden_roles.contains(r) || shown_roles.contains(r)).map(|(r, b)| (r.clone(), b.to_value())).collect();
+            let bindings = inst
+                .bindings
+                .iter()
+                .filter(|(r, _)| graph.map_or(true, |g| Self::role_visible_to(g, r, observer)) && (!hidden_roles.contains(r) || shown_roles.contains(r)))
+                .map(|(r, b)| (r.clone(), b.to_value()))
+                .collect();
+            let context = graph.map(|g| Self::filter_context(g, &inst.context, observer)).unwrap_or_default();
             let shown = |o: &str| occurrences.iter().any(|x| x.occurrence_id == o);
             let obligations = inst.obligations.values().filter(|ob| shown(&ob.opening_occurrence_id)).map(|ob| ob.to_value()).collect();
             let assertions = inst
@@ -3321,7 +3414,7 @@ impl OmenDomain {
                     ("id", iid.as_str().into()),
                     ("graph_id", inst.graph_id.as_str().into()),
                     ("status", inst.status.as_str().into()),
-                    ("context", Value::Map(inst.context.clone())),
+                    ("context", Value::Map(context)),
                     ("bindings", Value::Map(bindings)),
                     ("occurrences", Value::List(occurrences.iter().map(|o| o.to_value()).collect())),
                     ("obligations", Value::List(obligations)),
@@ -3348,27 +3441,140 @@ impl OmenDomain {
         self.selection_traces.get(occurrence_id)
     }
 
-    /// The selection trace, for an observer: none for an occurrence of a node whose visibility the observer may not
-    /// read (AT-31).
-    pub fn explain_selection_as(&self, occurrence_id: &str, observer: &Observer) -> Option<&SelectionExplanation> {
-        let visible = self.instances.values().filter_map(|i| i.occurrences.get(occurrence_id)).any(|o| observer.may_read(&o.visibility_policy));
-        self.selection_traces.get(occurrence_id).filter(|_| visible)
+    /// The selection trace, filtered for `observer`: none for an occurrence of a node whose visibility the observer
+    /// may not read, and with restricted peer nodes filtered from `ranking`, `deferred_reasons`, and `budgets`
+    /// (spec 18, 24.2; AT-31).
+    pub fn explain_selection_as(&self, occurrence_id: &str, observer: &Observer) -> Option<SelectionExplanation> {
+        if !self.occurrence_visible_to(occurrence_id, observer) {
+            return None;
+        }
+        let mut trace = self.selection_traces.get(occurrence_id)?.clone();
+        if !observer.unrestricted {
+            trace.ranking.retain(|c| observer.may_read(self.node_visibility(&c.instance_id, &c.node_id)));
+            trace.alternatives_evaluated = trace.ranking.len();
+            trace.deferred_reasons.retain(|(nid, _)| {
+                let mut found = false;
+                for g in self.content.graphs.values() {
+                    if let Some(n) = g.nodes.get(nid) {
+                        found = true;
+                        if !observer.may_read(&n.visibility_policy) {
+                            return false;
+                        }
+                    }
+                }
+                found
+            });
+            trace.budgets.retain(|(acct, _, _)| {
+                let Some((_, scope_key)) = acct.split_once('|') else { return true };
+                if let Some(g) = self.content.graphs.get(scope_key) {
+                    return Self::graph_visible_to(g, observer);
+                }
+                if let Some(inst) = self.instances.get(scope_key) {
+                    if let Some(g) = self.content.graphs.get(&inst.graph_id) {
+                        return Self::graph_visible_to(g, observer);
+                    }
+                }
+                true
+            });
+        }
+        Some(trace)
     }
 
-    /// The candidate explanation, for an observer (AT-31): refused as NOT_AUTHORISED for a node whose visibility the
-    /// observer may not read. The trace reads the world through `world`, which shows what the observer may see of it
-    /// (a `ProviderView` carries its observer).
+    /// The candidate explanation, filtered and redacted for `observer` (spec 18, 24.1; AT-31): refused as
+    /// `NOT_AUTHORISED` without leaking policy names for a node whose visibility the observer may not read, and
+    /// redacting secret exclusion owners, hidden-node/obligation/assertion leaf traces, and restricted exclusion edges.
     pub fn explain_candidate_as(&self, instance_id: &str, node_id: &str, world: &dyn WorldView, observer: &Observer) -> Result<CandidateExplanation> {
-        let visibility = self
-            .instances
-            .get(instance_id)
-            .and_then(|i| self.content.graphs.get(&i.graph_id))
-            .and_then(|g| g.nodes.get(node_id))
-            .map(|n| n.visibility_policy.as_str());
-        if let Some(v) = visibility.filter(|v| !observer.may_read(v)) {
-            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("observer {} may not read {v}", observer.id)));
+        let graph = self.instances.get(instance_id).and_then(|i| self.content.graphs.get(&i.graph_id));
+        let visibility = graph.and_then(|g| g.nodes.get(node_id)).map(|n| n.visibility_policy.as_str());
+        if visibility.map_or(false, |v| !observer.may_read(v)) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("observer {} is not authorised to inspect this candidate", observer.id),
+            ));
         }
-        self.explain_candidate(instance_id, node_id, world)
+        let mut ex = self.explain_candidate(instance_id, node_id, world)?;
+        if !observer.unrestricted {
+            if let Some(g) = graph {
+                // Redact secret exclusion owners (and edge keys tied to hidden nodes).
+                for (key, owner) in &mut ex.exclusion_owners {
+                    let owner_visible = self.occurrence_visible_to(owner, observer);
+                    if !owner_visible {
+                        *owner = "<redacted>".into();
+                        if let Some(rest) = key.strip_prefix(&format!("edge:{instance_id}:")) {
+                            if g.edges.iter().any(|e| {
+                                e.id == rest
+                                    && (!g.nodes.get(&e.source_node).map_or(true, |n| observer.may_read(&n.visibility_policy))
+                                        || !g.nodes.get(&e.target_node).map_or(true, |n| observer.may_read(&n.visibility_policy)))
+                            }) {
+                                *key = "<redacted>".into();
+                            }
+                        }
+                    }
+                }
+                // Redact exclusion edge reason if source node is hidden.
+                if let Some(edge_id) = ex.reason.strip_prefix(&format!("{EXCLUDED_BY_EDGE}: ")) {
+                    if let Some(e) = g.edges.iter().find(|e| e.id == edge_id) {
+                        if !g.nodes.get(&e.source_node).map_or(true, |n| observer.may_read(&n.visibility_policy)) {
+                            ex.reason = format!("{EXCLUDED_BY_EDGE}: <redacted>");
+                        }
+                    }
+                }
+                // Redact leaf traces referencing restricted nodes, obligations, assertions, or roles.
+                let secret_assertions: BTreeSet<&str> = self
+                    .journal
+                    .iter()
+                    .filter(|e| matches!(e.event_type.as_str(), "assertion.established" | "assertion.reinterpreted") && !observer.may_read(&e.visibility))
+                    .filter_map(|e| e.payload.get("proposition").and_then(Value::as_str))
+                    .collect();
+                let public_assertions: BTreeSet<&str> = self
+                    .journal
+                    .iter()
+                    .filter(|e| matches!(e.event_type.as_str(), "assertion.established" | "assertion.reinterpreted") && observer.may_read(&e.visibility))
+                    .filter_map(|e| e.payload.get("proposition").and_then(Value::as_str))
+                    .collect();
+                for leaf in &mut ex.eval.leaves {
+                    let mut restricted = false;
+                    if let Some(inner) = leaf.predicate.strip_prefix("outcome(").and_then(|s| s.strip_suffix(')')) {
+                        if let Some((nid, _)) = inner.split_once("==") {
+                            if g.nodes.get(nid).map_or(false, |n| !observer.may_read(&n.visibility_policy)) {
+                                restricted = true;
+                            }
+                        }
+                    } else if let Some(inner) = leaf
+                        .predicate
+                        .strip_prefix("obligation(")
+                        .or_else(|| leaf.predicate.strip_prefix("latest_obligation("))
+                        .and_then(|s| s.strip_suffix(')'))
+                    {
+                        if let Some((oid, _)) = inner.split_once("==") {
+                            if let Some(odef) = g.obligations.get(oid) {
+                                if g.nodes.get(&odef.open_on).map_or(false, |n| !observer.may_read(&n.visibility_policy)) {
+                                    restricted = true;
+                                }
+                            }
+                        }
+                    } else if let Some(prop) = leaf.predicate.strip_prefix("assertion(").and_then(|s| s.strip_suffix(')')) {
+                        if secret_assertions.contains(prop) && !public_assertions.contains(prop) {
+                            restricted = true;
+                        }
+                    }
+                    // Also check if any restricted role appears in the leaf predicate.
+                    if !restricted {
+                        for r in g.roles.keys() {
+                            if !Self::role_visible_to(g, r, observer) && leaf.predicate.contains(r.as_str()) {
+                                restricted = true;
+                                break;
+                            }
+                        }
+                    }
+                    if restricted {
+                        leaf.predicate = "<redacted>".into();
+                        leaf.reason = "restricted".into();
+                    }
+                }
+            }
+        }
+        Ok(ex)
     }
 
     pub fn activation_trace(&self) -> &[ActivationDecision] {
@@ -3377,6 +3583,44 @@ impl OmenDomain {
 
     pub fn explain_activation(&self, graph_id: &str) -> Vec<&ActivationDecision> {
         self.activation_trace.iter().filter(|d| d.graph_id == graph_id).collect()
+    }
+
+    /// Observer-scoped activation trace (spec 18, 24; AT-31): hides decisions for graphs with no nodes readable by
+    /// `observer`, filters hidden context keys, and redacts role-constraint reasons referencing restricted roles.
+    pub fn activation_trace_as(&self, observer: &Observer) -> Vec<ActivationDecision> {
+        if observer.unrestricted {
+            return self.activation_trace.clone();
+        }
+        let mut out = Vec::new();
+        for d in &self.activation_trace {
+            let Some(g) = self.content.graphs.get(&d.graph_id) else { continue };
+            if !Self::graph_visible_to(g, observer) {
+                continue;
+            }
+            let mut copy = d.clone();
+            let filtered_ctx = Self::filter_context(g, &copy.context, observer);
+            if filtered_ctx.len() != copy.context.len() {
+                // Redact dedup_key if any context key was hidden.
+                if let Some(trig) = g.activation_triggers.iter().find(|t| t.id == copy.trigger_id) {
+                    if trig.dedup_key.iter().any(|k| !filtered_ctx.contains_key(k)) {
+                        copy.dedup_key = "<redacted>".into();
+                    }
+                }
+                copy.context = filtered_ctx;
+            }
+            if copy.reason.starts_with("ROLE_CONSTRAINT:") {
+                if g.roles.keys().any(|r| !Self::role_visible_to(g, r, observer) && copy.reason.contains(r.as_str())) {
+                    copy.reason = "ROLE_CONSTRAINT: <redacted>".into();
+                }
+            }
+            out.push(copy);
+        }
+        out
+    }
+
+    /// Observer-scoped activation decisions for one graph (AT-31).
+    pub fn explain_activation_as(&self, graph_id: &str, observer: &Observer) -> Vec<ActivationDecision> {
+        self.activation_trace_as(observer).into_iter().filter(|d| d.graph_id == graph_id).collect()
     }
 
     /// Evaluates the declared graph triggers against this epoch's committed events, the activations an earlier
