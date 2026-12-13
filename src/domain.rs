@@ -846,7 +846,8 @@ impl OmenDomain {
                 });
             }
             for (nid, node) in &g.nodes {
-                if !g.arcs.is_empty() && !g.arcs.contains(&node.arc_id) {
+                // "main" is the implicit arc of a node that names none.
+                if !g.arcs.is_empty() && node.arc_id != "main" && !g.arcs.contains(&node.arc_id) {
                     diagnostics.push(ValidationDiagnostic {
                         definition_id: nid.clone(),
                         severity: "error".into(),
