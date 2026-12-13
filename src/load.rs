@@ -8,7 +8,7 @@ use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
     BindingCorrelation, BindingScope, ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, EscalationStep, FailurePolicy,
     GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect, NodeDef, NodeKind, ObligationDef,
-    MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, ResolutionScope, RoleDef, RoleMode,
+    MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, ResolutionScope, RoleDef, RoleMode, SuspensionPolicy,
 };
 use crate::state::{ObligationStatus, OccurrenceStatus};
 use nexus::{ErrorCode, NexusError, Result, Value};
@@ -57,6 +57,18 @@ fn str_list(where_at: &str, v: &Value, key: &str) -> Result<Vec<String>> {
             })
             .collect(),
         Some(other) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_at}: {key} must be a list of strings, got {other:?}"))),
+    }
+}
+
+fn parse_suspension_policy(where_at: &str, s: &str) -> Result<SuspensionPolicy> {
+    match s {
+        "continue" | "let_run" => Ok(SuspensionPolicy::Continue),
+        "hold" => Ok(SuspensionPolicy::Hold),
+        "cancel" => Ok(SuspensionPolicy::Cancel),
+        other => Err(NexusError::new(
+            ErrorCode::InvalidSchema,
+            format!("{where_at}: unknown suspension_policy {other:?} (expected continue, hold, or cancel)"),
+        )),
     }
 }
 
@@ -181,6 +193,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             "obligations",
             "outcome_groups",
             "default_policy",
+            "suspension_policy",
             "late_result_policy",
             "allow_partial_binding_search",
             "completion_condition",
@@ -213,6 +226,10 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     if let Some(dp) = v.get("default_policy").filter(|x| **x != Value::Null) {
         let s = dp.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: default_policy must be a string")))?;
         g.default_policy = parse_control_policy(&where_g, s)?;
+    }
+    if let Some(sp) = v.get("suspension_policy").filter(|x| **x != Value::Null) {
+        let s = sp.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: suspension_policy must be a string")))?;
+        g.suspension_policy = parse_suspension_policy(&where_g, s)?;
     }
     if let Some(lp) = v.get("late_result_policy").filter(|x| **x != Value::Null) {
         g.late_result_policy = Some(parse_late_result_policy(&where_g, lp)?);
@@ -317,6 +334,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                     "timeout_after_event",
                     "timeout_outcome",
                     "failure_policy",
+                    "suspension_policy",
                     "late_result_policy",
                     "start_effects",
                     "outcomes",
@@ -446,6 +464,10 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             parse_timeout(&mut nd, n)?;
             if let Some(p) = n.get("failure_policy").filter(|p| **p != Value::Null) {
                 nd.failure_policy = parse_failure_policy(&nid, p)?;
+            }
+            if let Some(sp) = n.get("suspension_policy").filter(|x| **x != Value::Null) {
+                let s = sp.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{where_n}: suspension_policy must be a string")))?;
+                nd.suspension_policy = Some(parse_suspension_policy(&where_n, s)?);
             }
             if let Some(lp) = n.get("late_result_policy").filter(|x| **x != Value::Null) {
                 nd.late_result_policy = Some(parse_late_result_policy(&where_n, lp)?);

@@ -151,6 +151,8 @@ impl InputType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JournalEventType {
     GraphInstantiated,
+    GraphSuspended,
+    GraphResumed,
     GraphResolved,
     GraphCancelled,
     /// A graph instance failed: a required outcome group had no permitted resolution left and its fallback was to fail
@@ -181,6 +183,7 @@ pub enum JournalEventType {
     RequestLateResult,
     /// A failed request was asked again under a new request id, its node's failure policy allowing it.
     RequestRetried,
+    BindingReplaced,
     RoleHoldRequested,
     RoleHoldReleased,
     HoldResult,
@@ -194,8 +197,10 @@ pub enum JournalEventType {
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 34] = [
+    pub const ALL: [JournalEventType; 37] = [
         JournalEventType::GraphInstantiated,
+        JournalEventType::GraphSuspended,
+        JournalEventType::GraphResumed,
         JournalEventType::GraphResolved,
         JournalEventType::GraphCancelled,
         JournalEventType::GraphFailed,
@@ -221,6 +226,7 @@ impl JournalEventType {
         JournalEventType::DisclosureAcknowledged,
         JournalEventType::RequestLateResult,
         JournalEventType::RequestRetried,
+        JournalEventType::BindingReplaced,
         JournalEventType::RoleHoldRequested,
         JournalEventType::RoleHoldReleased,
         JournalEventType::HoldResult,
@@ -234,6 +240,8 @@ impl JournalEventType {
     pub fn as_str(self) -> &'static str {
         match self {
             JournalEventType::GraphInstantiated => "graph.instantiated",
+            JournalEventType::GraphSuspended => "graph.suspended",
+            JournalEventType::GraphResumed => "graph.resumed",
             JournalEventType::GraphResolved => "graph.resolved",
             JournalEventType::GraphCancelled => "graph.cancelled",
             JournalEventType::GraphFailed => "graph.failed",
@@ -259,6 +267,7 @@ impl JournalEventType {
             JournalEventType::DisclosureAcknowledged => "disclosure.acknowledged",
             JournalEventType::RequestLateResult => "request.late_result",
             JournalEventType::RequestRetried => "request.retried",
+            JournalEventType::BindingReplaced => "binding.replaced",
             JournalEventType::RoleHoldRequested => "role.hold_requested",
             JournalEventType::RoleHoldReleased => "role.hold_released",
             JournalEventType::HoldResult => "hold.result",
@@ -277,6 +286,8 @@ impl JournalEventType {
     fn label(self) -> &'static str {
         match self {
             JournalEventType::GraphInstantiated => "A graph instance was created",
+            JournalEventType::GraphSuspended => "A graph instance was suspended by authority",
+            JournalEventType::GraphResumed => "A suspended graph instance was resumed by authority",
             JournalEventType::GraphResolved => "A graph instance reached its resolution",
             JournalEventType::GraphCancelled => "A graph instance was cancelled by authority",
             JournalEventType::GraphFailed => "A graph instance failed: a required outcome group could no longer be resolved",
@@ -302,6 +313,7 @@ impl JournalEventType {
             JournalEventType::DisclosureAcknowledged => "The audience was shown a disclosure",
             JournalEventType::RequestLateResult => "A result arrived for a request that had already ended",
             JournalEventType::RequestRetried => "A request that failed was asked again under a new request id",
+            JournalEventType::BindingReplaced => "A role binding was replaced by authority or substitution policy",
             JournalEventType::RoleHoldRequested => "The world was asked to hold whoever fills a role",
             JournalEventType::RoleHoldReleased => "The world was asked to release a role's hold",
             JournalEventType::HoldResult => "The world answered a request about a role's hold",
@@ -319,6 +331,9 @@ impl JournalEventType {
         let text = |name: &'static str| carried(name, "string");
         match self {
             JournalEventType::GraphInstantiated | JournalEventType::GraphResolved => vec![text("graph_id")],
+            JournalEventType::GraphSuspended => vec![text("graph_id"), text("issuer_id"), text("suspension_policy")],
+            JournalEventType::GraphResumed => vec![text("graph_id"), text("issuer_id")],
+            JournalEventType::BindingReplaced => vec![text("role_id"), text("arc_id"), carried("old_entities", "list"), carried("new_entities", "list"), text("cause"), text("issuer_id")],
             JournalEventType::GraphCancelled | JournalEventType::GraphFailed => vec![text("graph_id"), text("reason")],
             JournalEventType::GraphMilestoneBlocked => vec![text("group_id"), text("code"), carried("count", "int"), carried("min_count", "int"), carried("max_count", "int"), text("arc_id"), text("fallback")],
             JournalEventType::NodeSelected => vec![carried("score", "int")],

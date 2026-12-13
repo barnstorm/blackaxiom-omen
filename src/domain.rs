@@ -8,7 +8,7 @@ use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
     ArchivedReferencePolicy, BindingCorrelation, BindingScope, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope,
-    RetentionLimits, RoleMode,
+    RetentionLimits, RoleMode, SuspensionPolicy,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
@@ -2000,19 +2000,77 @@ impl OmenDomain {
             }
             Some(InputType::SuspendInstance) => {
                 let inst_id = s("instance_id");
-                let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
-                if inst.status.is_terminal() {
-                    return Err(NexusError::new(ErrorCode::InvalidTransition, "cannot suspend terminal instance"));
+                let (graph_id, graph_policy, open_req_ids) = {
+                    let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                    if inst.status.is_terminal() {
+                        return Err(NexusError::new(ErrorCode::InvalidTransition, "cannot suspend terminal instance"));
+                    }
+                    inst.status = InstanceStatus::Suspended;
+                    let graph = self.content.graphs.get(&inst.graph_id);
+                    let gpol = graph.map(|g| g.suspension_policy).unwrap_or(SuspensionPolicy::Continue);
+                    let reqs: Vec<(String, SuspensionPolicy)> = inst
+                        .occurrences
+                        .values()
+                        .flat_map(|o| {
+                            let pol = graph
+                                .and_then(|g| g.nodes.get(&o.node_id))
+                                .and_then(|n| n.suspension_policy)
+                                .unwrap_or(gpol);
+                            o.request_ids.iter().map(move |rid| (rid.clone(), pol))
+                        })
+                        .collect();
+                    (inst.graph_id.clone(), gpol, reqs)
+                };
+                // Spec 7.2: "Active requests shall follow their configured suspension policy."
+                for (req_id, pol) in open_req_ids {
+                    if pol == SuspensionPolicy::Cancel {
+                        if let Some(req) = self.outbox.get_mut(&req_id) {
+                            if !req.status.is_terminal() {
+                                req.status = RequestStatus::CancelRequested;
+                            }
+                        }
+                    }
                 }
-                inst.status = InstanceStatus::Suspended;
+                self.event_index.touch(&inst_id);
+                let vis = self.content.graphs.get(&graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
+                self.emit_event(
+                    JournalEventType::GraphSuspended,
+                    &inst_id,
+                    None,
+                    None,
+                    Value::map([
+                        ("graph_id", graph_id.as_str().into()),
+                        ("issuer_id", issuer_id.unwrap_or("").into()),
+                        ("suspension_policy", graph_policy.as_str().into()),
+                    ]),
+                    vec![],
+                    &vis,
+                );
             }
             Some(InputType::ResumeInstance) => {
                 let inst_id = s("instance_id");
-                let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
-                if inst.status != InstanceStatus::Suspended {
-                    return Err(NexusError::new(ErrorCode::InvalidTransition, "instance is not suspended"));
-                }
-                inst.status = InstanceStatus::Running;
+                let graph_id = {
+                    let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                    if inst.status != InstanceStatus::Suspended {
+                        return Err(NexusError::new(ErrorCode::InvalidTransition, "instance is not suspended"));
+                    }
+                    inst.status = InstanceStatus::Running;
+                    inst.graph_id.clone()
+                };
+                self.event_index.touch(&inst_id);
+                let vis = self.content.graphs.get(&graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
+                self.emit_event(
+                    JournalEventType::GraphResumed,
+                    &inst_id,
+                    None,
+                    None,
+                    Value::map([
+                        ("graph_id", graph_id.as_str().into()),
+                        ("issuer_id", issuer_id.unwrap_or("").into()),
+                    ]),
+                    vec![],
+                    &vis,
+                );
             }
             Some(InputType::CancelInstance) => {
                 let inst_id = payload
@@ -2168,7 +2226,7 @@ impl OmenDomain {
                             entities: Vec::new(),
                             replacement_history: Vec::new(),
                         });
-                        rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause, tick));
+                        rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause.clone(), tick));
                         rec.entities = vec![new_ent.clone()];
                         old
                     }
@@ -2179,12 +2237,29 @@ impl OmenDomain {
                             entities: Vec::new(),
                             replacement_history: Vec::new(),
                         });
-                        rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause, tick));
+                        rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause.clone(), tick));
                         rec.entities = vec![new_ent.clone()];
                         old
                     }
                 };
                 self.event_index.touch(&inst_id);
+                let vis = self.role_event_visibility(&inst_id, &role_id);
+                self.emit_event(
+                    JournalEventType::BindingReplaced,
+                    &inst_id,
+                    None,
+                    None,
+                    Value::map([
+                        ("role_id", role_id.as_str().into()),
+                        ("arc_id", arc_opt.as_deref().map_or(Value::Null, Value::from)),
+                        ("old_entities", Value::List(old.iter().map(|e| e.as_str().into()).collect())),
+                        ("new_entities", Value::List(vec![new_ent.as_str().into()])),
+                        ("cause", cause.as_str().into()),
+                        ("issuer_id", issuer_id.unwrap_or("").into()),
+                    ]),
+                    vec![],
+                    &vis,
+                );
                 let hold = rdef.hold.clone();
                 for e in old.iter().filter(|e| **e != new_ent) {
                     self.release_hold(&inst_id, &role_id, e);
@@ -2680,6 +2755,23 @@ impl OmenDomain {
                             occ.bindings.insert(rid.clone(), new_ents.clone());
                             occ.bindings.clone()
                         };
+                        let vis = self.role_event_visibility(inst_id, &rid);
+                        self.emit_event(
+                            JournalEventType::BindingReplaced,
+                            inst_id,
+                            Some(&node.id),
+                            Some(occ_id),
+                            Value::map([
+                                ("role_id", rid.as_str().into()),
+                                ("arc_id", if rdef.binding_scope == BindingScope::Arc { node.arc_id.as_str().into() } else { Value::Null }),
+                                ("old_entities", Value::List(old_ents.iter().map(|e| e.as_str().into()).collect())),
+                                ("new_entities", Value::List(new_ents.iter().map(|e| e.as_str().into()).collect())),
+                                ("cause", "FAILURE_SUBSTITUTION".into()),
+                                ("issuer_id", "".into()),
+                            ]),
+                            vec![],
+                            &vis,
+                        );
                         for e in old_ents.iter().filter(|e| !new_ents.contains(e)) {
                             self.release_hold(inst_id, &rid, e);
                         }
@@ -3559,6 +3651,7 @@ impl OmenDomain {
                         }
                     }
                 }
+                let mut replaced_records: Vec<(String, Option<String>, Vec<String>, Vec<String>)> = Vec::new();
                 {
                     let tick = self.tick;
                     let inst = self.instances.get_mut(&iid).unwrap();
@@ -3567,7 +3660,8 @@ impl OmenDomain {
                             BindingScope::Instance => {
                                 let rec = inst.bindings.entry(r.clone()).or_insert_with(|| BindingRecord { role_id: r.clone(), entities: Vec::new(), replacement_history: Vec::new() });
                                 if !old.is_empty() {
-                                    rec.replacement_history.push((old, ents.clone(), REBOUND_UNAVAILABLE.into(), tick));
+                                    rec.replacement_history.push((old.clone(), ents.clone(), REBOUND_UNAVAILABLE.into(), tick));
+                                    replaced_records.push((r.clone(), None, old, ents.clone()));
                                 }
                                 rec.entities = ents;
                             }
@@ -3579,7 +3673,8 @@ impl OmenDomain {
                                     .entry(r.clone())
                                     .or_insert_with(|| BindingRecord { role_id: r.clone(), entities: Vec::new(), replacement_history: Vec::new() });
                                 if !old.is_empty() {
-                                    rec.replacement_history.push((old, ents.clone(), REBOUND_UNAVAILABLE.into(), tick));
+                                    rec.replacement_history.push((old.clone(), ents.clone(), REBOUND_UNAVAILABLE.into(), tick));
+                                    replaced_records.push((r.clone(), Some(node_arc.clone()), old, ents.clone()));
                                 }
                                 rec.entities = ents;
                             }
@@ -3593,6 +3688,25 @@ impl OmenDomain {
                     *inst.repeat_selected_counts.entry(occ.repeat_key.clone()).or_insert(0) += 1;
                     inst.repeat_last_tick.insert(occ.repeat_key.clone(), self.tick);
                     inst.occurrences.insert(occ_id.clone(), occ);
+                }
+                for (rid, arc_id, old_ents, new_ents) in replaced_records {
+                    let vis = self.role_event_visibility(&iid, &rid);
+                    self.emit_event(
+                        JournalEventType::BindingReplaced,
+                        &iid,
+                        Some(&nid),
+                        Some(&occ_id),
+                        Value::map([
+                            ("role_id", rid.as_str().into()),
+                            ("arc_id", arc_id.as_deref().map_or(Value::Null, Value::from)),
+                            ("old_entities", Value::List(old_ents.iter().map(|e| e.as_str().into()).collect())),
+                            ("new_entities", Value::List(new_ents.iter().map(|e| e.as_str().into()).collect())),
+                            ("cause", REBOUND_UNAVAILABLE.into()),
+                            ("issuer_id", "".into()),
+                        ]),
+                        vec![],
+                        &vis,
+                    );
                 }
                 self.selection_traces.insert(
                     occ_id.clone(),
@@ -4592,6 +4706,27 @@ impl OmenDomain {
     // ---------------------------------------------------------------- Introspection, Reachability & Counterfactuals
 
     /// Read-only pending outbox requests (spec 22).
+    /// True when `req` belongs to a suspended graph instance whose effective suspension policy is `Hold`
+    /// (spec 7.2: "Active requests shall follow their configured suspension policy").
+    pub(crate) fn is_request_held_by_suspension(&self, req: &ExternalRequest) -> bool {
+        let Some(inst) = self.instances.get(&req.instance_id) else {
+            return false;
+        };
+        if inst.status != InstanceStatus::Suspended {
+            return false;
+        }
+        let Some(graph) = self.content.graphs.get(&inst.graph_id) else {
+            return false;
+        };
+        let pol = inst
+            .occurrences
+            .get(&req.occurrence_id)
+            .and_then(|o| graph.nodes.get(&o.node_id))
+            .and_then(|n| n.suspension_policy)
+            .unwrap_or(graph.suspension_policy);
+        pol == SuspensionPolicy::Hold
+    }
+
     pub fn read_pending_requests(&self, adapter_filter: Option<&str>) -> Vec<ExternalRequest> {
         self.outbox
             .values()
@@ -6209,10 +6344,16 @@ impl OmenDomain {
         let named = |e: &NarrativeEvent, k: &str| e.payload.get(k).and_then(Value::as_str).map(str::to_string);
         let mut of_type: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         let mut terminal_records: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut binding_replaced_counts: BTreeMap<String, usize> = BTreeMap::new();
         for e in &self.journal {
             let key = match e.event_type.as_str() {
-                "graph.instantiated" | "graph.resolved" | "graph.cancelled" | "graph.failed" => Some(e.instance_id.clone()),
+                "graph.instantiated" | "graph.suspended" | "graph.resumed" | "graph.resolved" | "graph.cancelled" | "graph.failed" => Some(e.instance_id.clone()),
                 "graph.milestone_blocked" => named(e, "group_id").map(|g| format!("{}|{g}", e.instance_id)),
+                "binding.replaced" => named(e, "role_id").map(|r| {
+                    let k = format!("{}|{r}", e.instance_id);
+                    *binding_replaced_counts.entry(k.clone()).or_insert(0) += 1;
+                    k
+                }),
                 "node.selected" => e.occurrence_id.clone(),
                 "node.resolved" | "node.expired" | "node.invalidated" | "node.failed" | "node.cancelled" => {
                     if let Some(o) = e.occurrence_id.as_deref() {
@@ -6467,11 +6608,26 @@ impl OmenDomain {
             }
             let iid = &inst.instance_id;
             if !recorded("graph.instantiated", iid)
+                || (inst.status == InstanceStatus::Suspended && !recorded("graph.suspended", iid))
                 || (inst.status == InstanceStatus::Resolved && !recorded("graph.resolved", iid))
                 || (inst.status == InstanceStatus::Cancelled && !recorded("graph.cancelled", iid))
                 || (inst.status == InstanceStatus::Failed && !recorded("graph.failed", iid))
             {
                 return broken(8, format!("instance {iid} is {} with no record of the command or epoch that made it so", inst.status.as_str()));
+            }
+            for (rid, b) in &inst.bindings {
+                let recorded_n = binding_replaced_counts.get(&format!("{iid}|{rid}")).copied().unwrap_or(0);
+                if b.replacement_history.len() > recorded_n {
+                    return broken(8, format!("role {rid} of instance {iid} has {} replacements but only {recorded_n} binding.replaced audit records", b.replacement_history.len()));
+                }
+            }
+            for arc_map in inst.arc_bindings.values() {
+                for (rid, b) in arc_map {
+                    let recorded_n = binding_replaced_counts.get(&format!("{iid}|{rid}")).copied().unwrap_or(0);
+                    if b.replacement_history.len() > recorded_n {
+                        return broken(8, format!("arc role {rid} of instance {iid} has {} replacements but only {recorded_n} binding.replaced audit records", b.replacement_history.len()));
+                    }
+                }
             }
             if let Some(group) = inst.blocked_milestones.iter().find(|g| !recorded("graph.milestone_blocked", &format!("{iid}|{g}"))) {
                 return broken(8, format!("instance {iid} has outcome group {group} blocked with no record of MILESTONE_BLOCKED"));

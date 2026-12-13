@@ -198,6 +198,30 @@ fn invariant_8_narrative_state_changes_arise_from_authorized_commands_or_committ
     o.outcome_id = None;
     dom.instances.get_mut(&inst).unwrap().occurrences.insert(o.occurrence_id.clone(), o);
     refused(&dom, 8);
+    // Spec 24.3, 30.1 inv 8 (tw 520): a suspended instance with no graph.suspended audit record fails invariant 8.
+    let (mut dom, _, inst) = run();
+    dom.instances.get_mut(&inst).unwrap().status = omen::InstanceStatus::Suspended;
+    refused(&dom, 8);
+    // A command-caused suspend and resume keep invariant 8 satisfied, while stripping the audit record breaks it.
+    let (mut dom, w, _) = run();
+    let inst2 = dom.instantiate_graph("t:g", BTreeMap::from([("judge".into(), "p:1".into())]), "cmd:s2").unwrap();
+    dom.process_epoch(&w, 2).unwrap();
+    dom.submit_input("cmd:susp", "core:suspend_instance", None, Value::map([("instance_id", inst2.as_str().into())])).unwrap();
+    dom.check_invariants().unwrap();
+    dom.journal.retain(|e| e.event_type != "graph.suspended");
+    for (i, e) in dom.journal.iter_mut().enumerate() {
+        e.sequence = i as u64 + 1;
+        e.event_id = format!("cng:event:{}", e.sequence);
+        e.cause_event_refs.clear();
+    }
+    refused(&dom, 8);
+    // A replaced binding with no binding.replaced audit record fails invariant 8.
+    let (mut dom, _, inst) = run();
+    let b = dom.instances.get_mut(&inst).unwrap().bindings.get_mut("t:clerk").unwrap();
+    let old = b.entities.clone();
+    b.entities = vec!["p:2".into()];
+    b.replacement_history.push((old, vec!["p:2".into()], "manual".into(), 0));
+    refused(&dom, 8);
 }
 
 #[test]

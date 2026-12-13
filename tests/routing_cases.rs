@@ -540,3 +540,100 @@ fn om_r03_t2_non_dynamic_roles_with_require_available_false_stay_equivalent_when
     p.world.set_belief("person:a", "example:clue", true);
     assert_eq!(p.tick(), names(&["example:wait_clue"]), "tick 3: indexed and full scan both see required_fact satisfied");
 }
+
+#[test]
+fn a_suspended_instance_s_requests_follow_their_suspension_policy() {
+    // Spec 7.2 (tw 543): "Active requests shall follow their configured suspension policy."
+    // Three policies from content JSON: hold (hidden from NarrativeRunner::pending_requests until resume),
+    // cancel (marked CancelRequested on suspend), continue (remains dispatchable while suspended).
+    use nexus::{json, ErrorCode, NarrativeRunner};
+    use omen::load;
+
+    // Invalid suspension_policy in content JSON is refused InvalidSchema.
+    let bad = json::parse(r#"{"pack_id":"t:bad","graphs":{"t:g":{"suspension_policy":"bogus","nodes":[]}}}"#).unwrap();
+    assert_eq!(load::content_pack(&bad).unwrap_err().code, ErrorCode::InvalidSchema);
+
+    let pack_json = json::parse(r#"{
+        "pack_id": "t:susp_policies",
+        "graphs": {
+            "t:hold_graph": {
+                "suspension_policy": "hold",
+                "nodes": [
+                    {"id": "t:ask_hold", "kind": "world_action",
+                     "start_effects": [{"type": "request_world_action", "action": "t:do_hold"}],
+                     "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]},
+                    {"id": "t:ask_override_cancel", "kind": "world_action",
+                     "suspension_policy": "cancel",
+                     "start_effects": [{"type": "request_world_action", "action": "t:do_cancel"}],
+                     "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]}
+                ],
+                "completion_condition": {"op": "lit", "value": "false"}
+            },
+            "t:cancel_graph": {
+                "suspension_policy": "cancel",
+                "nodes": [
+                    {"id": "t:ask_cancel", "kind": "world_action",
+                     "start_effects": [{"type": "request_world_action", "action": "t:do_cancel2"}],
+                     "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]}
+                ],
+                "completion_condition": {"op": "lit", "value": "false"}
+            },
+            "t:continue_graph": {
+                "suspension_policy": "continue",
+                "nodes": [
+                    {"id": "t:ask_cont", "kind": "world_action",
+                     "start_effects": [{"type": "request_world_action", "action": "t:do_cont"}],
+                     "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]}
+                ],
+                "completion_condition": {"op": "lit", "value": "false"}
+            }
+        }
+    }"#).unwrap();
+    let pack = load::content_pack(&pack_json).unwrap();
+    let world = ReferenceNarrativeWorld::new("w:susp");
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d:susp", "w:susp", 1), pack.clone(), &world.capabilities).unwrap();
+    let i_hold = dom.instantiate_graph("t:hold_graph", BTreeMap::new(), "cmd:i1").unwrap();
+    let i_cancel = dom.instantiate_graph("t:cancel_graph", BTreeMap::new(), "cmd:i2").unwrap();
+    let i_cont = dom.instantiate_graph("t:continue_graph", BTreeMap::new(), "cmd:i3").unwrap();
+    dom.process_epoch(&world, 16).unwrap();
+
+    // Before suspend: all 4 requests are pending and listed by NarrativeRunner::pending_requests.
+    let pending_actions = |d: &OmenDomain| -> Vec<String> {
+        let mut acts: Vec<String> = NarrativeRunner::pending_requests(d)
+            .into_iter()
+            .map(|v| v.get("action_type").and_then(Value::as_str).unwrap().to_string())
+            .collect();
+        acts.sort();
+        acts
+    };
+    assert_eq!(pending_actions(&dom), vec!["t:do_cancel", "t:do_cancel2", "t:do_cont", "t:do_hold"]);
+
+    // Suspend all three instances.
+    dom.submit_input("cmd:s1", "core:suspend_instance", None, Value::map([("instance_id", i_hold.as_str().into())])).unwrap();
+    dom.submit_input("cmd:s2", "core:suspend_instance", None, Value::map([("instance_id", i_cancel.as_str().into())])).unwrap();
+    dom.submit_input("cmd:s3", "core:suspend_instance", None, Value::map([("instance_id", i_cont.as_str().into())])).unwrap();
+
+    // Only t:do_cont (Continue) stays dispatchable while suspended!
+    // t:do_hold (Hold) is still Pending in outbox, hidden from NarrativeRunner::pending_requests until resume.
+    // t:do_cancel (node override Cancel) and t:do_cancel2 (graph Cancel) are CancelRequested!
+    assert_eq!(pending_actions(&dom), vec!["t:do_cont"]);
+    let status_of = |d: &OmenDomain, act: &str| d.outbox.values().find(|r| r.action_type == act).unwrap().status;
+    assert_eq!(status_of(&dom, "t:do_hold"), omen::RequestStatus::Pending);
+    assert_eq!(status_of(&dom, "t:do_cancel"), omen::RequestStatus::CancelRequested);
+    assert_eq!(status_of(&dom, "t:do_cancel2"), omen::RequestStatus::CancelRequested);
+    assert_eq!(status_of(&dom, "t:do_cont"), omen::RequestStatus::Pending);
+
+    // Save/restore while suspended preserves the held/cancelled/continued dispositions.
+    let cp = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("d:susp", "w:susp", 1), pack, &world.capabilities).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(pending_actions(&restored), vec!["t:do_cont"]);
+    assert_eq!(status_of(&restored, "t:do_hold"), omen::RequestStatus::Pending);
+    assert_eq!(status_of(&restored, "t:do_cancel"), omen::RequestStatus::CancelRequested);
+
+    // Resuming i_hold makes t:do_hold dispatchable again, while t:do_cancel stays CancelRequested.
+    restored.submit_input("cmd:r1", "core:resume_instance", None, Value::map([("instance_id", i_hold.as_str().into())])).unwrap();
+    assert_eq!(pending_actions(&restored), vec!["t:do_cont", "t:do_hold"]);
+    assert_eq!(status_of(&restored, "t:do_cancel"), omen::RequestStatus::CancelRequested);
+    restored.check_invariants().unwrap();
+}

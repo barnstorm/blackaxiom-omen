@@ -227,7 +227,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
     fn pending_requests(&self) -> Vec<Value> {
         self.read_pending_requests(None)
             .iter()
-            .filter(|r| r.status != crate::state::RequestStatus::CancelRequested)
+            .filter(|r| r.status != crate::state::RequestStatus::CancelRequested && !self.is_request_held_by_suspension(r))
             .map(|r| {
                 let actor_id = r.parameters.get("actor_id").and_then(Value::as_str).map_or(Value::Null, Value::from);
                 let graph_id = self.instances.get(&r.instance_id).map_or(Value::Null, |i| i.graph_id.as_str().into());

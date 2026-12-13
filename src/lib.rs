@@ -32,7 +32,7 @@ pub use provider::{EntityTypeAnswer, ReferenceNarrativeWorld, WorldView};
 pub use schema::{
     ArchivedReferencePolicy, BindingCorrelation, BindingScope, ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind, EdgeScope,
     EscalationStep, FailurePolicy, GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect,
-    NodeDef, NodeKind, ObligationDef, MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, ResolutionScope, RepeatScope, RetentionLimits, RoleDef, RoleMode,
+    NodeDef, NodeKind, ObligationDef, MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, ResolutionScope, RepeatScope, RetentionLimits, RoleDef, RoleMode, SuspensionPolicy,
 };
 pub use state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,

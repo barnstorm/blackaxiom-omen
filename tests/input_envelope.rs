@@ -187,3 +187,130 @@ fn om_r02_t2_provider_submit_validates_issuer_expected_revisions_and_execution_e
     assert_eq!(ok2.status, Status::Completed);
     assert_eq!(dom.instances.len(), 2);
 }
+
+#[test]
+fn an_administrative_input_writes_its_audit_record() {
+    // Spec 24.3, 22.1 (tw 520): core:suspend_instance, core:resume_instance, and core:replace_binding
+    // each emit an audit journal record carrying instance, actor/issuer and cause, surviving save/restore.
+    let mut cfg = DomainConfig::new("d", "inquiry_world", 1);
+    cfg.authorized_issuers.insert("host:admin".into());
+    let mut dom = OmenDomain::create_domain(cfg, scenario::inquiry_pack(), &caps()).unwrap();
+    let mut w = omen::provider::ReferenceNarrativeWorld::new("inquiry_world");
+    w.add_entity("person:reviewer", "individual", true);
+    w.add_entity("person:w1", "individual", true);
+    w.add_entity("person:w2", "individual", true);
+    w.set_belief("person:w1", "example:report_location", true);
+    w.set_belief("person:w2", "example:report_location", true);
+    w.set_relationship("person:w1", "person:reviewer", "example:trust", 80);
+    w.set_relationship("person:w2", "person:reviewer", "example:trust", 80);
+    w.emit_event("example:review_requested", Value::map([]));
+    let inst = dom
+        .submit_input_as(
+            "cmd:inst",
+            INSTANTIATE,
+            "host:admin",
+            None,
+            Value::map([("graph_id", "example:inquiry".into()), ("context", Value::map([("reviewer_id", "person:reviewer".into())]))]),
+        )
+        .unwrap()
+        .message;
+    // Run one epoch so open_inquiry and identify_witness bind example:witness to person:w1.
+    dom.process_epoch(&w, 2).unwrap();
+
+    // 1. Suspend instance -> graph.suspended audit record.
+    dom.submit_input_as("cmd:susp", "core:suspend_instance", "host:admin", None, Value::map([("instance_id", inst.as_str().into())])).unwrap();
+    let susp_ev = dom
+        .journal
+        .iter()
+        .find(|e| e.event_type == "graph.suspended" && e.instance_id == inst)
+        .expect("core:suspend_instance must write graph.suspended audit record");
+    assert_eq!(susp_ev.payload.get("graph_id").and_then(Value::as_str), Some("example:inquiry"));
+    assert_eq!(susp_ev.payload.get("issuer_id").and_then(Value::as_str), Some("host:admin"));
+
+    // 2. Resume instance -> graph.resumed audit record.
+    dom.submit_input_as("cmd:res", "core:resume_instance", "host:admin", None, Value::map([("instance_id", inst.as_str().into())])).unwrap();
+    let res_ev = dom
+        .journal
+        .iter()
+        .find(|e| e.event_type == "graph.resumed" && e.instance_id == inst)
+        .expect("core:resume_instance must write graph.resumed audit record");
+    assert_eq!(res_ev.payload.get("graph_id").and_then(Value::as_str), Some("example:inquiry"));
+    assert_eq!(res_ev.payload.get("issuer_id").and_then(Value::as_str), Some("host:admin"));
+
+    // 3. Replace binding -> binding.replaced audit record.
+    dom.submit_input_as(
+        "cmd:rep",
+        "core:replace_binding",
+        "host:admin",
+        None,
+        Value::map([
+            ("instance_id", inst.as_str().into()),
+            ("role_id", "example:witness".into()),
+            ("entity_id", "person:w2".into()),
+            ("cause", "recused".into()),
+        ]),
+    )
+    .unwrap();
+    let rep_ev = dom
+        .journal
+        .iter()
+        .find(|e| e.event_type == "binding.replaced" && e.instance_id == inst)
+        .expect("core:replace_binding must write binding.replaced audit record");
+    assert_eq!(rep_ev.payload.get("role_id").and_then(Value::as_str), Some("example:witness"));
+    assert_eq!(rep_ev.payload.get("cause").and_then(Value::as_str), Some("recused"));
+    assert_eq!(rep_ev.payload.get("issuer_id").and_then(Value::as_str), Some("host:admin"));
+    assert_eq!(rep_ev.payload.get("old_entities"), Some(&Value::List(vec!["person:w1".into()])));
+    assert_eq!(rep_ev.payload.get("new_entities"), Some(&Value::List(vec!["person:w2".into()])));
+
+    // Audit records survive checkpoint and restore and pass all invariants.
+    let cp = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(dom.cfg.clone(), scenario::inquiry_pack(), &caps()).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    restored.check_invariants().unwrap();
+    assert!(restored.journal.iter().any(|e| e.event_type == "graph.suspended" && e.instance_id == inst));
+    assert!(restored.journal.iter().any(|e| e.event_type == "graph.resumed" && e.instance_id == inst));
+    assert!(restored.journal.iter().any(|e| e.event_type == "binding.replaced" && e.instance_id == inst));
+}
+
+#[test]
+fn a_cancel_input_cancels_the_instance_and_its_occurrences_and_requests() {
+    // Spec 7.2, 22.1 (tw 543): core:cancel_instance transitions the instance to Cancelled, cancels open
+    // occurrences, marks their requests CancelRequested (removed from NarrativeRunner::pending_requests),
+    // releases reservations, records graph.cancelled and node.cancelled, and forbids new selections.
+    let mut w = omen::provider::ReferenceNarrativeWorld::new("inquiry_world");
+    w.add_entity("person:reviewer", "individual", true);
+    w.add_entity("person:w1", "individual", true);
+    w.set_belief("person:w1", "example:report_location", true);
+    w.set_relationship("person:w1", "person:reviewer", "example:trust", 80);
+    w.emit_event("example:review_requested", Value::map([]));
+    let mut dom = domain();
+    let inst = dom
+        .instantiate_graph("example:inquiry", BTreeMap::from([("reviewer_id".into(), "person:reviewer".into())]), "cmd:inst")
+        .unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(NarrativeRunner::pending_requests(&dom).len(), 1, "reveal_report has one pending world request");
+    let req_id = dom.read_pending_requests(Some("world"))[0].request_id.clone();
+
+    let r = dom
+        .submit_input("cmd:cancel", "core:cancel_instance", None, Value::map([("instance_id", inst.as_str().into()), ("reason", "aborted".into())]))
+        .unwrap();
+    assert_eq!(r.status, Status::Completed);
+    assert_eq!(dom.instances[&inst].status, InstanceStatus::Cancelled);
+    assert!(dom.instances[&inst].occurrences.values().all(|o| o.status.is_terminal()));
+    assert!(dom.instances[&inst].occurrences.values().any(|o| o.status == omen::OccurrenceStatus::Cancelled));
+    assert_eq!(dom.outbox[&req_id].status, omen::RequestStatus::CancelRequested);
+    assert!(NarrativeRunner::pending_requests(&dom).is_empty(), "cancel_requested requests are not listed for dispatch");
+    assert!(dom.reservations.is_empty());
+    assert!(dom.journal.iter().any(|e| e.event_type == "graph.cancelled" && e.instance_id == inst));
+    assert!(dom.journal.iter().any(|e| e.event_type == "node.cancelled" && e.instance_id == inst));
+    // Re-cancelling or suspending a cancelled instance is refused.
+    assert_eq!(
+        dom.submit_input("cmd:cancel2", "core:cancel_instance", None, Value::map([("instance_id", inst.as_str().into())])).unwrap_err().code,
+        ErrorCode::InvalidTransition
+    );
+    assert_eq!(
+        dom.submit_input("cmd:susp", "core:suspend_instance", None, Value::map([("instance_id", inst.as_str().into())])).unwrap_err().code,
+        ErrorCode::InvalidTransition
+    );
+    dom.check_invariants().unwrap();
+}

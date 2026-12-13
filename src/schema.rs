@@ -36,6 +36,29 @@ pub enum ControlPolicy {
     Scripted,
 }
 
+/// What a graph instance's open external requests do when the instance is suspended (spec 7.2: "Active requests
+/// shall follow their configured suspension policy").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SuspensionPolicy {
+    /// Leave pending and in-flight requests dispatchable while the instance is suspended (default).
+    #[default]
+    Continue,
+    /// Hold pending requests back from dispatch (`NarrativeRunner::pending_requests`) until the instance resumes.
+    Hold,
+    /// Mark open non-terminal requests `cancel_requested` when the instance is suspended.
+    Cancel,
+}
+
+impl SuspensionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SuspensionPolicy::Continue => "continue",
+            SuspensionPolicy::Hold => "hold",
+            SuspensionPolicy::Cancel => "cancel",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeKind {
     Requires,
@@ -243,6 +266,9 @@ pub struct NodeDef {
     /// What a late result arriving after the request or occurrence reached a terminal state does (spec 16.2).
     /// Overrides graph and domain configuration when set.
     pub late_result_policy: Option<LateResultPolicy>,
+    /// What this node's open requests do when its graph instance is suspended (spec 7.2). Inherits
+    /// `GraphDef::suspension_policy` when `None`.
+    pub suspension_policy: Option<SuspensionPolicy>,
     pub start_effects: Vec<NarrativeEffect>,
     pub outcomes: Vec<OutcomeDef>,
     pub visibility_policy: String,
@@ -267,6 +293,7 @@ impl NodeDef {
             timeout_outcome: None,
             failure_policy: FailurePolicy::Fail,
             late_result_policy: None,
+            suspension_policy: None,
             start_effects: Vec::new(),
             outcomes: Vec::new(),
             visibility_policy: crate::vocabulary::PUBLIC_POLICY.into(),
@@ -584,6 +611,8 @@ pub struct GraphDef {
     pub obligations: BTreeMap<String, ObligationDef>,
     pub outcome_groups: Vec<OutcomeGroupDef>,
     pub default_policy: ControlPolicy,
+    /// Graph-level default disposition for open requests when an instance is suspended (spec 7.2).
+    pub suspension_policy: SuspensionPolicy,
     /// Graph-level default disposition for late request results (spec 16.2). Overrides domain configuration.
     pub late_result_policy: Option<LateResultPolicy>,
     /// Whether the scheduler may use a demonstrably valid assignment from a partial binding search when the
@@ -614,6 +643,7 @@ impl GraphDef {
             obligations: BTreeMap::new(),
             outcome_groups: Vec::new(),
             default_policy: ControlPolicy::Hybrid,
+            suspension_policy: SuspensionPolicy::Continue,
             late_result_policy: None,
             allow_partial_binding_search: false,
             completion_condition: CondExpr::AllObligationsDisposed,
