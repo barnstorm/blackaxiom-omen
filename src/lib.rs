@@ -29,7 +29,7 @@ pub use logic::{CondExpr, EvalResult, EventScope, TriBool};
 pub use nexus_world::ProviderView;
 pub use provider::{EntityTypeAnswer, ReferenceNarrativeWorld, WorldView};
 pub use schema::{
-    ArchivedReferencePolicy, ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind,
+    ArchivedReferencePolicy, BindingScope, ConstraintDef, ContentPack, ControlPolicy, DeadlineDisposition, EdgeDef, EdgeKind,
     EscalationStep, FailurePolicy, GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect,
     NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, RetentionLimits, RoleDef, RoleMode,
 };

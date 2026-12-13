@@ -390,7 +390,10 @@ pub struct GraphInstance {
     pub graph_id: String,
     pub status: InstanceStatus,
     pub context: BTreeMap<String, Value>,
+    /// Instance-scoped role bindings (spec 11: `BindingScope::Instance`).
     pub bindings: BTreeMap<String, BindingRecord>,
+    /// Arc-scoped role bindings: `arc_id -> (role_id -> BindingRecord)` (spec 11: `BindingScope::Arc`).
+    pub arc_bindings: BTreeMap<String, BTreeMap<String, BindingRecord>>,
     pub occurrences: BTreeMap<String, Occurrence>,
     pub obligations: BTreeMap<String, ObligationRecord>,
     pub assertions: BTreeMap<String, AssertionRecord>,
@@ -463,6 +466,7 @@ impl GraphInstance {
             status: InstanceStatus::Running,
             context,
             bindings: BTreeMap::new(),
+            arc_bindings: BTreeMap::new(),
             occurrences: BTreeMap::new(),
             obligations: BTreeMap::new(),
             assertions: BTreeMap::new(),
@@ -924,6 +928,19 @@ impl GraphInstance {
                 m.insert("consumed_events".into(), Value::Map(self.consumed_events.iter().map(|(c, ids)| (c.clone(), strs(ids.iter().cloned()))).collect()));
             }
         }
+        if !self.arc_bindings.is_empty() {
+            if let Value::Map(m) = &mut val {
+                m.insert(
+                    "arc_bindings".into(),
+                    Value::Map(
+                        self.arc_bindings
+                            .iter()
+                            .map(|(arc, roles)| (arc.clone(), Value::Map(roles.iter().map(|(r, b)| (r.clone(), b.to_value())).collect())))
+                            .collect(),
+                    ),
+                );
+            }
+        }
         // Likewise only when events are left in the world's journal.
         if !self.paged_events.is_empty() {
             if let Value::Map(m) = &mut val {
@@ -947,6 +964,14 @@ impl GraphInstance {
             status: status(v, "status", InstanceStatus::parse, "instance status")?,
             context,
             bindings: record_map(v, "bindings", BindingRecord::from_value)?,
+            arc_bindings: match v.get("arc_bindings") {
+                None => BTreeMap::new(),
+                Some(Value::Map(m)) => m
+                    .iter()
+                    .map(|(arc, rm)| Ok((arc.clone(), record_map(&Value::map([("r", rm.clone())]), "r", BindingRecord::from_value)?)))
+                    .collect::<Result<_>>()?,
+                Some(_) => return Err(bad("field \"arc_bindings\" must be a map")),
+            },
             occurrences: occurrences.into_iter().map(|o| (o.occurrence_id.clone(), o)).collect(),
             obligations: obligations.into_iter().map(|o| (o.obligation_id.clone(), o)).collect(),
             assertions: assertions.into_iter().map(|a| (a.assertion_id.clone(), a)).collect(),

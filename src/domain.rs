@@ -7,7 +7,7 @@ use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBo
 use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
-    ArchivedReferencePolicy, ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope, RetentionLimits, RoleMode,
+    ArchivedReferencePolicy, BindingScope, ContentPack, ControlPolicy, EdgeKind, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope, RetentionLimits, RoleMode,
 };
 use crate::state::{
     AssertionRecord, BindingRecord, BindingReference, DisclosureRecord, ExternalRequest, GraphInstance,
@@ -887,6 +887,39 @@ impl OmenDomain {
                             code: "UNKNOWN_REFERENCE".into(),
                             message: format!("node {nid}: its failure policy commits outcome {outcome}, which the node does not have"),
                         });
+                    }
+                }
+                if let FailurePolicy::Substitute { role, max_substitutions } = &node.failure_policy {
+                    if *max_substitutions == 0 {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: nid.clone(),
+                            severity: "error".into(),
+                            code: "INVALID_SCHEMA".into(),
+                            message: format!("node {nid}: substitute failure policy needs max_substitutions >= 1"),
+                        });
+                    }
+                    if !role.is_empty() {
+                        match g.roles.get(role) {
+                            None => diagnostics.push(ValidationDiagnostic {
+                                definition_id: nid.clone(),
+                                severity: "error".into(),
+                                code: "UNKNOWN_REFERENCE".into(),
+                                message: format!("node {nid}: substitute failure policy names unknown role {role}"),
+                            }),
+                            Some(_) if !node.roles.contains(role) => diagnostics.push(ValidationDiagnostic {
+                                definition_id: nid.clone(),
+                                severity: "error".into(),
+                                code: "UNKNOWN_REFERENCE".into(),
+                                message: format!("node {nid}: substitute failure policy names role {role}, which the node does not bind"),
+                            }),
+                            Some(rd) if !rd.replacement_allowed => diagnostics.push(ValidationDiagnostic {
+                                definition_id: nid.clone(),
+                                severity: "error".into(),
+                                code: "INVALID_SCHEMA".into(),
+                                message: format!("node {nid}: substitute failure policy targets role {role}, which forbids replacement"),
+                            }),
+                            Some(_) => {}
+                        }
                     }
                 }
                 if is_statically_contradictory(&node.eligibility) {
@@ -1896,35 +1929,92 @@ impl OmenDomain {
                 );
             }
             Some(InputType::ReplaceBinding) => {
-                // AT-11: Explicit binding replacement preserving replacement history.
+                // AT-11, OM-R01.T1: Explicit binding replacement enforcing replacement_allowed, binding_scope,
+                // in-flight irreversible request guard (spec 11), cardinality, distinct_from, and live world eligibility.
                 let (inst_id, role_id, new_ent, cause) = (s("instance_id"), s("role_id"), s("entity_id"), s("cause"));
+                let arc_opt = payload.get("arc_id").and_then(Value::as_str).map(str::to_string);
                 let tick = self.tick;
-                let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
-                let g = &self.content.graphs[&inst.graph_id];
-                let rdef = g.roles.get(&role_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown role {role_id}")))?;
+                let (graph_id, rdef) = {
+                    let inst = self.instances.get(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                    let g = self.content.graphs.get(&inst.graph_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown graph {}", inst.graph_id)))?;
+                    let rdef = g.roles.get(&role_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown role {role_id}")))?.clone();
+                    (inst.graph_id.clone(), rdef)
+                };
                 if !rdef.replacement_allowed {
                     return Err(NexusError::new(ErrorCode::NotAuthorised, format!("role {role_id} forbids replacement")));
                 }
-                // The binding the replacement leaves must still meet its role (spec 30.1 invariant 7): one entity for
-                // a role that takes it, and not one a role it must be distinct from has.
+                if rdef.binding_scope == BindingScope::Occurrence {
+                    return Err(NexusError::new(ErrorCode::InvalidTransition, format!("role {role_id} has occurrence scope and cannot be replaced at instance scope")));
+                }
+                if rdef.binding_scope == BindingScope::Arc && arc_opt.is_none() {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("arc-scoped role {role_id} requires \"arc_id\" for replacement")));
+                }
+                // Spec 11: "Do not substitute an entity after an irreversible request has been dispatched. Resolve or cancel that request first."
+                if let Some(in_flight_req) = self.in_flight_dispatched_request_for_role(&inst_id, &role_id, arc_opt.as_deref()) {
+                    return Err(NexusError::new(
+                        ErrorCode::InvalidTransition,
+                        format!("cannot substitute role {role_id} while request {in_flight_req} is dispatched/in-flight; resolve or cancel it first"),
+                    ));
+                }
                 if rdef.min_cardinality > 1 || rdef.max_cardinality < 1 {
                     return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("role {role_id} takes {} to {} entities; a replacement binds one", rdef.min_cardinality, rdef.max_cardinality)));
                 }
-                let clash = g.roles.values().filter(|r| r.id != role_id && (rdef.distinct_from.contains(&r.id) || r.distinct_from.contains(&role_id))).find(|r| inst.bindings.get(&r.id).map_or(false, |b| b.entities.contains(&new_ent)));
+                if let Some(w) = world {
+                    if rdef.require_available && w.entity_available(&new_ent) != Some(true) {
+                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("role {role_id} replacement entity {new_ent} is unavailable")));
+                    }
+                    if let Some(why) = wrong_entity_type(w, &rdef, &new_ent) {
+                        return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("role {role_id} replacement entity {new_ent} {why}")));
+                    }
+                    if let Some(fact) = &rdef.required_fact {
+                        if w.observer_knows(&new_ent, fact) != Some(true) {
+                            return Err(NexusError::new(
+                                ErrorCode::PreconditionFailed,
+                                format!("{}: role {role_id} replacement entity {new_ent} does not know required fact {fact}", reason::REQUIRED_FACT_NOT_KNOWN),
+                            ));
+                        }
+                    }
+                }
+                let inst = self.instances.get_mut(&inst_id).unwrap();
+                let g = &self.content.graphs[&graph_id];
+                let clash = g.roles.values().filter(|r| r.id != role_id && (rdef.distinct_from.contains(&r.id) || r.distinct_from.contains(&role_id))).find(|r| {
+                    let existing = match (r.binding_scope, arc_opt.as_deref()) {
+                        (BindingScope::Instance, _) => inst.bindings.get(&r.id),
+                        (BindingScope::Arc, Some(arc)) => inst.arc_bindings.get(arc).and_then(|m| m.get(&r.id)),
+                        _ => None,
+                    };
+                    existing.map_or(false, |b| b.entities.contains(&new_ent))
+                });
                 if let Some(r) = clash {
                     return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("DISTINCT_FROM: {new_ent} is bound to {}, which role {role_id} must be distinct from", r.id)));
                 }
-                let old = inst.bindings.get(&role_id).map(|b| b.entities.clone()).unwrap_or_default();
-                let rec = inst.bindings.entry(role_id.clone()).or_insert_with(|| BindingRecord {
-                    role_id: role_id.clone(),
-                    entities: Vec::new(),
-                    replacement_history: Vec::new(),
-                });
-                rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause, tick));
-                rec.entities = vec![new_ent.clone()];
+                let old = match (rdef.binding_scope, arc_opt.as_deref()) {
+                    (BindingScope::Arc, Some(arc)) => {
+                        let map = inst.arc_bindings.entry(arc.to_string()).or_default();
+                        let old = map.get(&role_id).map(|b| b.entities.clone()).unwrap_or_default();
+                        let rec = map.entry(role_id.clone()).or_insert_with(|| BindingRecord {
+                            role_id: role_id.clone(),
+                            entities: Vec::new(),
+                            replacement_history: Vec::new(),
+                        });
+                        rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause, tick));
+                        rec.entities = vec![new_ent.clone()];
+                        old
+                    }
+                    _ => {
+                        let old = inst.bindings.get(&role_id).map(|b| b.entities.clone()).unwrap_or_default();
+                        let rec = inst.bindings.entry(role_id.clone()).or_insert_with(|| BindingRecord {
+                            role_id: role_id.clone(),
+                            entities: Vec::new(),
+                            replacement_history: Vec::new(),
+                        });
+                        rec.replacement_history.push((old.clone(), vec![new_ent.clone()], cause, tick));
+                        rec.entities = vec![new_ent.clone()];
+                        old
+                    }
+                };
                 self.event_index.touch(&inst_id);
                 let hold = rdef.hold.clone();
-                // The world's hold follows the role: off the one who left it, onto the one who has it now.
                 for e in old.iter().filter(|e| **e != new_ent) {
                     self.release_hold(&inst_id, &role_id, e);
                 }
@@ -2154,9 +2244,11 @@ impl OmenDomain {
         }
         let node = self.content.graphs[&graph_id].nodes[&node_id].clone();
         // Spec 16.1 step 7: Evaluate outcome conditions against the specified result and current frontier.
-        // If no WorldView was supplied with the input and an outcome reads world state, defer resolution to
-        // process_epoch step 4 where the real world frontier is available.
-        if world.is_none() && node.outcomes.iter().any(|o| crate::logic::reads_world(&o.when)) {
+        // If no WorldView was supplied with the input and an outcome reads world state, or a Substitute failure
+        // policy may need live world candidates, defer resolution to process_epoch step 4 where the real world
+        // frontier is available.
+        let needs_world_for_sub = matches!(node.failure_policy, FailurePolicy::Substitute { .. }) && req_status != "completed";
+        if world.is_none() && (node.outcomes.iter().any(|o| crate::logic::reads_world(&o.when)) || needs_world_for_sub) {
             return Ok(());
         }
         let mut fallback_world = crate::provider::ReferenceNarrativeWorld::new(&self.cfg.world_id);
@@ -2205,7 +2297,7 @@ impl OmenDomain {
             let resolved = self.emit_event(JournalEventType::NodeResolved, inst_id, Some(&node_id), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
             self.process_effect_edges(inst_id, occ_id, &resolved)?;
         } else if self.outbox.get(request_id).map_or(false, |r| r.status.is_terminal()) {
-            self.apply_failure_policy(inst_id, occ_id, &node, request_id, req_status)?;
+            self.apply_failure_policy(inst_id, occ_id, &node, request_id, req_status, world)?;
         }
         Ok(())
     }
@@ -2213,10 +2305,46 @@ impl OmenDomain {
     /// A finished request whose result matches no outcome (spec 16.1: "A result that matches no outcome shall use
     /// the configured default outcome or a defined failure policy"; 16.3: "If a provider rejects a committed request,
     /// record the rejection and resolve or retry under the node policy"; AT-24).
-    fn apply_failure_policy(&mut self, inst_id: &str, occ_id: &str, node: &NodeDef, request_id: &str, req_status: &str) -> Result<()> {
+    /// Returns the request ID of any already-dispatched/acknowledged in-flight external request tied to `role_id`
+    /// in `inst_id` (and optionally `arc_id`) (spec 11: "Do not substitute an entity after an irreversible request
+    /// has been dispatched. Resolve or cancel that request first.").
+    fn in_flight_dispatched_request_for_role(&self, inst_id: &str, role_id: &str, arc_id: Option<&str>) -> Option<String> {
+        let inst = self.instances.get(inst_id)?;
+        let graph = self.content.graphs.get(&inst.graph_id);
+        for req in self.outbox.values() {
+            if req.instance_id != inst_id {
+                continue;
+            }
+            if !matches!(req.status, RequestStatus::Dispatched | RequestStatus::Acknowledged) {
+                continue;
+            }
+            if req.occurrence_id.is_empty() {
+                continue;
+            }
+            let Some(occ) = inst.occurrences.get(&req.occurrence_id) else { continue };
+            if occ.status.is_terminal() {
+                continue;
+            }
+            if let Some(arc) = arc_id {
+                if let Some(g) = graph {
+                    if g.nodes.get(&occ.node_id).map_or(false, |n| n.arc_id != arc) {
+                        continue;
+                    }
+                }
+            }
+            let touches_role = req.binding_references.iter().any(|br| br.role_id == role_id) || occ.bindings.contains_key(role_id);
+            if touches_role {
+                return Some(req.request_id.clone());
+            }
+        }
+        None
+    }
+
+    fn apply_failure_policy(&mut self, inst_id: &str, occ_id: &str, node: &NodeDef, request_id: &str, req_status: &str, world: Option<&dyn WorldView>) -> Result<()> {
         let attempt = self.outbox[request_id].attempt;
         let policy = match &node.failure_policy {
             FailurePolicy::Retry { max_attempts } if attempt >= *max_attempts => FailurePolicy::Fail,
+            FailurePolicy::Substitute { max_substitutions, .. } if attempt > *max_substitutions => FailurePolicy::Fail,
             p => p.clone(),
         };
         let (keys, requests, bindings) = {
@@ -2278,6 +2406,153 @@ impl OmenDomain {
                 ended(self, OccurrenceStatus::Invalidated, None)?;
                 let payload = Value::map([("occurrence_id", occ_id.into()), ("condition", Value::Null), ("edge_id", Value::Null)]);
                 self.emit_event(JournalEventType::NodeInvalidated, inst_id, Some(&node.id), Some(occ_id), payload, vec![], &node.visibility_policy);
+            }
+            FailurePolicy::Substitute { role, .. } => {
+                let graph_id = self.instances[inst_id].graph_id.clone();
+                let g = self.content.graphs[&graph_id].clone();
+                let target_role = if !role.is_empty() {
+                    Some(role.clone())
+                } else {
+                    self.outbox[request_id]
+                        .binding_references
+                        .first()
+                        .map(|b| b.role_id.clone())
+                        .or_else(|| node.roles.iter().find(|r| g.roles.get(*r).map_or(false, |d| d.replacement_allowed)).cloned())
+                };
+                let substituted = (|| -> Option<(String, Vec<String>, Vec<String>)> {
+                    let rid = target_role?;
+                    let rdef = g.roles.get(&rid)?;
+                    if !rdef.replacement_allowed {
+                        return None;
+                    }
+                    let arc_opt = (rdef.binding_scope == BindingScope::Arc).then_some(node.arc_id.as_str());
+                    if self.in_flight_dispatched_request_for_role(inst_id, &rid, arc_opt).is_some() {
+                        return None;
+                    }
+                    let w = world?;
+                    let inst = &self.instances[inst_id];
+                    let occ = &inst.occurrences[occ_id];
+                    let old_ents = occ.bindings.get(&rid).cloned().unwrap_or_default();
+                    let mut excluded: BTreeSet<String> = old_ents.iter().cloned().collect();
+                    for prev_req_id in &occ.request_ids {
+                        if let Some(pr) = self.outbox.get(prev_req_id) {
+                            for br in &pr.binding_references {
+                                if br.role_id == rid {
+                                    excluded.insert(br.entity_id.clone());
+                                }
+                            }
+                        }
+                    }
+                    for other in g.roles.values().filter(|o| o.id != rid && (rdef.distinct_from.contains(&o.id) || o.distinct_from.contains(&rid))) {
+                        if let Some(ents) = occ.bindings.get(&other.id) {
+                            excluded.extend(ents.iter().cloned());
+                        }
+                        if let Some(rec) = match other.binding_scope {
+                            BindingScope::Instance => inst.bindings.get(&other.id),
+                            BindingScope::Arc => inst.arc_bindings.get(&node.arc_id).and_then(|m| m.get(&other.id)),
+                            BindingScope::Occurrence => None,
+                        } {
+                            excluded.extend(rec.entities.iter().cloned());
+                        }
+                    }
+                    let mut cands = w.entities_of_type(&rdef.entity_type);
+                    cands.sort();
+                    let eligible: Vec<String> = cands
+                        .into_iter()
+                        .filter(|c| {
+                            !excluded.contains(c)
+                                && (!rdef.require_available || w.entity_available(c) == Some(true))
+                                && wrong_entity_type(w, rdef, c).is_none()
+                                && rdef.required_fact.as_deref().map_or(true, |f| w.observer_knows(c, f) == Some(true))
+                        })
+                        .collect();
+                    if eligible.len() < rdef.min_cardinality {
+                        return None;
+                    }
+                    let take_n = rdef.min_cardinality.max(1).min(rdef.max_cardinality);
+                    let new_ents: Vec<String> = eligible.into_iter().take(take_n).collect();
+                    Some((rid, old_ents, new_ents))
+                })();
+                match substituted {
+                    Some((rid, old_ents, new_ents)) => {
+                        let rdef = g.roles[&rid].clone();
+                        let tick = self.tick;
+                        let new_bindings = {
+                            let inst = self.instances.get_mut(inst_id).unwrap();
+                            match rdef.binding_scope {
+                                BindingScope::Instance => {
+                                    let rec = inst.bindings.entry(rid.clone()).or_insert_with(|| BindingRecord {
+                                        role_id: rid.clone(),
+                                        entities: Vec::new(),
+                                        replacement_history: Vec::new(),
+                                    });
+                                    rec.replacement_history.push((old_ents.clone(), new_ents.clone(), "FAILURE_SUBSTITUTION".into(), tick));
+                                    rec.entities = new_ents.clone();
+                                }
+                                BindingScope::Arc => {
+                                    let rec = inst
+                                        .arc_bindings
+                                        .entry(node.arc_id.clone())
+                                        .or_default()
+                                        .entry(rid.clone())
+                                        .or_insert_with(|| BindingRecord {
+                                            role_id: rid.clone(),
+                                            entities: Vec::new(),
+                                            replacement_history: Vec::new(),
+                                        });
+                                    rec.replacement_history.push((old_ents.clone(), new_ents.clone(), "FAILURE_SUBSTITUTION".into(), tick));
+                                    rec.entities = new_ents.clone();
+                                }
+                                BindingScope::Occurrence => {}
+                            }
+                            let occ = inst.occurrences.get_mut(occ_id).unwrap();
+                            occ.bindings.insert(rid.clone(), new_ents.clone());
+                            occ.bindings.clone()
+                        };
+                        for e in old_ents.iter().filter(|e| !new_ents.contains(e)) {
+                            self.release_hold(inst_id, &rid, e);
+                        }
+                        if let Some(h) = &rdef.hold {
+                            for e in &new_ents {
+                                self.place_hold(inst_id, &rid, e, h);
+                            }
+                        }
+                        let mut next = self.outbox[request_id].clone();
+                        next.request_id = self.alloc_id("request");
+                        next.attempt = attempt + 1;
+                        next.status = RequestStatus::Pending;
+                        next.result_payload = Value::Null;
+                        next.created_tick = self.tick;
+                        if let Value::Map(m) = &mut next.parameters {
+                            if let Some(first_new) = new_ents.first() {
+                                if m.contains_key("actor_id") {
+                                    m.insert("actor_id".into(), Value::from(first_new.as_str()));
+                                }
+                            }
+                        }
+                        next.payload_hash = json::hash(&next.parameters);
+                        next.binding_references = self.build_binding_references(inst_id, &new_bindings);
+                        if next.target_adapter == "world" {
+                            if let Some(rev) = &self.world_revision {
+                                next.expected_provider_revision = Some(rev.clone());
+                            }
+                        }
+                        let new_id = next.request_id.clone();
+                        self.outbox.insert(new_id.clone(), next);
+                        self.instances.get_mut(inst_id).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(new_id.clone());
+                        let payload = Value::map([
+                            ("request_id", new_id.as_str().into()),
+                            ("previous_request_id", request_id.into()),
+                            ("attempt", (attempt as i64 + 1).into()),
+                        ]);
+                        self.emit_event(JournalEventType::RequestRetried, inst_id, Some(&node.id), Some(occ_id), payload, vec![], PUBLIC_POLICY);
+                    }
+                    None => {
+                        ended(self, OccurrenceStatus::Failed, None)?;
+                        let payload = Value::map([("occurrence_id", occ_id.into()), ("request_id", request_id.into()), ("status", req_status.into())]);
+                        self.emit_event(JournalEventType::NodeFailed, inst_id, Some(&node.id), Some(occ_id), payload, vec![], &node.visibility_policy);
+                    }
+                }
             }
         }
         Ok(())
@@ -3029,18 +3304,40 @@ impl OmenDomain {
                 }
                 // A role bound for the first time asks the world to hold whoever fills it, if the role says so. A role
                 // whose binding no longer held and that the scheduler bound again (its replacement policy allows it)
-                // moves its hold, and the replacement is recorded with its cause (spec 11: "Record the old and new
-                // references and the cause of each replacement").
-                let changed: Vec<(String, Vec<String>, Vec<String>)> = bindings
+                // moves its hold, and the replacement is recorded with its cause in the role's declared binding scope
+                // (spec 11).
+                let node_arc = node.arc_id.clone();
+                let changed: Vec<(String, BindingScope, Vec<String>, Vec<String>)> = bindings
                     .iter()
                     .filter_map(|(r, e)| {
-                        let old = self.instances[&iid].bindings.get(r).map(|b| b.entities.clone()).unwrap_or_default();
-                        (old != *e).then(|| (r.clone(), old, e.clone()))
+                        let scope = self.content.graphs[&graph_id].roles.get(r).map_or(BindingScope::Instance, |d| d.binding_scope);
+                        let old = match scope {
+                            BindingScope::Instance => self.instances[&iid].bindings.get(r).map(|b| b.entities.clone()).unwrap_or_default(),
+                            BindingScope::Arc => self.instances[&iid].arc_bindings.get(&node_arc).and_then(|m| m.get(r)).map(|b| b.entities.clone()).unwrap_or_default(),
+                            BindingScope::Occurrence => Vec::new(),
+                        };
+                        (old != *e || scope == BindingScope::Occurrence).then(|| (r.clone(), scope, old, e.clone()))
                     })
                     .collect();
-                for (r, old, ents) in &changed {
-                    for e in old.iter().filter(|e| !ents.contains(e)) {
-                        self.release_hold(&iid, r, e);
+                // Spec 11: Do not automatically substitute a role that has an in-flight dispatched request.
+                if let Some((r, _, _, _)) = changed.iter().find(|(r, scope, old, _)| {
+                    *scope != BindingScope::Occurrence
+                        && !old.is_empty()
+                        && self.in_flight_dispatched_request_for_role(&iid, r, (*scope == BindingScope::Arc).then_some(node_arc.as_str())).is_some()
+                }) {
+                    for k in &excl_keys {
+                        if self.reservations.get(k).map(String::as_str) == Some(occ_id.as_str()) {
+                            self.reservations.remove(k);
+                        }
+                    }
+                    self.event_index.leave_eligible(&iid, &nid, &format!("BINDING_UNAVAILABLE: role {r} has an in-flight dispatched request"));
+                    continue;
+                }
+                for (r, scope, old, ents) in &changed {
+                    if *scope != BindingScope::Occurrence {
+                        for e in old.iter().filter(|e| !ents.contains(e)) {
+                            self.release_hold(&iid, r, e);
+                        }
                     }
                     if let Some(h) = self.content.graphs[&self.instances[&iid].graph_id].roles.get(r).and_then(|d| d.hold.clone()) {
                         for e in ents {
@@ -3051,12 +3348,29 @@ impl OmenDomain {
                 {
                     let tick = self.tick;
                     let inst = self.instances.get_mut(&iid).unwrap();
-                    for (r, old, ents) in changed {
-                        let rec = inst.bindings.entry(r.clone()).or_insert_with(|| BindingRecord { role_id: r.clone(), entities: Vec::new(), replacement_history: Vec::new() });
-                        if !old.is_empty() {
-                            rec.replacement_history.push((old, ents.clone(), REBOUND_UNAVAILABLE.into(), tick));
+                    for (r, scope, old, ents) in changed {
+                        match scope {
+                            BindingScope::Instance => {
+                                let rec = inst.bindings.entry(r.clone()).or_insert_with(|| BindingRecord { role_id: r.clone(), entities: Vec::new(), replacement_history: Vec::new() });
+                                if !old.is_empty() {
+                                    rec.replacement_history.push((old, ents.clone(), REBOUND_UNAVAILABLE.into(), tick));
+                                }
+                                rec.entities = ents;
+                            }
+                            BindingScope::Arc => {
+                                let rec = inst
+                                    .arc_bindings
+                                    .entry(node_arc.clone())
+                                    .or_default()
+                                    .entry(r.clone())
+                                    .or_insert_with(|| BindingRecord { role_id: r.clone(), entities: Vec::new(), replacement_history: Vec::new() });
+                                if !old.is_empty() {
+                                    rec.replacement_history.push((old, ents.clone(), REBOUND_UNAVAILABLE.into(), tick));
+                                }
+                                rec.entities = ents;
+                            }
+                            BindingScope::Occurrence => {}
                         }
-                        rec.entities = ents;
                     }
                     *inst.node_selected_counts.entry(nid.clone()).or_insert(0) += 1;
                     inst.node_last_tick.insert(nid.clone(), self.tick);
@@ -3326,7 +3640,7 @@ impl OmenDomain {
             return NodeVerdict::Left(format!("{EXCLUDED_BY_EDGE}: {edge}"));
         }
         // Resolve provisional bindings (AT-10, AT-12).
-        let (bindings, roles) = match Self::resolve_roles(cfg, point, world, graph, inst, node) {
+        let (bindings, roles, _) = match Self::resolve_roles(cfg, point, world, graph, inst, node) {
             Ok(resolved) => resolved,
             Err(e) if e.message == BINDING_SEARCH_LIMIT => return NodeVerdict::Left(BINDING_SEARCH_LIMIT.into()),
             Err(e) => return NodeVerdict::Left(format!("BINDING_UNAVAILABLE: {}", e.message)),
@@ -3702,22 +4016,29 @@ impl OmenDomain {
         graph: &GraphDef,
         inst: &GraphInstance,
         node: &NodeDef,
-    ) -> Result<(BTreeMap<String, Vec<String>>, Vec<RoleChoice>)> {
+    ) -> Result<(BTreeMap<String, Vec<String>>, Vec<RoleChoice>, bool)> {
         let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut choices: Vec<RoleChoice> = Vec::new();
         let mut checks = 0usize;
+        let mut search_complete = true;
         for role_id in &node.roles {
             let rdef = graph
                 .roles
                 .get(role_id)
                 .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown role {role_id}")))?;
             // Distinctness (spec 11.1 step 5) holds both ways: the entities of every role this role must differ from,
-            // or that must differ from it, as bound for this node or, if not yet, for the instance.
+            // or that must differ from it, as bound for this node or, if not yet, within its declared scope.
             let forbidden: BTreeSet<String> = graph
                 .roles
                 .values()
                 .filter(|other| other.id != *role_id && (rdef.distinct_from.contains(&other.id) || other.distinct_from.contains(role_id)))
-                .filter_map(|other| out.get(&other.id).or_else(|| inst.bindings.get(&other.id).map(|b| &b.entities)))
+                .filter_map(|other| {
+                    out.get(&other.id).or_else(|| match other.binding_scope {
+                        BindingScope::Instance => inst.bindings.get(&other.id).map(|b| &b.entities),
+                        BindingScope::Arc => inst.arc_bindings.get(&node.arc_id).and_then(|m| m.get(&other.id)).map(|b| &b.entities),
+                        BindingScope::Occurrence => None,
+                    })
+                })
                 .flatten()
                 .cloned()
                 .collect();
@@ -3745,10 +4066,15 @@ impl OmenDomain {
                 }
                 Ok(())
             };
-            // Reuse existing stable instance binding ONLY if it still satisfies cardinality, availability, entity_type,
-            // required_fact, and distinct_from (spec 11: "A binding shall remain stable within its scope unless the
-            // replacement policy authorizes a change").
-            if let Some(existing) = inst.bindings.get(role_id) {
+            // Reuse existing stable binding within its declared scope (spec 11: "Binding scopes are occurrence, arc,
+            // and instance. A binding shall remain stable within its scope unless the replacement policy authorizes
+            // a change") ONLY if it still satisfies cardinality, availability, entity_type, required_fact, and distinct_from.
+            let scoped_existing = match rdef.binding_scope {
+                BindingScope::Instance => inst.bindings.get(role_id),
+                BindingScope::Arc => inst.arc_bindings.get(&node.arc_id).and_then(|m| m.get(role_id)),
+                BindingScope::Occurrence => None,
+            };
+            if let Some(existing) = scoped_existing {
                 let valid_existing = !existing.entities.is_empty()
                     && existing.entities.len() >= rdef.min_cardinality
                     && existing.entities.len() <= rdef.max_cardinality
@@ -3828,14 +4154,14 @@ impl OmenDomain {
                     cands.sort(); // canonical ID order: the default order
                     let mut eligible = Vec::new();
                     let mut rejected: Vec<RejectedCandidate> = Vec::new();
+                    let mut role_search_cut = false;
                     for c in cands {
                         checks += 1;
                         if checks > cfg.max_binding_search {
-                            return Err(NexusError::new(ErrorCode::WorkLimitReached, BINDING_SEARCH_LIMIT));
+                            search_complete = false;
+                            role_search_cut = true;
+                            break;
                         }
-                        // Each filter in turn, as before: distinctness, availability, the required fact. The first to
-                        // fail is the reason; an entity that passes them all is a candidate. (A regression in bee71b7
-                        // made the fact an alternative to the availability check instead of a further one.)
                         let mut turned_away = None;
                         if forbidden.contains(&c) {
                             turned_away = Some(reason::DISTINCT_FROM);
@@ -3857,6 +4183,11 @@ impl OmenDomain {
                             Some(reason) => rejected.push(RejectedCandidate { entity_id: c, reason: reason.into() }),
                             None => eligible.push(c),
                         }
+                    }
+                    // Spec 11.1: "The scheduler may use a valid assignment from a partial search only when the graph
+                    // explicitly permits it." Otherwise defer/refuse with BINDING_SEARCH_LIMIT.
+                    if role_search_cut && (!graph.allow_partial_binding_search || eligible.len() < rdef.min_cardinality) {
+                        return Err(NexusError::new(ErrorCode::WorkLimitReached, BINDING_SEARCH_LIMIT));
                     }
                     // One entity for each place of the role, from those still eligible, in id order.
                     let mut chosen: Vec<String> = Vec::new();
@@ -3892,6 +4223,9 @@ impl OmenDomain {
                         }
                     }
                     if chosen.len() < rdef.min_cardinality {
+                        if role_search_cut {
+                            return Err(NexusError::new(ErrorCode::WorkLimitReached, BINDING_SEARCH_LIMIT));
+                        }
                         let why = if declined { "the decision point declined" } else { "insufficient candidates" };
                         return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("role {role_id} left unfilled: {why}")));
                     }
@@ -3907,7 +4241,7 @@ impl OmenDomain {
             };
             out.insert(role_id.clone(), assigned);
         }
-        Ok((out, choices))
+        Ok((out, choices, search_complete))
     }
 
     // ---------------------------------------------------------------- Introspection, Reachability & Counterfactuals
@@ -3972,7 +4306,7 @@ impl OmenDomain {
         let dependency_blocked = !Self::requires_met(graph, inst, node_id);
         let blocked_by_dependency = || empty(CandidateStatus::Blocked, TriBool::False, "DEPENDENCY_BLOCKED");
         // A query puts no choice to the host (AT-41): it shows the alternatives and the fixed-order binding.
-        let (bindings, roles) = match Self::resolve_roles(&self.cfg, None, world, graph, inst, node) {
+        let (bindings, roles, search_complete) = match Self::resolve_roles(&self.cfg, None, world, graph, inst, node) {
             Ok(b) => b,
             Err(_) if dependency_blocked => return Ok(blocked_by_dependency()),
             Err(e) if e.message == BINDING_SEARCH_LIMIT => return Ok(CandidateExplanation { search_complete: false, ..empty(CandidateStatus::Unknown, TriBool::Unknown, BINDING_SEARCH_LIMIT) }),
@@ -4018,7 +4352,7 @@ impl OmenDomain {
                 }
             }
         }
-        Ok(CandidateExplanation { instance_id: instance_id.into(), node_id: node_id.into(), status, eval, reason, bindings, roles, exclusion_owners, search_complete: true })
+        Ok(CandidateExplanation { instance_id: instance_id.into(), node_id: node_id.into(), status, eval, reason, bindings, roles, exclusion_owners, search_complete })
     }
 
     /// The dependency edges into the node, evaluated as conditions (spec 10; AT-08): every `requires` edge has its
@@ -5541,21 +5875,21 @@ impl OmenDomain {
             }
         }
 
-        // 7: Every saved binding satisfies its role and its replacement history: the cardinality the role takes,
-        // entities distinct from each other and from the roles it must be distinct from, no replacement where the
-        // role forbids one, and a history whose each replacement starts where the one before ended and whose last
-        // ends at the binding.
+        // 7: Every saved binding satisfies its role, declared binding scope (occurrence, arc, instance), and
+        // replacement history contract (spec 11, 30.1 inv 7).
         for inst in self.instances.values() {
             let Some(g) = self.content.graphs.get(&inst.graph_id) else { continue };
             for (rid, b) in &inst.bindings {
                 let Some(def) = g.roles.get(rid) else {
-                    // Archived historical role: verify replacement history chain consistency.
                     let chained = b.replacement_history.windows(2).all(|w| w[0].1 == w[1].0);
                     if !chained || b.replacement_history.last().map_or(false, |(_, new, _, _)| *new != b.entities) {
                         return broken(7, format!("archived role {rid} of instance {} has inconsistent replacement history", inst.instance_id));
                     }
                     continue;
                 };
+                if def.binding_scope != BindingScope::Instance {
+                    return broken(7, format!("role {rid} of instance {} has scope {}, not instance", inst.instance_id, def.binding_scope.as_str()));
+                }
                 let n = b.entities.len();
                 if n < def.min_cardinality || n > def.max_cardinality {
                     return broken(7, format!("role {rid} of instance {} is bound to {n}, outside {}..={}", inst.instance_id, def.min_cardinality, def.max_cardinality));
@@ -5574,6 +5908,43 @@ impl OmenDomain {
                 let chained = b.replacement_history.windows(2).all(|w| w[0].1 == w[1].0);
                 if !chained || b.replacement_history.last().map_or(false, |(_, new, _, _)| *new != b.entities) {
                     return broken(7, format!("role {rid} of instance {} is bound to {:?}, which its replacement history does not lead to", inst.instance_id, b.entities));
+                }
+            }
+            for (arc_id, arc_map) in &inst.arc_bindings {
+                for (rid, b) in arc_map {
+                    let Some(def) = g.roles.get(rid) else {
+                        if !arch.is_archived_role(&g.id, rid) {
+                            return broken(1, format!("instance {} arc {arc_id} binds unknown role {rid}", inst.instance_id));
+                        }
+                        continue;
+                    };
+                    if def.binding_scope != BindingScope::Arc {
+                        return broken(7, format!("role {rid} in arc {arc_id} of instance {} has scope {}, not arc", inst.instance_id, def.binding_scope.as_str()));
+                    }
+                    let n = b.entities.len();
+                    if n < def.min_cardinality || n > def.max_cardinality {
+                        return broken(7, format!("arc role {rid} of instance {} arc {arc_id} is bound to {n}, outside {}..={}", inst.instance_id, def.min_cardinality, def.max_cardinality));
+                    }
+                    if b.entities.iter().collect::<BTreeSet<_>>().len() != n {
+                        return broken(7, format!("arc role {rid} of instance {} arc {arc_id} binds an entity twice", inst.instance_id));
+                    }
+                    for other in g.roles.values().filter(|r| r.id != *rid && (def.distinct_from.contains(&r.id) || r.distinct_from.contains(rid))) {
+                        let other_b = match other.binding_scope {
+                            BindingScope::Arc => arc_map.get(&other.id),
+                            BindingScope::Instance => inst.bindings.get(&other.id),
+                            BindingScope::Occurrence => None,
+                        };
+                        if let Some(e) = other_b.and_then(|ob| ob.entities.iter().find(|e| b.entities.contains(e))) {
+                            return broken(7, format!("{e} is bound to both {rid} and {} in arc {arc_id}, which must be distinct", other.id));
+                        }
+                    }
+                    if !def.replacement_allowed && !b.replacement_history.is_empty() {
+                        return broken(7, format!("arc role {rid} of instance {} arc {arc_id} forbids replacement", inst.instance_id));
+                    }
+                    let chained = b.replacement_history.windows(2).all(|w| w[0].1 == w[1].0);
+                    if !chained || b.replacement_history.last().map_or(false, |(_, new, _, _)| *new != b.entities) {
+                        return broken(7, format!("arc role {rid} of instance {} arc {arc_id} has inconsistent replacement history", inst.instance_id));
+                    }
                 }
             }
         }

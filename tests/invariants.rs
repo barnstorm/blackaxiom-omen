@@ -367,3 +367,46 @@ fn om_r02_t3_archived_reference_policy_handles_removed_definitions_and_migration
     archived_dom.check_invariants().unwrap();
     assert!(archived_dom.instances.contains_key(&inst));
 }
+
+#[test]
+fn om_r01_t3_invariant_7_enforces_binding_scope_contract() {
+    use omen::schema::BindingScope;
+    const SCOPED: &str = r#"{"pack_id": "t:scoped", "graphs": {"t:g": {
+        "arcs": ["a1", "a2"],
+        "roles": [
+            {"id": "t:inst_r", "entity_type": "person", "mode": "dynamic", "binding_scope": "instance"},
+            {"id": "t:arc_r", "entity_type": "person", "mode": "dynamic", "binding_scope": "arc"},
+            {"id": "t:occ_r", "entity_type": "person", "mode": "dynamic", "binding_scope": "occurrence"}
+        ],
+        "nodes": [
+            {"id": "t:n1", "arc_id": "a1", "roles": ["t:inst_r", "t:arc_r", "t:occ_r"],
+             "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}
+        ],
+        "completion_condition": {"op": "lit", "value": "false"}
+    }}}"#;
+    let pack = load::content_pack(&nexus::json::parse(SCOPED).unwrap()).unwrap();
+    assert_eq!(pack.graphs["t:g"].roles["t:inst_r"].binding_scope, BindingScope::Instance);
+    assert_eq!(pack.graphs["t:g"].roles["t:arc_r"].binding_scope, BindingScope::Arc);
+    assert_eq!(pack.graphs["t:g"].roles["t:occ_r"].binding_scope, BindingScope::Occurrence);
+    let w = world();
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), pack, &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    dom.check_invariants().unwrap();
+
+    // Putting an occurrence-scoped role into instance bindings breaks invariant 7.
+    let mut broken_occ = dom.clone();
+    broken_occ.instances.get_mut(&inst).unwrap().bindings.insert(
+        "t:occ_r".into(),
+        omen::BindingRecord { role_id: "t:occ_r".into(), entities: vec!["p:1".into()], replacement_history: vec![] },
+    );
+    refused(&broken_occ, 7);
+
+    // Putting an instance-scoped role into arc_bindings breaks invariant 7.
+    let mut broken_arc = dom.clone();
+    broken_arc.instances.get_mut(&inst).unwrap().arc_bindings.entry("a1".into()).or_default().insert(
+        "t:inst_r".into(),
+        omen::BindingRecord { role_id: "t:inst_r".into(), entities: vec!["p:1".into()], replacement_history: vec![] },
+    );
+    refused(&broken_arc, 7);
+}

@@ -68,6 +68,29 @@ pub struct RoleHold {
     pub reason: String,
 }
 
+/// How long a role binding remains stable once resolved (spec 11: "Binding scopes are occurrence, arc, and
+/// instance. A binding shall remain stable within its scope unless the replacement policy authorizes a change").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BindingScope {
+    /// Resolved fresh for each occurrence; not stored on the instance or arc.
+    Occurrence,
+    /// Stable across all occurrences in the same arc of a graph instance.
+    Arc,
+    /// Stable across the whole graph instance (default).
+    #[default]
+    Instance,
+}
+
+impl BindingScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BindingScope::Occurrence => "occurrence",
+            BindingScope::Arc => "arc",
+            BindingScope::Instance => "instance",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleDef {
     pub id: String,
@@ -75,6 +98,7 @@ pub struct RoleDef {
     pub mode: RoleMode,
     pub min_cardinality: usize,
     pub max_cardinality: usize,
+    pub binding_scope: BindingScope,
     pub distinct_from: Vec<String>,
     pub require_available: bool,
     pub required_fact: Option<String>,
@@ -90,6 +114,7 @@ impl RoleDef {
             mode: RoleMode::Dynamic,
             min_cardinality: 1,
             max_cardinality: 1,
+            binding_scope: BindingScope::Instance,
             distinct_from: Vec::new(),
             require_available: true,
             required_fact: None,
@@ -264,6 +289,8 @@ pub enum FailurePolicy {
     Suspend,
     /// The occurrence is invalidated; what it held is released.
     Invalidate,
+    /// Substitute an eligible replacement entity for a role and issue a new attempt (spec 8, 11).
+    Substitute { role: String, max_substitutions: u32 },
 }
 
 impl FailurePolicy {
@@ -274,6 +301,7 @@ impl FailurePolicy {
             FailurePolicy::Resolve { .. } => "resolve",
             FailurePolicy::Suspend => "suspend",
             FailurePolicy::Invalidate => "invalidate",
+            FailurePolicy::Substitute { .. } => "substitute",
         }
     }
 }
@@ -431,6 +459,10 @@ pub struct GraphDef {
     pub default_policy: ControlPolicy,
     /// Graph-level default disposition for late request results (spec 16.2). Overrides domain configuration.
     pub late_result_policy: Option<LateResultPolicy>,
+    /// Whether the scheduler may use a demonstrably valid assignment from a partial binding search when the
+    /// search limit is hit (spec 11.1: "The scheduler may use a valid assignment from a partial search only
+    /// when the graph explicitly permits it"). False by default (AT-12).
+    pub allow_partial_binding_search: bool,
     pub completion_condition: CondExpr,
     pub activation_triggers: Vec<GraphTrigger>,
     /// Obligation definition id -> what its deadline does, for the obligations that declare it
@@ -456,6 +488,7 @@ impl GraphDef {
             outcome_groups: Vec::new(),
             default_policy: ControlPolicy::Hybrid,
             late_result_policy: None,
+            allow_partial_binding_search: false,
             completion_condition: CondExpr::AllObligationsDisposed,
             activation_triggers: Vec::new(),
             deadline_dispositions: BTreeMap::new(),

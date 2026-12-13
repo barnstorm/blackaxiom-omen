@@ -353,3 +353,80 @@ fn om_r02_t4_dispatched_cancelled_cancel_requested_invalidated_failed_and_reconc
     assert_eq!(rec_dom.instances[&inst1].occurrences[&occ_cancel].status, OccurrenceStatus::Cancelled, "cancelled occurrence stays Cancelled");
     rec_dom.check_invariants().unwrap();
 }
+
+#[test]
+fn om_r01_t3_binding_scopes_occurrence_arc_and_instance_survive_save_and_restore() {
+    use omen::load;
+    const PACK: &str = r#"{"pack_id": "t:scopes", "graphs": {"t:g": {
+        "arcs": ["arc_a", "arc_b"],
+        "roles": [
+            {"id": "t:inst_r", "entity_type": "person", "mode": "dynamic", "binding_scope": "instance"},
+            {"id": "t:arc_r", "entity_type": "person", "mode": "dynamic", "binding_scope": "arc"},
+            {"id": "t:occ_r", "entity_type": "person", "mode": "dynamic", "binding_scope": "occurrence"}
+        ],
+        "nodes": [
+            {"id": "t:a1", "arc_id": "arc_a", "roles": ["t:inst_r", "t:arc_r", "t:occ_r"], "priority": 30,
+             "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:a2", "arc_id": "arc_a", "roles": ["t:inst_r", "t:arc_r", "t:occ_r"], "priority": 20,
+             "eligibility": {"op": "tick_at_least", "tick": 2},
+             "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+            {"id": "t:b1", "arc_id": "arc_b", "roles": ["t:inst_r", "t:arc_r", "t:occ_r"], "priority": 10,
+             "eligibility": {"op": "tick_at_least", "tick": 2},
+             "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}
+        ],
+        "completion_condition": {"op": "lit", "value": "false"}
+    }}}"#;
+
+    let pack = load::content_pack(&nexus::json::parse(PACK).unwrap()).unwrap();
+    let mut w = ReferenceNarrativeWorld::new("w");
+    w.add_entity("p:1", "person", true);
+    w.add_entity("p:2", "person", true);
+    w.advance_tick(1);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom", "w", 1), pack.clone(), &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+
+    // Tick 1: t:a1 runs in arc_a, binding p:1 to all three scopes (fixed-order default picks p:1).
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(dom.instances[&inst].bindings["t:inst_r"].entities, vec!["p:1".to_string()]);
+    assert!(!dom.instances[&inst].bindings.contains_key("t:arc_r"), "arc-scoped role must live in arc_bindings");
+    assert!(!dom.instances[&inst].bindings.contains_key("t:occ_r"), "occurrence-scoped role must not persist on instance");
+    assert_eq!(dom.instances[&inst].arc_bindings["arc_a"]["t:arc_r"].entities, vec!["p:1".to_string()]);
+
+    // Checkpoint & restore BEFORE tick 2!
+    let cp = dom.export_checkpoint();
+    let saved_hash = dom.state_hash();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("dom", "w", 1), pack, &w.capabilities()).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.state_hash(), saved_hash);
+    assert_eq!(restored.instances[&inst].arc_bindings, dom.instances[&inst].arc_bindings);
+
+    // Tick 2 on restored domain with a decision point that prefers the LAST candidate (p:2):
+    // - t:inst_r stays p:1 in BOTH arc_a (t:a2) and arc_b (t:b1) (instance scope!)
+    // - t:arc_r stays p:1 in arc_a (t:a2, same arc!) but binds p:2 in arc_b (t:b1, different arc!)
+    // - t:occ_r binds p:2 in BOTH t:a2 and t:b1 (occurrence scope resolves fresh per occurrence!)
+    restored.set_decision_point(|req: &DecisionRequest| match req {
+        DecisionRequest::FillRole { candidates, .. } if !candidates.is_empty() => DecisionAnswer::Choose(candidates.len() - 1),
+        _ => DecisionAnswer::Decline,
+    });
+    w.advance_tick(1);
+    restored.process_epoch(&w, 10).unwrap();
+    let bindings_of = |nid: &str| {
+        restored.instances[&inst]
+            .occurrences
+            .values()
+            .find(|o| o.node_id == nid)
+            .unwrap()
+            .bindings
+            .clone()
+    };
+    let a2 = bindings_of("t:a2");
+    let b1 = bindings_of("t:b1");
+    assert_eq!(a2["t:inst_r"], vec!["p:1".to_string()], "instance scope kept across restore");
+    assert_eq!(b1["t:inst_r"], vec!["p:1".to_string()], "instance scope shared across arcs");
+    assert_eq!(a2["t:arc_r"], vec!["p:1".to_string()], "arc scope kept within arc_a across restore");
+    assert_eq!(b1["t:arc_r"], vec!["p:2".to_string()], "arc scope independent in arc_b");
+    assert_eq!(a2["t:occ_r"], vec!["p:2".to_string()], "occurrence scope resolved fresh in t:a2");
+    assert_eq!(b1["t:occ_r"], vec!["p:2".to_string()], "occurrence scope resolved fresh in t:b1");
+    assert_eq!(restored.instances[&inst].arc_bindings["arc_b"]["t:arc_r"].entities, vec!["p:2".to_string()]);
+    restored.check_invariants().unwrap();
+}

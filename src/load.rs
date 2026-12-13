@@ -3,7 +3,7 @@
 
 use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
-    ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, GraphTrigger,
+    BindingScope, ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EscalationStep, GraphDef, GraphTrigger,
     FailurePolicy, InvalidationRule, LateResultPolicy, NarrativeEffect, NodeDef, NodeKind, ObligationDef, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope,
     RoleDef, RoleMode,
 };
@@ -101,6 +101,11 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     }
     if let Some(lp) = v.get("late_result_policy").filter(|x| **x != Value::Null) {
         g.late_result_policy = Some(parse_late_result_policy(&format!("graph {graph_id}"), lp)?);
+    }
+    match v.get("allow_partial_binding_search") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(b)) => g.allow_partial_binding_search = *b,
+        Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: allow_partial_binding_search must be a boolean, not {other:?}"))),
     }
     if let Some(comp) = v.get("completion_condition") {
         g.completion_condition = parse_cond(comp)?;
@@ -467,6 +472,16 @@ fn parse_role(r: &Value) -> Result<RoleDef> {
             Some(other) => Err(bad(format!("{key} must be true or false, not {other:?}"))),
         }
     };
+    rd.binding_scope = match r.get("binding_scope") {
+        None | Some(Value::Null) => BindingScope::Instance,
+        Some(Value::Str(s)) => match s.as_str() {
+            "occurrence" => BindingScope::Occurrence,
+            "arc" => BindingScope::Arc,
+            "instance" => BindingScope::Instance,
+            other => return Err(bad(format!("unknown binding_scope {other:?}; expected occurrence, arc, or instance"))),
+        },
+        Some(other) => return Err(bad(format!("binding_scope must be a string, not {other:?}"))),
+    };
     rd.require_available = flag("require_available", true)?;
     rd.replacement_allowed = flag("replacement_allowed", true)?;
     rd.distinct_from = match r.get("distinct_from") {
@@ -652,8 +667,20 @@ fn parse_failure_policy(nid: &str, v: &Value) -> Result<FailurePolicy> {
             Some(o) => Ok(FailurePolicy::Resolve { outcome: o.into() }),
             None => bad("resolve needs the outcome it commits".into()),
         },
-        "substitute" => Err(NexusError::new(ErrorCode::Unsupported, format!("node {nid}: failure_policy substitute is specified (spec 8) and not built"))),
-        other => bad(format!("{other:?} is not fail, retry, resolve, suspend or invalidate")),
+        "substitute" => {
+            let role = match v.get("role") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::Str(s)) => s.clone(),
+                Some(_) => return bad("substitute role must be a string".into()),
+            };
+            let max_substitutions = match v.get("max_substitutions") {
+                None | Some(Value::Null) => 1u32,
+                Some(Value::Int(n)) if *n >= 1 => *n as u32,
+                Some(_) => return bad("substitute needs max_substitutions of at least 1".into()),
+            };
+            Ok(FailurePolicy::Substitute { role, max_substitutions })
+        }
+        other => bad(format!("{other:?} is not fail, retry, resolve, suspend, substitute or invalidate")),
     }
 }
 
