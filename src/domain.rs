@@ -1342,6 +1342,25 @@ impl OmenDomain {
         self.submit_input_internal(command_id, input_type, Some(issuer_id), rev.as_deref(), None, payload)
     }
 
+    /// Submits an input evaluated immediately against the supplied live world frontier `world` (spec 16.1 step 7),
+    /// so request outcomes referencing world predicates evaluate against `world` without waiting for the next epoch.
+    pub fn submit_input_at_frontier(
+        &mut self,
+        command_id: &str,
+        input_type: &str,
+        issuer_id: Option<&str>,
+        expected_revision: Option<u64>,
+        payload: Value,
+        world: &dyn WorldView,
+    ) -> Result<Receipt> {
+        let rev = expected_revision.map(|r| format!("r{r}"));
+        let receipt = self.apply_input(command_id, input_type, issuer_id, rev.as_deref(), None, payload, Some(world))?;
+        if cfg!(debug_assertions) {
+            self.check_invariants()?;
+        }
+        Ok(receipt)
+    }
+
     pub(crate) fn submit_input_internal(
         &mut self,
         command_id: &str,
@@ -1351,7 +1370,7 @@ impl OmenDomain {
         execution_epoch_check: Option<Option<u64>>,
         payload: Value,
     ) -> Result<Receipt> {
-        let receipt = self.apply_input(command_id, input_type, issuer_id, expected_revision, execution_epoch_check, payload)?;
+        let receipt = self.apply_input(command_id, input_type, issuer_id, expected_revision, execution_epoch_check, payload, None)?;
         if cfg!(debug_assertions) {
             self.check_invariants()?;
         }
@@ -1366,6 +1385,7 @@ impl OmenDomain {
         expected_revision: Option<&str>,
         execution_epoch_check: Option<Option<u64>>,
         payload: Value,
+        world: Option<&dyn WorldView>,
     ) -> Result<Receipt> {
         // Spec 22.1: Validate issuer authority and execution epoch before idempotency replay or mutation.
         self.authorize_issuer(issuer_id, None)?;
@@ -1386,7 +1406,7 @@ impl OmenDomain {
             Some(InputType::AcknowledgeDisclosure) => {
                 self.authorize_issuer(issuer_id, Some("disclosure"))?;
             }
-            Some(InputType::RecordRequestAck | InputType::RecordTaskResult) => {
+            Some(InputType::RecordRequestDispatched | InputType::RecordRequestAck | InputType::RecordTaskResult) => {
                 if let Some(req_id) = payload.get("request_id").and_then(Value::as_str) {
                     if let Some(req) = self.outbox.get(req_id) {
                         let target_adapter = req.target_adapter.clone();
@@ -1426,6 +1446,25 @@ impl OmenDomain {
                     Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "context must be a map of context values")),
                 };
                 made = self.start_instance(graph_id, context)?;
+            }
+            Some(InputType::RecordRequestDispatched) => {
+                // Spec 16.2: track dispatch transition pending -> dispatched without resolving the occurrence.
+                let req_id = payload
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "request_id must be a string"))?
+                    .to_string();
+                let target_adapter = self
+                    .outbox
+                    .get(&req_id)
+                    .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown request {req_id}")))?
+                    .target_adapter
+                    .clone();
+                self.authorize_issuer(issuer_id, Some(&target_adapter))?;
+                let req = self.outbox.get_mut(&req_id).unwrap();
+                if req.status == RequestStatus::Pending {
+                    req.status = RequestStatus::Dispatched;
+                }
             }
             Some(InputType::RecordRequestAck) => {
                 // AT-20: Queued/acknowledged receipt does NOT resolve the occurrence.
@@ -1523,7 +1562,7 @@ impl OmenDomain {
                         .unwrap_or_else(|| PUBLIC_POLICY.into());
                     self.emit_event(JournalEventType::HoldResult, &inst_id, None, None, Value::map([("request_id", req_id.as_str().into()), ("status", st_str.as_str().into())]), vec![], &vis);
                 } else {
-                    self.resolve_occurrence_from_request(&inst_id, &occ_id, &req_id, &st_str)?;
+                    self.resolve_occurrence_from_request_at(&inst_id, &occ_id, &req_id, &st_str, world)?;
                 }
             }
             Some(InputType::AcknowledgeDisclosure) => {
@@ -1594,7 +1633,7 @@ impl OmenDomain {
                     });
                 }
                 self.emit_event(JournalEventType::DisclosureAcknowledged, &inst_id, None, Some(&occ_id), Value::map([("disclosure_id", did.as_str().into()), ("audience_id", audience.as_str().into())]), vec![], PUBLIC_POLICY);
-                self.resolve_occurrence_from_request(&inst_id, &occ_id, &req_id, "completed")?;
+                self.resolve_occurrence_from_request_at(&inst_id, &occ_id, &req_id, "completed", world)?;
             }
             Some(InputType::DisposeObligation) => {
                 // AT-29: Authorized non-fulfillment / administrative disposition permits graph completion.
@@ -1635,6 +1674,91 @@ impl OmenDomain {
                     return Err(NexusError::new(ErrorCode::InvalidTransition, "instance is not suspended"));
                 }
                 inst.status = InstanceStatus::Running;
+            }
+            Some(InputType::CancelInstance) => {
+                let inst_id = payload
+                    .get("instance_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "instance_id must be a string"))?
+                    .to_string();
+                let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                let (graph_id, open_occs) = {
+                    let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                    if inst.status.is_terminal() {
+                        return Err(NexusError::new(ErrorCode::InvalidTransition, "cannot cancel terminal instance"));
+                    }
+                    inst.status = InstanceStatus::Cancelled;
+                    let mut occs = Vec::new();
+                    for o in inst.occurrences.values_mut() {
+                        if !o.status.is_terminal() {
+                            o.transition(OccurrenceStatus::Cancelled)?;
+                            occs.push((o.occurrence_id.clone(), o.node_id.clone(), o.visibility_policy.clone(), o.exclusion_keys.clone(), o.request_ids.clone()));
+                        }
+                    }
+                    (inst.graph_id.clone(), occs)
+                };
+                for (oid, nid, vis, keys, requests) in open_occs {
+                    self.end_occurrence_holdings(&oid, &keys, &requests, RequestStatus::CancelRequested);
+                    self.emit_event(
+                        JournalEventType::NodeCancelled,
+                        &inst_id,
+                        Some(&nid),
+                        Some(&oid),
+                        Value::map([("occurrence_id", oid.as_str().into()), ("reason", reason.as_str().into())]),
+                        vec![],
+                        &vis,
+                    );
+                }
+                let inst_holds: Vec<(String, String)> = self
+                    .holds
+                    .values()
+                    .filter(|(i, _, _)| i == &inst_id)
+                    .map(|(_, r, e)| (r.clone(), e.clone()))
+                    .collect();
+                for (r, e) in inst_holds {
+                    self.release_hold(&inst_id, &r, &e);
+                }
+                self.event_index.touch(&inst_id);
+                let vis = self.content.graphs.get(&graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
+                self.emit_event(
+                    JournalEventType::GraphCancelled,
+                    &inst_id,
+                    None,
+                    None,
+                    Value::map([("graph_id", graph_id.as_str().into()), ("reason", reason.as_str().into())]),
+                    vec![],
+                    &vis,
+                );
+            }
+            Some(InputType::CancelOccurrence) => {
+                let inst_id = payload
+                    .get("instance_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "instance_id must be a string"))?
+                    .to_string();
+                let occ_id = payload
+                    .get("occurrence_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "occurrence_id must be a string"))?
+                    .to_string();
+                let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                let (nid, vis, keys, requests) = {
+                    let inst = self.instances.get_mut(&inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
+                    let occ = inst.occurrences.get_mut(&occ_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown occurrence {occ_id}")))?;
+                    occ.transition(OccurrenceStatus::Cancelled)?;
+                    (occ.node_id.clone(), occ.visibility_policy.clone(), occ.exclusion_keys.clone(), occ.request_ids.clone())
+                };
+                self.end_occurrence_holdings(&occ_id, &keys, &requests, RequestStatus::CancelRequested);
+                self.event_index.touch(&inst_id);
+                self.emit_event(
+                    JournalEventType::NodeCancelled,
+                    &inst_id,
+                    Some(&nid),
+                    Some(&occ_id),
+                    Value::map([("occurrence_id", occ_id.as_str().into()), ("reason", reason.as_str().into())]),
+                    vec![],
+                    &vis,
+                );
             }
             Some(InputType::ReplaceBinding) => {
                 // AT-11: Explicit binding replacement preserving replacement history.
@@ -1871,7 +1995,14 @@ impl OmenDomain {
         }
     }
 
-    fn resolve_occurrence_from_request(&mut self, inst_id: &str, occ_id: &str, request_id: &str, req_status: &str) -> Result<()> {
+    fn resolve_occurrence_from_request_at(
+        &mut self,
+        inst_id: &str,
+        occ_id: &str,
+        request_id: &str,
+        req_status: &str,
+        world: Option<&dyn WorldView>,
+    ) -> Result<()> {
         let (graph_id, node_id, bindings, is_term) = {
             let inst = self.instances.get(inst_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown instance {inst_id}")))?;
             let occ = inst.occurrences.get(occ_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown occurrence {occ_id}")))?;
@@ -1887,13 +2018,21 @@ impl OmenDomain {
             return Ok(());
         }
         let node = self.content.graphs[&graph_id].nodes[&node_id].clone();
-        // Match outcomes against request_status (AT-19: detect ambiguous matching outcomes without declared order)
-        let dummy_world = crate::provider::ReferenceNarrativeWorld::new(&self.cfg.world_id);
+        // Spec 16.1 step 7: Evaluate outcome conditions against the specified result and current frontier.
+        // If no WorldView was supplied with the input and an outcome reads world state, defer resolution to
+        // process_epoch step 4 where the real world frontier is available.
+        if world.is_none() && node.outcomes.iter().any(|o| crate::logic::reads_world(&o.when)) {
+            return Ok(());
+        }
+        let mut fallback_world = crate::provider::ReferenceNarrativeWorld::new(&self.cfg.world_id);
+        fallback_world.tick = self.tick;
+        let eval_world: &dyn WorldView = world.unwrap_or(&fallback_world);
+        // Match outcomes against request_status and frontier (AT-19: detect ambiguous matching outcomes without declared order)
         let inst_ref = &self.instances[inst_id];
         let mut matched: Vec<&crate::schema::OutcomeDef> = node
             .outcomes
             .iter()
-            .filter(|o| evaluate_cond(&o.when, &dummy_world, inst_ref, &bindings, Some(req_status)).value == TriBool::True)
+            .filter(|o| evaluate_cond(&o.when, eval_world, inst_ref, &bindings, Some(req_status)).value == TriBool::True)
             .collect();
         if matched.len() > 1 {
             if matched.iter().all(|o| o.order.is_some()) {
@@ -2117,10 +2256,10 @@ impl OmenDomain {
                             .request_ids
                             .last()
                             .and_then(|r| self.outbox.get(r))
-                            .filter(|r| matches!(r.status, RequestStatus::Completed | RequestStatus::Failed))
+                            .filter(|r| r.status.is_terminal())
                             .map(|r| (r.request_id.clone(), r.status.as_str().to_string()));
                         if let Some((request_id, status)) = answered {
-                            self.resolve_occurrence_from_request(iid, &t, &request_id, &status)?;
+                            self.resolve_occurrence_from_request_at(iid, &t, &request_id, &status, None)?;
                         }
                     }
                 }
@@ -2269,6 +2408,29 @@ impl OmenDomain {
         // Step 4b: put the committed events, in their order, to the instances (spec 9.3). An instance a trigger
         // has just started receives the batch that started it.
         self.last_epoch_work.routing_checks = self.event_index.route(&self.content, &mut self.instances, &world_events, indexed);
+
+        // Step 4b2: Resolve active occurrences whose terminal request results were deferred awaiting the live world
+        // frontier (spec 16.1 step 7, spec 19.1 step 4).
+        let mut pending_resolutions: Vec<(String, String, String, String)> = Vec::new();
+        for (iid, inst) in &self.instances {
+            if inst.status.is_terminal() {
+                continue;
+            }
+            for o in inst.occurrences.values() {
+                if o.status == OccurrenceStatus::Active {
+                    if let Some(req_id) = o.request_ids.last() {
+                        if let Some(req) = self.outbox.get(req_id).filter(|r| r.status.is_terminal()) {
+                            pending_resolutions.push((iid.clone(), o.occurrence_id.clone(), req_id.clone(), req.status.as_str().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        for (iid, oid, req_id, req_status) in pending_resolutions {
+            self.resolve_occurrence_from_request_at(&iid, &oid, &req_id, &req_status, Some(world))?;
+            self.event_index.touch(&iid);
+            self.revision += 1;
+        }
 
         // Step 4c: the invalidation rules of the occurrences in the states their rules name (spec 8, 12: "Invalidated |
         // Required condition becomes impossible or invalidation rule succeeds"). Only a true condition invalidates.
@@ -4712,6 +4874,64 @@ impl OmenDomain {
         Ok(())
     }
 
+    /// Reconciles every non-terminal `"world"` outbox request against the receiver's receipt store (`world.status`)
+    /// after a restore or crash boundary (spec 27.3 step 6: "Reconcile each pending external request against the
+    /// receiver's receipt store"; AT-23). Returns `(request_id, reconciled_status)` for each request whose status
+    /// was confirmed by the receiver. Requests unknown to the receiver (`UNKNOWN_REFERENCE`) remain pending for
+    /// dispatch; transport/provider errors abort reconciliation without enabling duplicate dispatch.
+    pub fn reconcile_pending_requests(&mut self, world: &dyn nexus::Provider) -> Result<Vec<(String, RequestStatus)>> {
+        let open_world_reqs: Vec<(String, RequestStatus)> = self
+            .outbox
+            .iter()
+            .filter(|(_, r)| r.target_adapter == "world" && !r.status.is_terminal())
+            .map(|(id, r)| (id.clone(), r.status))
+            .collect();
+        let mut reconciled = Vec::new();
+        for (req_id, cur_status) in open_world_reqs {
+            match world.status(&req_id) {
+                Ok(receipt) => {
+                    let mapped = match receipt.status {
+                        Status::Completed => Some(("completed", RequestStatus::Completed)),
+                        Status::Failed | Status::Rejected => Some(("failed", RequestStatus::Failed)),
+                        Status::Cancelled => Some(("cancelled", RequestStatus::Cancelled)),
+                        Status::Expired => Some(("expired", RequestStatus::Expired)),
+                        _ => None,
+                    };
+                    if let Some((st_str, st_enum)) = mapped {
+                        let cmd_id = format!("reconcile:{req_id}:{st_str}");
+                        self.submit_input(
+                            &cmd_id,
+                            InputType::RecordTaskResult.as_str(),
+                            None,
+                            Value::map([("request_id", req_id.as_str().into()), ("status", st_str.into()), ("result", receipt.details)]),
+                        )?;
+                        reconciled.push((req_id, st_enum));
+                    } else if cur_status == RequestStatus::Pending || cur_status == RequestStatus::Dispatched {
+                        let cmd_id = format!("reconcile:{req_id}:ack");
+                        self.submit_input(
+                            &cmd_id,
+                            InputType::RecordRequestAck.as_str(),
+                            None,
+                            Value::map([("request_id", req_id.as_str().into())]),
+                        )?;
+                        reconciled.push((req_id, RequestStatus::Acknowledged));
+                    }
+                }
+                Err(e) if e.code == ErrorCode::UnknownReference => {
+                    // Receiver has no record of this request yet; leave it in its restored status.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(reconciled)
+    }
+
+    /// Restores a checkpoint and immediately performs spec 27.3 step 6 receipt-store reconciliation against `world`.
+    pub fn restore_and_reconcile(&mut self, checkpoint: &Value, world: &dyn nexus::Provider) -> Result<Vec<(String, RequestStatus)>> {
+        self.restore_checkpoint(checkpoint)?;
+        self.reconcile_pending_requests(world)
+    }
+
     /// Verifies the ten invariants of spec 30.1 over the domain's records, the first broken one named in the error as
     /// `invariant N: ...`. Invariant 10 is about the world, which the domain holds only while it evaluates: it is
     /// checked around `process_epoch` and `explain_candidate` (`world_unchanged`). In development and test builds
@@ -4725,9 +4945,9 @@ impl OmenDomain {
         let mut terminal_records: BTreeMap<&str, usize> = BTreeMap::new();
         for e in &self.journal {
             let key = match e.event_type.as_str() {
-                "graph.instantiated" | "graph.resolved" => Some(e.instance_id.clone()),
+                "graph.instantiated" | "graph.resolved" | "graph.cancelled" => Some(e.instance_id.clone()),
                 "node.selected" => e.occurrence_id.clone(),
-                "node.resolved" | "node.expired" | "node.invalidated" | "node.failed" => {
+                "node.resolved" | "node.expired" | "node.invalidated" | "node.failed" | "node.cancelled" => {
                     if let Some(o) = e.occurrence_id.as_deref() {
                         *terminal_records.entry(o).or_insert(0) += 1;
                     }
@@ -4934,7 +5154,10 @@ impl OmenDomain {
         // made it wrote.
         for inst in self.instances.values() {
             let iid = &inst.instance_id;
-            if !recorded("graph.instantiated", iid) || (inst.status == InstanceStatus::Resolved && !recorded("graph.resolved", iid)) {
+            if !recorded("graph.instantiated", iid)
+                || (inst.status == InstanceStatus::Resolved && !recorded("graph.resolved", iid))
+                || (inst.status == InstanceStatus::Cancelled && !recorded("graph.cancelled", iid))
+            {
                 return broken(8, format!("instance {iid} is {} with no record of the command or epoch that made it so", inst.status.as_str()));
             }
             for o in inst.occurrences.values() {
@@ -4942,7 +5165,7 @@ impl OmenDomain {
                 if !recorded("node.selected", id) {
                     return broken(8, format!("occurrence {id} has no record of its selection"));
                 }
-                let ended = ["node.resolved", "node.expired", "node.invalidated", "node.failed"].iter().any(|t| recorded(t, id));
+                let ended = ["node.resolved", "node.expired", "node.invalidated", "node.failed", "node.cancelled"].iter().any(|t| recorded(t, id));
                 if o.status.is_terminal() != ended {
                     return broken(8, format!("occurrence {id} is {} and its record says otherwise", o.status.as_str()));
                 }

@@ -223,3 +223,133 @@ fn holds_replacements_escalations_and_disclosures_survive_a_restore() {
         r.check_invariants().unwrap();
     }
 }
+
+#[test]
+fn om_r02_t4_dispatched_cancelled_cancel_requested_invalidated_failed_and_reconciliation_survive_restore() {
+    use omen::{load, OccurrenceStatus, RequestStatus};
+
+    const PACK: &str = r#"{"pack_id": "t:t4", "graphs": {"t:g": {
+        "nodes": [
+            {"id": "t:disp", "kind": "world_action", "exclusion_keys": ["t:k_disp"],
+             "start_effects": [{"type": "request_world_action", "action": "t:act_disp"}],
+             "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]},
+            {"id": "t:cancel_me", "kind": "world_action", "exclusion_keys": ["t:k_cancel"],
+             "start_effects": [{"type": "request_world_action", "action": "t:act_cancel"}],
+             "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]},
+            {"id": "t:inv_me", "kind": "world_action", "exclusion_keys": ["t:k_inv"],
+             "invalidation": {"when": {"op": "fact_equals", "key": "t:abort", "value": true}, "states": ["active"]},
+             "start_effects": [{"type": "request_world_action", "action": "t:act_inv"}],
+             "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]},
+            {"id": "t:fail_me", "kind": "world_action", "exclusion_keys": ["t:k_fail"],
+             "failure_policy": {"kind": "retry", "max_attempts": 2},
+             "start_effects": [{"type": "request_world_action", "action": "t:act_fail"}],
+             "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]}
+        ],
+        "completion_condition": {"op": "lit", "value": "false"}
+    }}}"#;
+
+    let pack = load::content_pack(&nexus::json::parse(PACK).unwrap()).unwrap();
+    let mut w = ReferenceNarrativeWorld::new("w");
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom", "w", 1), pack.clone(), &w.capabilities()).unwrap();
+    let inst1 = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:i1").unwrap();
+    let inst2 = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:i2").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+
+    let occ_req = |d: &OmenDomain, iid: &str, nid: &str| -> (String, String) {
+        let o = d.instances[iid].occurrences.values().find(|o| o.node_id == nid).unwrap();
+        (o.occurrence_id.clone(), o.request_ids.last().unwrap().clone())
+    };
+
+    // 1. Mark t:disp request as Dispatched.
+    let (_, req_disp) = occ_req(&dom, &inst1, "t:disp");
+    dom.submit_input("cmd:disp", "core:record_request_dispatched", None, Value::map([("request_id", req_disp.as_str().into())])).unwrap();
+    assert_eq!(dom.outbox[&req_disp].status, RequestStatus::Dispatched);
+
+    // 2. Cancel t:cancel_me occurrence explicitly -> OccurrenceStatus::Cancelled + RequestStatus::CancelRequested.
+    let (occ_cancel, req_cancel) = occ_req(&dom, &inst1, "t:cancel_me");
+    dom.submit_input(
+        "cmd:cancel_occ",
+        "core:cancel_occurrence",
+        None,
+        Value::map([("instance_id", inst1.as_str().into()), ("occurrence_id", occ_cancel.as_str().into()), ("reason", "player_aborted".into())]),
+    )
+    .unwrap();
+    assert_eq!(dom.instances[&inst1].occurrences[&occ_cancel].status, OccurrenceStatus::Cancelled);
+    assert_eq!(dom.outbox[&req_cancel].status, RequestStatus::CancelRequested);
+    assert!(!dom.reservations.contains_key("t:k_cancel"));
+
+    // 3. Invalidate t:inv_me via invalidation rule -> OccurrenceStatus::Invalidated + RequestStatus::CancelRequested.
+    w.set_fact("t:abort", Value::Bool(true));
+    dom.process_epoch(&w, 10).unwrap();
+    let (occ_inv, req_inv) = occ_req(&dom, &inst1, "t:inv_me");
+    assert_eq!(dom.instances[&inst1].occurrences[&occ_inv].status, OccurrenceStatus::Invalidated);
+    assert_eq!(dom.outbox[&req_inv].status, RequestStatus::CancelRequested);
+
+    // 4. Exhaust retry on t:fail_me -> OccurrenceStatus::Failed with both attempts preserved.
+    let (occ_fail, req_fail1) = occ_req(&dom, &inst1, "t:fail_me");
+    dom.submit_input("cmd:f1", "core:record_task_result", None, Value::map([("request_id", req_fail1.as_str().into()), ("status", "failed".into())])).unwrap();
+    let (_, req_fail2) = occ_req(&dom, &inst1, "t:fail_me");
+    dom.submit_input("cmd:f2", "core:record_task_result", None, Value::map([("request_id", req_fail2.as_str().into()), ("status", "failed".into())])).unwrap();
+    assert_eq!(dom.instances[&inst1].occurrences[&occ_fail].status, OccurrenceStatus::Failed);
+    assert_eq!(dom.outbox[&req_fail1].status, RequestStatus::Failed);
+    assert_eq!(dom.outbox[&req_fail2].status, RequestStatus::Failed);
+
+    // 5. Cancel inst2 explicitly -> InstanceStatus::Cancelled.
+    dom.submit_input("cmd:cancel_inst", "core:cancel_instance", None, Value::map([("instance_id", inst2.as_str().into()), ("reason", "shutdown".into())])).unwrap();
+    assert_eq!(dom.instances[&inst2].status, InstanceStatus::Cancelled);
+
+    // Save & restore: EVERY status, outbox disposition, retry history, and state hash survives identically.
+    let cp = dom.export_checkpoint();
+    let saved_hash = dom.state_hash();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("dom", "w", 1), pack.clone(), &w.capabilities()).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.state_hash(), saved_hash);
+    assert_eq!(restored.outbox[&req_disp].status, RequestStatus::Dispatched);
+    assert_eq!(restored.instances[&inst1].occurrences[&occ_cancel].status, OccurrenceStatus::Cancelled);
+    assert_eq!(restored.outbox[&req_cancel].status, RequestStatus::CancelRequested);
+    assert_eq!(restored.instances[&inst1].occurrences[&occ_inv].status, OccurrenceStatus::Invalidated);
+    assert_eq!(restored.outbox[&req_inv].status, RequestStatus::CancelRequested);
+    assert_eq!(restored.instances[&inst1].occurrences[&occ_fail].status, OccurrenceStatus::Failed);
+    assert_eq!(restored.instances[&inst2].status, InstanceStatus::Cancelled);
+    restored.check_invariants().unwrap();
+
+    // 6. Spec 27.3 step 6: Reconcile pending/dispatched/cancel_requested requests against receiver's receipt store on restore.
+    struct ReceiptStore {
+        receipts: BTreeMap<String, nexus::Receipt>,
+    }
+    impl Provider for ReceiptStore {
+        fn describe(&self) -> nexus::ServiceDescriptor {
+            nexus::ServiceDescriptor::new("w", "mock", "1")
+        }
+        fn get_frontier(&self, _scope: &str) -> nexus::Result<nexus::Frontier> {
+            Ok(nexus::Frontier { revision: nexus::Revision("r1".into()), cursor: 0, tick: 0 })
+        }
+        fn query_at(&self, _f: Option<&nexus::Frontier>, _q: &Value, _o: &Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
+            Ok(nexus::provider::ProjectionPage { frontier: self.get_frontier("world")?, items: vec![] })
+        }
+        fn read_events(&self, _scope: &str, after: nexus::Cursor, _through: Option<nexus::Cursor>, _f: &nexus::EventFilter, _o: &Observer, _l: usize) -> nexus::Result<nexus::provider::EventPage> {
+            Ok(nexus::provider::EventPage { events: vec![], next_cursor: after, frontier: self.get_frontier("world")? })
+        }
+        fn submit(&mut self, _i: &nexus::Intent) -> nexus::Result<nexus::Receipt> {
+            Err(nexus::NexusError::new(ErrorCode::Unsupported, "read-only"))
+        }
+        fn status(&self, op: &str) -> nexus::Result<nexus::Receipt> {
+            self.receipts.get(op).cloned().ok_or_else(|| nexus::NexusError::new(ErrorCode::UnknownReference, "not found"))
+        }
+    }
+    let store = ReceiptStore {
+        receipts: BTreeMap::from([
+            (req_disp.clone(), nexus::Receipt::new(&req_disp, nexus::Status::Completed)),
+            (req_cancel.clone(), nexus::Receipt::new(&req_cancel, nexus::Status::Cancelled)),
+        ]),
+    };
+    let mut rec_dom = OmenDomain::create_domain(DomainConfig::new("dom", "w", 1), pack, &w.capabilities()).unwrap();
+    let reconciled = rec_dom.restore_and_reconcile(&cp, &store).unwrap();
+    assert!(reconciled.contains(&(req_disp.clone(), RequestStatus::Completed)));
+    assert!(reconciled.contains(&(req_cancel.clone(), RequestStatus::Cancelled)));
+    assert_eq!(rec_dom.outbox[&req_disp].status, RequestStatus::Completed);
+    assert_eq!(rec_dom.instances[&inst1].occurrences.values().find(|o| o.node_id == "t:disp").unwrap().status, OccurrenceStatus::Resolved);
+    assert_eq!(rec_dom.outbox[&req_cancel].status, RequestStatus::Cancelled);
+    assert_eq!(rec_dom.instances[&inst1].occurrences[&occ_cancel].status, OccurrenceStatus::Cancelled, "cancelled occurrence stays Cancelled");
+    rec_dom.check_invariants().unwrap();
+}

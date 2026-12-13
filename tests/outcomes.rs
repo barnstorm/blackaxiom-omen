@@ -276,3 +276,80 @@ fn om_r02_t2_malformed_wrong_adapter_unauthorized_and_stale_results_are_refused(
     ).unwrap();
     assert_eq!(dom.instances[&inst].assertions.len(), 1, "effects must not repeat");
 }
+
+#[test]
+fn om_r02_t4_frontier_aware_outcome_evaluation_and_resumed_cancelled_expired_results() {
+    // 1. Outcome `when` condition reads a world fact at the current frontier (spec 16.1 step 7), NOT an empty dummy_world.
+    let outcomes = r#"[
+        {"id": "bonus", "order": 1, "when": {"op": "all", "args": [
+            {"op": "request_result_is", "value": "completed"},
+            {"op": "fact_equals", "key": "t:bonus", "value": true}
+        ]}},
+        {"id": "came", "order": 2, "when": {"op": "request_result_is", "value": "completed"}}
+    ]"#;
+    let p = load::content_pack(&nexus::json::parse(&pack("", outcomes)).unwrap()).unwrap();
+    let mut w = ReferenceNarrativeWorld::new("w");
+    w.set_fact("t:bonus", Value::Bool(true));
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p.clone(), &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    let req = ask(&dom, &inst).request_ids[0].clone();
+    // Via submit_input + process_epoch step 4:
+    result(&mut dom, "cmd:r", &req, "completed").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    assert_eq!(ask(&dom, &inst).outcome_id.as_deref(), Some("bonus"), "outcome must evaluate world fact against real frontier, not dummy_world");
+
+    // And via submit_input_at_frontier directly with t:bonus = true -> resolves immediately to "bonus".
+    let mut dom2 = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p, &w.capabilities()).unwrap();
+    let inst2 = dom2.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    dom2.process_epoch(&w, 10).unwrap();
+    let req2 = ask(&dom2, &inst2).request_ids[0].clone();
+    dom2.submit_input_at_frontier(
+        "cmd:r",
+        "core:record_task_result",
+        None,
+        None,
+        Value::map([("request_id", req2.as_str().into()), ("status", "completed".into())]),
+        &w,
+    )
+    .unwrap();
+    assert_eq!(ask(&dom2, &inst2).outcome_id.as_deref(), Some("bonus"));
+
+    // 2. Resuming a suspended occurrence handles Cancelled and Expired request results (not just Completed/Failed).
+    for term_status in ["cancelled", "expired"] {
+        let susp_pack = r#"{"pack_id": "t:susp", "graphs": {"t:g": {
+            "nodes": [
+                {"id": "t:work", "kind": "world_action", "priority": 20,
+                 "start_effects": [{"type": "request_world_action", "action": "t:do"}],
+                 "outcomes": [{"id": "done", "when": {"op": "request_result_is", "value": "completed"}}]},
+                {"id": "t:pause", "eligibility": {"op": "fact_equals", "key": "t:pause", "value": true},
+                 "outcomes": [{"id": "paused", "when": {"op": "lit", "value": "true"}}]},
+                {"id": "t:resume", "eligibility": {"op": "fact_equals", "key": "t:resume", "value": true},
+                 "outcomes": [{"id": "resumed", "when": {"op": "lit", "value": "true"}}]}
+            ],
+            "edges": [
+                {"id": "t:e_susp", "kind": "suspends", "source": "t:pause", "target": "t:work", "source_outcome": "paused", "token": "hold"},
+                {"id": "t:e_res", "kind": "resumes", "source": "t:resume", "target": "t:work", "source_outcome": "resumed", "token": "hold"}
+            ],
+            "completion_condition": {"op": "lit", "value": "false"}
+        }}}"#;
+        let p = load::content_pack(&nexus::json::parse(susp_pack).unwrap()).unwrap();
+        let mut w = ReferenceNarrativeWorld::new("w");
+        let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p, &w.capabilities()).unwrap();
+        let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+        dom.process_epoch(&w, 10).unwrap();
+        let req = dom.instances[&inst].occurrences.values().find(|o| o.node_id == "t:work").unwrap().request_ids[0].clone();
+        // Suspend t:work.
+        w.set_fact("t:pause", Value::Bool(true));
+        dom.process_epoch(&w, 10).unwrap();
+        assert_eq!(dom.instances[&inst].occurrences.values().find(|o| o.node_id == "t:work").unwrap().status, OccurrenceStatus::Suspended);
+        // Cancelled/expired result arrives while suspended.
+        result(&mut dom, "cmd:term", &req, term_status).unwrap();
+        assert_eq!(dom.instances[&inst].occurrences.values().find(|o| o.node_id == "t:work").unwrap().status, OccurrenceStatus::Suspended);
+        // Resume t:work -> must now process the pending cancelled/expired result and transition to Failed (default failure policy)!
+        w.set_fact("t:resume", Value::Bool(true));
+        dom.process_epoch(&w, 10).unwrap();
+        let work_occ = dom.instances[&inst].occurrences.values().find(|o| o.node_id == "t:work").unwrap();
+        assert_eq!(work_occ.status, OccurrenceStatus::Failed, "resumed occurrence must process {term_status} result");
+    }
+}

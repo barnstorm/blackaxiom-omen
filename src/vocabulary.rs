@@ -39,37 +39,46 @@ pub const RELEASE_HOLD: &str = "core:release_hold";
 /// The inputs a domain accepts through `OmenDomain::submit_input` (specification 22.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InputType {
+    RecordRequestDispatched,
     RecordRequestAck,
     RecordTaskResult,
     AcknowledgeDisclosure,
     DisposeObligation,
     SuspendInstance,
     ResumeInstance,
+    CancelInstance,
+    CancelOccurrence,
     ReplaceBinding,
     /// Starts a graph instance, with the context its context roles read (specification 7.2, 22.1).
     InstantiateGraph,
 }
 
 impl InputType {
-    pub const ALL: [InputType; 8] = [
+    pub const ALL: [InputType; 11] = [
+        InputType::RecordRequestDispatched,
         InputType::RecordRequestAck,
         InputType::RecordTaskResult,
         InputType::AcknowledgeDisclosure,
         InputType::DisposeObligation,
         InputType::SuspendInstance,
         InputType::ResumeInstance,
+        InputType::CancelInstance,
+        InputType::CancelOccurrence,
         InputType::ReplaceBinding,
         InputType::InstantiateGraph,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            InputType::RecordRequestDispatched => "core:record_request_dispatched",
             InputType::RecordRequestAck => "core:record_request_ack",
             InputType::RecordTaskResult => "core:record_task_result",
             InputType::AcknowledgeDisclosure => "core:acknowledge_disclosure",
             InputType::DisposeObligation => "core:dispose_obligation",
             InputType::SuspendInstance => "core:suspend_instance",
             InputType::ResumeInstance => "core:resume_instance",
+            InputType::CancelInstance => "core:cancel_instance",
+            InputType::CancelOccurrence => "core:cancel_occurrence",
             InputType::ReplaceBinding => "core:replace_binding",
             InputType::InstantiateGraph => "core:instantiate_graph",
         }
@@ -81,12 +90,15 @@ impl InputType {
 
     fn label(self) -> &'static str {
         match self {
+            InputType::RecordRequestDispatched => "A request was dispatched to its receiver",
             InputType::RecordRequestAck => "A request was received and is not finished",
             InputType::RecordTaskResult => "How a request ended",
             InputType::AcknowledgeDisclosure => "The audience was shown what a disclosure request asked for",
             InputType::DisposeObligation => "Dispose of an open obligation by authority",
             InputType::SuspendInstance => "Suspend a graph instance",
             InputType::ResumeInstance => "Resume a suspended graph instance",
+            InputType::CancelInstance => "Cancel a graph instance and its open developments",
+            InputType::CancelOccurrence => "Cancel an active or suspended occurrence",
             InputType::ReplaceBinding => "Give a role to another entity",
             InputType::InstantiateGraph => "Start a graph instance, with the context its context roles read",
         }
@@ -97,7 +109,7 @@ impl InputType {
         let request = || field("request_id", "string", true);
         let instance = || field("instance_id", "string", true);
         match self {
-            InputType::RecordRequestAck | InputType::AcknowledgeDisclosure => vec![request()],
+            InputType::RecordRequestDispatched | InputType::RecordRequestAck | InputType::AcknowledgeDisclosure => vec![request()],
             InputType::RecordTaskResult => vec![
                 request(),
                 one_of(
@@ -116,6 +128,8 @@ impl InputType {
                 ),
             ],
             InputType::SuspendInstance | InputType::ResumeInstance => vec![instance()],
+            InputType::CancelInstance => vec![instance(), field("reason", "string", false)],
+            InputType::CancelOccurrence => vec![instance(), field("occurrence_id", "string", true), field("reason", "string", false)],
             InputType::ReplaceBinding => vec![instance(), field("role_id", "string", true), field("entity_id", "entity", true), field("cause", "string", false)],
             InputType::InstantiateGraph => vec![field("graph_id", "string", true), field("context", "map", false)],
         }
@@ -127,10 +141,12 @@ impl InputType {
 pub enum JournalEventType {
     GraphInstantiated,
     GraphResolved,
+    GraphCancelled,
     NodeSelected,
     NodeResolved,
     NodeExpired,
     NodeInvalidated,
+    NodeCancelled,
     NodeSuspended,
     NodeResumed,
     /// A finished request matched no outcome and its node's failure policy failed the occurrence.
@@ -156,13 +172,15 @@ pub enum JournalEventType {
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 26] = [
+    pub const ALL: [JournalEventType; 28] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphResolved,
+        JournalEventType::GraphCancelled,
         JournalEventType::NodeSelected,
         JournalEventType::NodeResolved,
         JournalEventType::NodeExpired,
         JournalEventType::NodeInvalidated,
+        JournalEventType::NodeCancelled,
         JournalEventType::NodeSuspended,
         JournalEventType::NodeResumed,
         JournalEventType::NodeFailed,
@@ -189,10 +207,12 @@ impl JournalEventType {
         match self {
             JournalEventType::GraphInstantiated => "graph.instantiated",
             JournalEventType::GraphResolved => "graph.resolved",
+            JournalEventType::GraphCancelled => "graph.cancelled",
             JournalEventType::NodeSelected => "node.selected",
             JournalEventType::NodeResolved => "node.resolved",
             JournalEventType::NodeExpired => "node.expired",
             JournalEventType::NodeInvalidated => "node.invalidated",
+            JournalEventType::NodeCancelled => "node.cancelled",
             JournalEventType::NodeSuspended => "node.suspended",
             JournalEventType::NodeResumed => "node.resumed",
             JournalEventType::NodeFailed => "node.failed",
@@ -224,10 +244,12 @@ impl JournalEventType {
         match self {
             JournalEventType::GraphInstantiated => "A graph instance was created",
             JournalEventType::GraphResolved => "A graph instance reached its resolution",
+            JournalEventType::GraphCancelled => "A graph instance was cancelled by authority",
             JournalEventType::NodeSelected => "A development was selected",
             JournalEventType::NodeResolved => "A development ended with a named outcome",
             JournalEventType::NodeExpired => "A development passed its deadline",
             JournalEventType::NodeInvalidated => "A development was ended by its invalidation rule or an invalidates edge",
+            JournalEventType::NodeCancelled => "A development was cancelled by authority",
             JournalEventType::NodeSuspended => "A development was suspended by a suspends edge",
             JournalEventType::NodeResumed => "A development's last suspension token was removed and it is active again",
             JournalEventType::NodeFailed => "A development's request finished with a result no outcome matched, and it failed",
@@ -257,10 +279,12 @@ impl JournalEventType {
         let text = |name: &'static str| carried(name, "string");
         match self {
             JournalEventType::GraphInstantiated | JournalEventType::GraphResolved => vec![text("graph_id")],
+            JournalEventType::GraphCancelled => vec![text("graph_id"), text("reason")],
             JournalEventType::NodeSelected => vec![carried("score", "int")],
             JournalEventType::NodeResolved => vec![text("outcome")],
             JournalEventType::NodeExpired => vec![text("occurrence_id"), carried("deadline_tick", "int"), text("outcome")],
             JournalEventType::NodeInvalidated => vec![text("occurrence_id"), carried("condition", "list"), text("edge_id")],
+            JournalEventType::NodeCancelled => vec![text("occurrence_id"), text("reason")],
             JournalEventType::NodeSuspended | JournalEventType::NodeResumed => vec![text("occurrence_id"), text("token")],
             JournalEventType::EdgeProcessed => vec![text("edge_id"), text("kind"), text("source_occurrence_id"), text("target_node")],
             JournalEventType::OutcomeAmbiguous => vec![text("code")],

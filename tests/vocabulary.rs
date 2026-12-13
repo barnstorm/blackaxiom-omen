@@ -102,10 +102,13 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
         of(SymbolKind::Action),
         [
             "core:acknowledge_disclosure",
+            "core:cancel_instance",
+            "core:cancel_occurrence",
             "core:disclose",
             "core:dispose_obligation",
             "core:instantiate_graph",
             "core:record_request_ack",
+            "core:record_request_dispatched",
             "core:record_task_result",
             "core:replace_binding",
             "core:resume_instance",
@@ -123,9 +126,11 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
             "edge.processed",
             "epoch.restarted",
             "epoch.resumed",
+            "graph.cancelled",
             "graph.instantiated",
             "graph.resolved",
             "hold.result",
+            "node.cancelled",
             "node.expired",
             "node.failed",
             "node.invalidated",
@@ -147,7 +152,7 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     // `public` is owned by NEXUS, so OMEN declares no observer policies of its own.
     assert!(of(SymbolKind::ObserverPolicy).is_empty());
     // OMEN defines no entity type, fact, relationship or resource: those belong to whoever fills the world slot.
-    assert_eq!(v.len(), 9 + 26);
+    assert_eq!(v.len(), 12 + 28);
 
     // An action says what it takes; an event says what it carries.
     let field_names = |k: SymbolKind, id: &str, list: &str| -> Vec<String> {
@@ -190,7 +195,7 @@ fn the_built_in_actions_are_the_inputs_the_domain_accepts() {
     let mut catalog: Vec<&str> = InputType::ALL.iter().map(|t| t.as_str()).collect();
     catalog.sort();
     assert_eq!(inputs, catalog);
-    assert_eq!(inputs.len(), 8);
+    assert_eq!(inputs.len(), 11);
 
     let world = ReferenceNarrativeWorld::new("w");
     let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), ContentPack::new("example:empty", "1"), &world.capabilities()).unwrap();

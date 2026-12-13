@@ -371,6 +371,21 @@ fn eval_rec(
     }
 }
 
+/// Whether `expr` queries world state (`EntityAvailable`, `EntityAttrEquals`, `RelationshipAtLeast`,
+/// `ObserverKnows`, `WorldFactEquals`) and therefore requires a live world frontier for evaluation (spec 16.1 step 7).
+pub fn reads_world(expr: &CondExpr) -> bool {
+    match expr {
+        CondExpr::All(args) | CondExpr::Any(args) => args.iter().any(reads_world),
+        CondExpr::Not(inner) => reads_world(inner),
+        CondExpr::EntityAvailable { .. }
+        | CondExpr::EntityAttrEquals { .. }
+        | CondExpr::RelationshipAtLeast { .. }
+        | CondExpr::ObserverKnows { .. }
+        | CondExpr::WorldFactEquals { .. } => true,
+        _ => false,
+    }
+}
+
 /// Static contradiction detector for `All([...])` containing `P` and `Not(P)` or `Lit(False)` (spec 25.1, AT-35).
 pub fn is_statically_contradictory(expr: &CondExpr) -> bool {
     match expr {
