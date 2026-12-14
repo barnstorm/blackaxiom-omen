@@ -314,3 +314,130 @@ fn a_deadline_disposition_must_be_one_the_obligation_permits_and_must_end_it() {
     assert!(plain.graphs["example:loan"].deadline_dispositions.is_empty(), "null declares nothing");
     assert_ne!(plain.manifest_hash(), declared.manifest_hash());
 }
+
+#[test]
+fn a_disposition_the_obligation_does_not_permit_is_refused_and_nothing_changes() {
+    // Spec 17, 22.1 (tw 502): administrative disposal refuses both unpermitted dispositions and statuses that
+    // contradict an authored disposition_states mapping, leaving state and journal unchanged.
+    let g_json = r#"{
+        "nodes": [{"id": "example:lend", "kind": "narrative", "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}],
+        "obligations": [{
+            "id": "example:debt",
+            "open_on": "example:lend",
+            "permitted_dispositions": ["repaid", "lapsed"],
+            "disposition_states": {"repaid": "fulfilled", "lapsed": "broken"},
+            "deadline_ticks": 10,
+            "closure_required": true
+        }],
+        "completion_condition": {"op": "all_obligations_disposed"}
+    }"#;
+    let (mut world, mut dom, inst) = domain(g_json);
+    tick(&mut world, &mut dom);
+    let before = dom.state_hash();
+    let before_j = dom.journal.len();
+
+    // 1. Unpermitted disposition refused PreconditionFailed.
+    let err = dom.submit_input(
+        "cmd:bad1",
+        "core:dispose_obligation",
+        None,
+        Value::map([
+            ("instance_id", inst.as_str().into()),
+            ("obligation_def_id", "example:debt".into()),
+            ("disposition", "forgiven".into()),
+            ("status", "waived".into()),
+        ]),
+    ).unwrap_err();
+    assert_eq!(err.code, nexus::ErrorCode::PreconditionFailed, "{err}");
+    assert_eq!(dom.state_hash(), before);
+    assert_eq!(dom.journal.len(), before_j);
+
+    // 2. Permitted disposition mapped to wrong terminal status refused PreconditionFailed.
+    let err = dom.submit_input(
+        "cmd:bad2",
+        "core:dispose_obligation",
+        None,
+        Value::map([
+            ("instance_id", inst.as_str().into()),
+            ("obligation_def_id", "example:debt".into()),
+            ("disposition", "lapsed".into()),
+            ("status", "fulfilled".into()),
+        ]),
+    ).unwrap_err();
+    assert_eq!(err.code, nexus::ErrorCode::PreconditionFailed, "{err}");
+    assert_eq!(dom.state_hash(), before);
+    assert_eq!(dom.journal.len(), before_j);
+
+    // 3. Mapped disposition + terminal status succeeds and lets the graph resolve.
+    dom.submit_input(
+        "cmd:ok",
+        "core:dispose_obligation",
+        None,
+        Value::map([
+            ("instance_id", inst.as_str().into()),
+            ("obligation_def_id", "example:debt".into()),
+            ("disposition", "lapsed".into()),
+            ("status", "broken".into()),
+        ]),
+    ).unwrap();
+    tick(&mut world, &mut dom);
+    assert_eq!(debt(&dom, &inst).status, ObligationStatus::Broken);
+    assert_eq!(dom.instances[&inst].status, InstanceStatus::Resolved);
+    dom.check_invariants().unwrap();
+}
+
+#[test]
+fn obligation_records_carry_opening_event_id_relevant_bindings_and_resolution_conditions_auto_dispose() {
+    // Spec 17 (tw 544): ObligationRecord keeps opening_event_id and relevant_bindings across save/restore,
+    // and declared resolution_conditions automatically dispose open obligations when true.
+    let g_json = r#"{
+        "roles": [{"id": "example:borrower", "entity_type": "person", "mode": "fixed", "entity": "person:alice"}],
+        "nodes": [
+            {"id": "example:lend", "kind": "narrative", "roles": ["example:borrower"],
+             "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}
+        ],
+        "obligations": [{
+            "id": "example:debt",
+            "open_on": "example:lend",
+            "permitted_dispositions": ["repaid", "lapsed"],
+            "deadline_ticks": 10,
+            "closure_required": true,
+            "resolution_conditions": [
+                {"disposition": "repaid", "status": "fulfilled",
+                 "when": {"op": "fact_equals", "key": "example:loan_repaid", "value": true}}
+            ]
+        }],
+        "completion_condition": {"op": "all_obligations_disposed"}
+    }"#;
+    let p = pack(g_json);
+    let mut world = ReferenceNarrativeWorld::new("world:loan");
+    world.add_entity("person:alice", "person", true);
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:loan", "world:loan", 1), p.clone(), &world.capabilities).unwrap();
+    let inst = dom.instantiate_graph("example:loan", BTreeMap::new(), "start").unwrap();
+    tick(&mut world, &mut dom);
+
+    let ob = debt(&dom, &inst).clone();
+    let opened_ev = dom
+        .journal
+        .iter()
+        .find(|e| e.event_type == "obligation.opened" && e.payload.get("obligation_id").and_then(Value::as_str) == Some(ob.obligation_id.as_str()))
+        .expect("obligation.opened event");
+    assert_eq!(ob.opening_event_id.as_deref(), Some(opened_ev.event_id.as_str()));
+    assert_eq!(ob.relevant_bindings.get("example:borrower"), Some(&vec!["person:alice".to_string()]));
+
+    // Survives save/restore.
+    let cp = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("dom:loan", "world:loan", 1), p, &world.capabilities).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    let ob2 = debt(&restored, &inst);
+    assert_eq!(ob2.opening_event_id.as_deref(), Some(opened_ev.event_id.as_str()));
+    assert_eq!(ob2.relevant_bindings.get("example:borrower"), Some(&vec!["person:alice".to_string()]));
+
+    // When resolution condition becomes true, obligation is automatically disposed and graph resolves!
+    world.set_fact("example:loan_repaid", Value::Bool(true));
+    tick(&mut world, &mut restored);
+    let ob3 = debt(&restored, &inst);
+    assert_eq!((ob3.status, ob3.disposition.as_deref()), (ObligationStatus::Fulfilled, Some("repaid")));
+    assert_eq!(restored.instances[&inst].status, InstanceStatus::Resolved);
+    restored.check_invariants().unwrap();
+}

@@ -588,10 +588,67 @@ fn om_r04_t2_and_t3_strict_loader_and_validator_reject_unknown_keys_coercions_an
         r#"{"pack_id": "t:p", "graphs": {"t:g": {"roles": [{"id": "t:r", "selection_predicate": {"op": "lit", "value": "true"}}]}}}"#,
         r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "triggers": []}]}}}"#,
         r#"{"pack_id": "t:p", "graphs": {"t:g": {"constraints": [{"id": "t:c", "condition": {"op": "lit", "value": "true"}, "evaluation_phase": "request"}]}}}"#,
-        r#"{"pack_id": "t:p", "graphs": {"t:g": {"obligations": [{"id": "t:o", "open_on": "t:n", "resolution_conditions": []}]}}}"#,
     ];
     for text in unsupported_cases {
         let err = load::content_pack(&json::parse(text).unwrap()).unwrap_err();
         assert_eq!(err.code, ErrorCode::Unsupported, "unsupported spec key must fail Unsupported: {text} -> {err:?}");
     }
+}
+
+#[test]
+fn tw502_and_tw544_dispose_obligation_effect_and_resolution_conditions_are_loaded_and_validated() {
+    // tw 502: validate_content reports a dispose_obligation effect with an unpermitted disposition or mismatched disposition_states.
+    let bad_eff = json::parse(r#"{
+        "pack_id": "t:obv",
+        "graphs": {"t:g": {
+            "nodes": [{"id": "t:n", "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"},
+                "effects": [{"type": "dispose_obligation", "obligation": "t:duty", "disposition": "unpermitted", "status": "fulfilled"}]}]}],
+            "obligations": [{"id": "t:duty", "open_on": "t:n", "permitted_dispositions": ["repaid", "lapsed"], "deadline_ticks": 5}]
+        }}
+    }"#).unwrap();
+    let rep = OmenDomain::validate_content(&load::content_pack(&bad_eff).unwrap());
+    assert!(!rep.valid && rep.diagnostics.iter().any(|d| d.definition_id == "t:n" && d.code == "UNKNOWN_REFERENCE"), "{:?}", rep.diagnostics);
+
+    // Mismatched disposition_states mapping is refused at validation.
+    let bad_map = json::parse(r#"{
+        "pack_id": "t:obv2",
+        "graphs": {"t:g": {
+            "nodes": [{"id": "t:n", "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"},
+                "effects": [{"type": "dispose_obligation", "obligation": "t:duty", "disposition": "lapsed", "status": "fulfilled"}]}]}],
+            "obligations": [{"id": "t:duty", "open_on": "t:n", "permitted_dispositions": ["repaid", "lapsed"],
+                "disposition_states": {"repaid": "fulfilled", "lapsed": "broken"}, "deadline_ticks": 5}]
+        }}
+    }"#).unwrap();
+    let rep = OmenDomain::validate_content(&load::content_pack(&bad_map).unwrap());
+    assert!(!rep.valid && rep.diagnostics.iter().any(|d| d.code == "INVALID_SCHEMA"), "{:?}", rep.diagnostics);
+
+    // tw 544: resolution_conditions load cleanly and validate disposition, terminal status, and condition refs.
+    let good_rc = json::parse(r#"{
+        "pack_id": "t:rc",
+        "graphs": {"t:g": {
+            "nodes": [{"id": "t:open", "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}],
+            "obligations": [{"id": "t:duty", "open_on": "t:open", "permitted_dispositions": ["repaid", "forgiven"],
+                "deadline_ticks": 10,
+                "resolution_conditions": [
+                    {"disposition": "repaid", "status": "fulfilled", "when": {"op": "fact_equals", "key": "t:paid", "value": true}}
+                ]}]
+        }}
+    }"#).unwrap();
+    let pack = load::content_pack(&good_rc).unwrap();
+    assert_eq!(pack.graphs["t:g"].obligation_resolution_conditions["t:duty"].len(), 1);
+    assert!(OmenDomain::validate_content(&pack).valid);
+
+    let bad_rc = json::parse(r#"{
+        "pack_id": "t:rc_bad",
+        "graphs": {"t:g": {
+            "nodes": [{"id": "t:open", "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}],
+            "obligations": [{"id": "t:duty", "open_on": "t:open", "permitted_dispositions": ["repaid"],
+                "deadline_ticks": 10,
+                "resolution_conditions": [
+                    {"disposition": "bogus", "status": "fulfilled", "when": {"op": "lit", "value": "true"}}
+                ]}]
+        }}
+    }"#).unwrap();
+    let rep = OmenDomain::validate_content(&load::content_pack(&bad_rc).unwrap());
+    assert!(!rep.valid && rep.diagnostics.iter().any(|d| d.definition_id == "t:duty" && d.code == "UNKNOWN_REFERENCE"), "{:?}", rep.diagnostics);
 }

@@ -124,7 +124,8 @@ impl InputType {
         let request = || field("request_id", "string", true);
         let instance = || field("instance_id", "string", true);
         match self {
-            InputType::RecordRequestDispatched | InputType::RecordRequestAck | InputType::AcknowledgeDisclosure => vec![request()],
+            InputType::RecordRequestDispatched | InputType::RecordRequestAck => vec![request()],
+            InputType::AcknowledgeDisclosure => vec![request(), field("acknowledgment", "any", false)],
             InputType::RecordTaskResult => vec![
                 request(),
                 one_of(
@@ -433,7 +434,14 @@ pub fn builtin_vocabulary() -> Vocabulary {
     let disclose = Value::map([
         ("role", "request".into()),
         ("adapter", "disclosure".into()),
-        ("parameters", Value::List(vec![field("audience_id", "string", true), field("content_ref", "string", true), field("data", "any", true)])),
+        ("parameters", Value::List(vec![
+            field("audience_id", "string", true),
+            field("content_ref", "string", true),
+            field("data", "any", true),
+            field("permitted_facts", "list", false),
+            field("perspective", "string", false),
+            field("ack_schema", "map", false),
+        ])),
     ]);
     symbols.push((SymbolKind::Action, DISCLOSE, disclose, "Show the audience what a development discloses"));
     for t in JournalEventType::ALL {
@@ -501,9 +509,11 @@ impl Uses {
         match e {
             NarrativeEffect::RequestWorldAction { action_type, .. } => self.name(SymbolKind::Action, action_type),
             NarrativeEffect::RequestHostTask { task_type, .. } => self.name(SymbolKind::Action, task_type),
-            NarrativeEffect::RequestDisclosure { .. } => self.name(SymbolKind::Action, DISCLOSE),
+            NarrativeEffect::RequestDisclosure { .. } | NarrativeEffect::RequestDisclosureDetailed { .. } => self.name(SymbolKind::Action, DISCLOSE),
             NarrativeEffect::EstablishAssertion { .. }
+            | NarrativeEffect::EstablishAssertionDetailed { .. }
             | NarrativeEffect::SupersedeAssertion { .. }
+            | NarrativeEffect::SupersedeAssertionDetailed { .. }
             | NarrativeEffect::OpenObligation { .. }
             | NarrativeEffect::DisposeObligation { .. }
             | NarrativeEffect::AdjustUrgency { .. }
@@ -584,6 +594,13 @@ impl GraphDef {
         for c in &self.constraints {
             let mut uses = Uses::at(format!("{graph}/constraints/{}", c.id));
             uses.condition(&c.condition);
+            out.append(&mut uses.found);
+        }
+        for (oid, rcs) in &self.obligation_resolution_conditions {
+            let mut uses = Uses::at(format!("{graph}/obligations/{oid}"));
+            for rc in rcs {
+                uses.condition(&rc.when);
+            }
             out.append(&mut uses.found);
         }
         for t in &self.activation_triggers {

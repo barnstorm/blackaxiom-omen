@@ -7,7 +7,7 @@ use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBo
 use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
 use crate::schema::{
-    ArchivedReferencePolicy, BindingCorrelation, BindingScope, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope,
+    ArchivedReferencePolicy, AssertionKind, BindingCorrelation, BindingScope, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope,
     RetentionLimits, RoleMode, SuspensionPolicy,
 };
 use crate::state::{
@@ -889,6 +889,11 @@ impl OmenDomain {
                     check_depth(t.id.clone(), cond, &mut diagnostics);
                 }
             }
+            for (oid, rcs) in &g.obligation_resolution_conditions {
+                for rc in rcs {
+                    check_depth(oid.clone(), &rc.when, &mut diagnostics);
+                }
+            }
             // Causal depth: the longest chain of requires/enables edges (the depth a source outcome can cause).
             if limits.max_causal_depth > 0 && !g.edges.is_empty() {
                 let mut depth_of: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1059,6 +1064,7 @@ impl OmenDomain {
                         NarrativeEffect::RequestWorldAction { .. }
                             | NarrativeEffect::RequestHostTask { .. }
                             | NarrativeEffect::RequestDisclosure { .. }
+                            | NarrativeEffect::RequestDisclosureDetailed { .. }
                     )
                 };
                 if node.policy == ControlPolicy::Observational {
@@ -1181,6 +1187,17 @@ impl OmenDomain {
                     if e.obligation_status.map_or(false, |st| !st.is_terminal()) {
                         problem("INVALID_SCHEMA", format!("resolves edge {} maps its disposition to a state that does not end the obligation", e.id));
                     }
+                    if let (Some(ob_id), Some(out)) = (&e.token, &e.source_outcome) {
+                        let st = e.obligation_status.unwrap_or(ObligationStatus::Fulfilled);
+                        if let Some(expected) = g.obligation_disposition_states.get(ob_id).and_then(|m| m.get(out)) {
+                            if *expected != st {
+                                problem(
+                                    "INVALID_SCHEMA",
+                                    format!("resolves edge {} disposes obligation {ob_id} with {out:?} as {}, but disposition_states maps it to {}", e.id, st.as_str(), expected.as_str()),
+                                );
+                            }
+                        }
+                    }
                 }
                 // Spec 10: "Use an explicit correlation rule for repeated nodes ... Reject ambiguous references."
                 // A node can have several occurrences when it may repeat or counts its repeats per binding. An edge
@@ -1272,10 +1289,92 @@ impl OmenDomain {
                     Some(_) if !declared.status.is_terminal() => {
                         Some(("INVALID_SCHEMA", format!("obligation {oid}: its deadline disposition must end it, and {:?} is not a terminal status", declared.status.as_str())))
                     }
+                    Some(_) if g.obligation_disposition_states.get(oid).and_then(|m| m.get(&declared.disposition)).map_or(false, |exp| *exp != declared.status) => {
+                        Some(("INVALID_SCHEMA", format!("obligation {oid}: its deadline disposition {:?} has status {} which disagrees with disposition_states", declared.disposition, declared.status.as_str())))
+                    }
                     Some(_) => None,
                 };
                 if let Some((code, message)) = problem {
                     diagnostics.push(ValidationDiagnostic { definition_id: oid.clone(), severity: "error".into(), code: code.into(), message });
+                }
+            }
+            for (oid, state_map) in &g.obligation_disposition_states {
+                match g.obligations.get(oid) {
+                    None => diagnostics.push(ValidationDiagnostic {
+                        definition_id: oid.clone(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("graph {gid} declares disposition_states for unknown obligation {oid}"),
+                    }),
+                    Some(ob) => {
+                        for (disp, st) in state_map {
+                            if !ob.permitted_dispositions.contains(disp) {
+                                diagnostics.push(ValidationDiagnostic {
+                                    definition_id: oid.clone(),
+                                    severity: "error".into(),
+                                    code: "UNKNOWN_REFERENCE".into(),
+                                    message: format!("obligation {oid}: disposition_states names unpermitted disposition {disp:?}"),
+                                });
+                            }
+                            if !st.is_terminal() {
+                                diagnostics.push(ValidationDiagnostic {
+                                    definition_id: oid.clone(),
+                                    severity: "error".into(),
+                                    code: "INVALID_SCHEMA".into(),
+                                    message: format!("obligation {oid}: disposition_states[{disp:?}] must be a terminal status, not {}", st.as_str()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for (oid, rcs) in &g.obligation_resolution_conditions {
+                match g.obligations.get(oid) {
+                    None => diagnostics.push(ValidationDiagnostic {
+                        definition_id: oid.clone(),
+                        severity: "error".into(),
+                        code: "UNKNOWN_REFERENCE".into(),
+                        message: format!("graph {gid} declares resolution_conditions for unknown obligation {oid}"),
+                    }),
+                    Some(ob) => {
+                        for rc in rcs {
+                            Self::validate_cond_refs(g, oid, &rc.when, &mut diagnostics);
+                            if is_statically_contradictory(&rc.when) {
+                                diagnostics.push(ValidationDiagnostic {
+                                    definition_id: oid.clone(),
+                                    severity: "error".into(),
+                                    code: "STATIC_CONTRADICTION".into(),
+                                    message: format!("obligation {oid}: resolution condition for {:?} is statically contradictory", rc.disposition),
+                                });
+                            }
+                            if !ob.permitted_dispositions.contains(&rc.disposition) {
+                                diagnostics.push(ValidationDiagnostic {
+                                    definition_id: oid.clone(),
+                                    severity: "error".into(),
+                                    code: "UNKNOWN_REFERENCE".into(),
+                                    message: format!("obligation {oid}: resolution condition uses unpermitted disposition {:?}", rc.disposition),
+                                });
+                            }
+                            if !rc.status.is_terminal() {
+                                diagnostics.push(ValidationDiagnostic {
+                                    definition_id: oid.clone(),
+                                    severity: "error".into(),
+                                    code: "INVALID_SCHEMA".into(),
+                                    message: format!("obligation {oid}: resolution condition status {} is not terminal", rc.status.as_str()),
+                                });
+                            }
+                            if let Some(expected) = g.obligation_disposition_states.get(oid).and_then(|m| m.get(&rc.disposition)) {
+                                if *expected != rc.status {
+                                    diagnostics.push(ValidationDiagnostic {
+                                        definition_id: oid.clone(),
+                                        severity: "error".into(),
+                                        code: "INVALID_SCHEMA".into(),
+                                        message: format!("obligation {oid}: resolution condition for {:?} uses status {}, contradicting disposition_states ({})", rc.disposition, rc.status.as_str(), expected.as_str()),
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
             for t in &g.activation_triggers {
@@ -1442,7 +1541,18 @@ impl OmenDomain {
                         code: "UNKNOWN_REFERENCE".into(),
                         message: format!("effect in {def_id} uses unpermitted disposition {disposition:?} for obligation {obligation_def_id}"),
                     }),
-                    Some(_) => {}
+                    Some(_) => {
+                        if let Some(expected) = g.obligation_disposition_states.get(obligation_def_id).and_then(|m| m.get(disposition)) {
+                            if expected != terminal_status {
+                                diagnostics.push(ValidationDiagnostic {
+                                    definition_id: def_id.into(),
+                                    severity: "error".into(),
+                                    code: "INVALID_SCHEMA".into(),
+                                    message: format!("effect in {def_id} disposes obligation {obligation_def_id} with {disposition:?} as {}, contradicting disposition_states ({})", terminal_status.as_str(), expected.as_str()),
+                                });
+                            }
+                        }
+                    }
                 }
                 if !terminal_status.is_terminal() {
                     diagnostics.push(ValidationDiagnostic {
@@ -1474,10 +1584,13 @@ impl OmenDomain {
                 }
             }
             NarrativeEffect::EstablishAssertion { .. }
+            | NarrativeEffect::EstablishAssertionDetailed { .. }
             | NarrativeEffect::SupersedeAssertion { .. }
+            | NarrativeEffect::SupersedeAssertionDetailed { .. }
             | NarrativeEffect::RequestWorldAction { actor_role: None, .. }
             | NarrativeEffect::RequestHostTask { .. }
             | NarrativeEffect::RequestDisclosure { .. }
+            | NarrativeEffect::RequestDisclosureDetailed { .. }
             | NarrativeEffect::SetGate { .. }
             | NarrativeEffect::ClearGate { .. } => {}
         }
@@ -2009,6 +2122,48 @@ impl OmenDomain {
         Ok(receipt)
     }
 
+    fn validate_disclosure_ack(schema: &Value, ack: &Value) -> Result<()> {
+        let bad = |msg: String| NexusError::new(ErrorCode::InvalidSchema, format!("disclosure acknowledgment does not match ack_schema: {msg}"));
+        let Some(smap) = schema.as_map() else {
+            return Ok(());
+        };
+        let Some(amap) = ack.as_map() else {
+            return Err(bad("acknowledgment payload must be an object".into()));
+        };
+        if let Some(req_list) = smap.get("required").and_then(Value::as_list) {
+            for item in req_list {
+                if let Some(field) = item.as_str() {
+                    if matches!(amap.get(field), None | Some(Value::Null)) {
+                        return Err(bad(format!("missing required field {field:?}")));
+                    }
+                }
+            }
+        }
+        if let Some(fields) = smap.get("fields").and_then(Value::as_map) {
+            for (k, v) in amap {
+                if let Some(expected_ty) = fields.get(k).and_then(Value::as_str) {
+                    let ok = match expected_ty {
+                        "string" => matches!(v, Value::Str(_)),
+                        "int" => matches!(v, Value::Int(_)),
+                        "bool" => matches!(v, Value::Bool(_)),
+                        "list" => matches!(v, Value::List(_)),
+                        "map" => matches!(v, Value::Map(_)),
+                        "any" => true,
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(bad(format!("field {k:?} must be of type {expected_ty:?}")));
+                    }
+                } else if smap.get("additional_fields").and_then(Value::as_bool) == Some(false) {
+                    return Err(bad(format!("unexpected field {k:?} (additional_fields is false)")));
+                }
+            }
+        } else if smap.get("additional_fields").and_then(Value::as_bool) == Some(false) && !amap.is_empty() {
+            return Err(bad("unexpected extra fields (additional_fields is false)".into()));
+        }
+        Ok(())
+    }
+
     fn execute_input_body(
         &mut self,
         input_type: &str,
@@ -2194,12 +2349,26 @@ impl OmenDomain {
                     );
                     return Ok(String::new());
                 }
-                let (audience, content_ref) = {
+                // Spec 18: validate host acknowledgment against the disclosure request's declared ack_schema.
+                let ack_payload = payload.get("acknowledgment").cloned().unwrap_or(Value::Null);
+                if let Some(schema) = self.outbox[&req_id].parameters.get("ack_schema").filter(|v| **v != Value::Null) {
+                    Self::validate_disclosure_ack(schema, &ack_payload)?;
+                }
+                let (audience, content_ref, permitted_facts, perspective) = {
                     let req = self.outbox.get_mut(&req_id).unwrap();
                     req.status = RequestStatus::Completed;
+                    let permitted_facts = req
+                        .parameters
+                        .get("permitted_facts")
+                        .and_then(Value::as_list)
+                        .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                        .unwrap_or_default();
+                    let perspective = req.parameters.get("perspective").and_then(Value::as_str).map(str::to_string);
                     (
                         req.parameters.get("audience_id").and_then(Value::as_str).unwrap_or("audience").to_string(),
                         req.parameters.get("content_ref").and_then(Value::as_str).unwrap_or("").to_string(),
+                        permitted_facts,
+                        perspective,
                     )
                 };
                 self.event_index.touch(&inst_id);
@@ -2213,6 +2382,9 @@ impl OmenDomain {
                         request_id: req_id.clone(),
                         acknowledged: true,
                         ack_tick: tick,
+                        permitted_facts,
+                        perspective,
+                        ack_payload,
                     });
                 }
                 self.emit_event(JournalEventType::DisclosureAcknowledged, &inst_id, None, Some(&occ_id), Value::map([("disclosure_id", did.as_str().into()), ("audience_id", audience.as_str().into())]), vec![], PUBLIC_POLICY);
@@ -2243,6 +2415,14 @@ impl OmenDomain {
                         ErrorCode::PreconditionFailed,
                         format!("obligation {ob_def} of instance {inst_id} does not permit the disposition {disp:?}"),
                     ));
+                }
+                if let Some(expected) = self.content.graphs[&inst.graph_id].obligation_disposition_states.get(&ob_def).and_then(|m| m.get(&disp)) {
+                    if *expected != st {
+                        return Err(NexusError::new(
+                            ErrorCode::PreconditionFailed,
+                            format!("obligation {ob_def} maps disposition {disp:?} to status {}, not {}", expected.as_str(), st.as_str()),
+                        ));
+                    }
                 }
                 ob.status = st;
                 ob.disposition = Some(disp.clone());
@@ -2724,6 +2904,9 @@ impl OmenDomain {
                             assertion_id: aid.clone(),
                             proposition: proposition.clone(),
                             perspective,
+                            kind: AssertionKind::Belief,
+                            supporting_refs: vec![late_eid.clone()],
+                            creation_event_id: None,
                             active: true,
                             created_tick: tick,
                             supersedes: None,
@@ -2731,7 +2914,7 @@ impl OmenDomain {
                     );
                     self.event_index.touch(inst_id);
                 }
-                self.emit_event(
+                let ev_id = self.emit_event(
                     JournalEventType::AssertionEstablished,
                     inst_id,
                     node_id,
@@ -2740,6 +2923,9 @@ impl OmenDomain {
                     vec![late_eid],
                     PUBLIC_POLICY,
                 );
+                if let Some(a) = self.instances.get_mut(inst_id).and_then(|i| i.assertions.get_mut(&aid)) {
+                    a.creation_event_id = Some(ev_id);
+                }
             }
         }
     }
@@ -3299,13 +3485,26 @@ impl OmenDomain {
                 }
                 inst.assertions.insert(
                     aid.clone(),
-                    AssertionRecord { assertion_id: aid.clone(), proposition: proposition.clone(), perspective: "narrator".into(), active: true, created_tick: tick, supersedes: previous },
+                    AssertionRecord {
+                        assertion_id: aid.clone(),
+                        proposition: proposition.clone(),
+                        perspective: "narrator".into(),
+                        kind: AssertionKind::Belief,
+                        supporting_refs: Vec::new(),
+                        creation_event_id: None,
+                        active: true,
+                        created_tick: tick,
+                        supersedes: previous,
+                    },
                 );
                 let mut why = vec![processed.clone()];
                 why.extend(target_event);
                 // The source occurrence belongs to `iid`: in another instance the interpretation is the target node's.
                 let (node, occ) = if tid == iid { (node_id, Some(occ_id)) } else { (e.target_node.as_str(), None) };
-                self.emit_event(JournalEventType::AssertionReinterpreted, tid, Some(node), occ, Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), why, PUBLIC_POLICY);
+                let ev_id = self.emit_event(JournalEventType::AssertionReinterpreted, tid, Some(node), occ, Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), why, PUBLIC_POLICY);
+                if let Some(a) = self.instances.get_mut(tid).and_then(|i| i.assertions.get_mut(&aid)) {
+                    a.creation_event_id = Some(ev_id);
+                }
             }
             EdgeKind::Requires | EdgeKind::Enables | EdgeKind::Excludes => {}
         }
@@ -3678,6 +3877,49 @@ impl OmenDomain {
             self.revision += 1;
         }
 
+        // Step 4d: Evaluate declarative obligation resolution conditions (spec 17) before deadlines.
+        let mut auto_disposed: Vec<(String, String, String, ObligationStatus)> = Vec::new();
+        for (iid, inst) in &self.instances {
+            if inst.status.is_terminal() {
+                continue;
+            }
+            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
+            if graph.obligation_resolution_conditions.is_empty() {
+                continue;
+            }
+            for ob in inst.obligations.values().filter(|o| o.status == ObligationStatus::Open) {
+                if let Some(rcs) = graph.obligation_resolution_conditions.get(&ob.definition_id) {
+                    for rc in rcs {
+                        let ev = evaluate_cond(&rc.when, world, inst, &ob.relevant_bindings, None);
+                        self.last_epoch_work.predicates_evaluated += ev.leaves.len();
+                        if ev.value == TriBool::True {
+                            auto_disposed.push((iid.clone(), ob.obligation_id.clone(), rc.disposition.clone(), rc.status));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (iid, ob_id, disposition, st) in auto_disposed {
+            if let Some(ob) = self.instances.get_mut(&iid).and_then(|i| i.obligations.get_mut(&ob_id)) {
+                if ob.status == ObligationStatus::Open {
+                    ob.status = st;
+                    ob.disposition = Some(disposition.clone());
+                    self.event_index.touch(&iid);
+                    self.revision += 1;
+                    self.emit_event(
+                        JournalEventType::ObligationDisposed,
+                        &iid,
+                        None,
+                        None,
+                        Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disposition.as_str().into())]),
+                        vec![],
+                        PUBLIC_POLICY,
+                    );
+                }
+            }
+        }
+
         // Step 5: obligation escalations (once per threshold, AT-28), obligation deadlines (once per obligation,
         // spec 17) and the timeouts of active occurrences.
         type Escalation = (String, String, i64, Option<String>, Option<String>);
@@ -3938,7 +4180,7 @@ impl OmenDomain {
                     .map_or(0, |n| {
                         n.start_effects
                             .iter()
-                            .filter(|e| matches!(e, NarrativeEffect::RequestWorldAction { .. } | NarrativeEffect::RequestHostTask { .. } | NarrativeEffect::RequestDisclosure { .. }))
+                            .filter(|e| matches!(e, NarrativeEffect::RequestWorldAction { .. } | NarrativeEffect::RequestHostTask { .. } | NarrativeEffect::RequestDisclosure { .. } | NarrativeEffect::RequestDisclosureDetailed { .. }))
                             .count()
                     });
                 if self.cfg.limits.max_requests_per_epoch > 0 && node_reqs > 0 && requests_created + node_reqs > self.cfg.limits.max_requests_per_epoch {
@@ -4173,6 +4415,8 @@ impl OmenDomain {
                         definition_id: odef.id.clone(),
                         instance_id: iid.clone(),
                         opening_occurrence_id: occ_id.clone(),
+                        opening_event_id: None,
+                        relevant_bindings: bindings.clone(),
                         status: ObligationStatus::Open,
                         disposition: None,
                         created_tick: self.tick,
@@ -4183,7 +4427,10 @@ impl OmenDomain {
                         priority: self.content.graphs[&graph_id].obligation_priorities.get(&odef.id).copied().unwrap_or(0),
                     };
                     self.instances.get_mut(&iid).unwrap().obligations.insert(ob_id.clone(), ob);
-                    self.emit_event(JournalEventType::ObligationOpened, &iid, Some(&nid), Some(&occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
+                    let ev_id = self.emit_event(JournalEventType::ObligationOpened, &iid, Some(&nid), Some(&occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
+                    if let Some(o) = self.instances.get_mut(&iid).and_then(|i| i.obligations.get_mut(&ob_id)) {
+                        o.opening_event_id = Some(ev_id);
+                    }
                 }
 
                 // If node has no pending external requests (e.g. Observe or Narrative), evaluate immediate outcomes
@@ -4649,12 +4896,39 @@ impl OmenDomain {
                             assertion_id: aid.clone(),
                             proposition: proposition.clone(),
                             perspective: perspective.clone(),
+                            kind: AssertionKind::Belief,
+                            supporting_refs: Vec::new(),
+                            creation_event_id: None,
                             active: true,
                             created_tick: self.tick,
                             supersedes: None,
                         },
                     );
-                    self.emit_event(JournalEventType::AssertionEstablished, iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), vec![], PUBLIC_POLICY);
+                    let ev_id = self.emit_event(JournalEventType::AssertionEstablished, iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), vec![], PUBLIC_POLICY);
+                    if let Some(a) = self.instances.get_mut(iid).and_then(|i| i.assertions.get_mut(&aid)) {
+                        a.creation_event_id = Some(ev_id);
+                    }
+                }
+                NarrativeEffect::EstablishAssertionDetailed { proposition, perspective, kind, supporting_refs } => {
+                    let aid = self.alloc_id("assertion");
+                    self.instances.get_mut(iid).unwrap().assertions.insert(
+                        aid.clone(),
+                        AssertionRecord {
+                            assertion_id: aid.clone(),
+                            proposition: proposition.clone(),
+                            perspective: perspective.clone(),
+                            kind: *kind,
+                            supporting_refs: supporting_refs.clone(),
+                            creation_event_id: None,
+                            active: true,
+                            created_tick: self.tick,
+                            supersedes: None,
+                        },
+                    );
+                    let ev_id = self.emit_event(JournalEventType::AssertionEstablished, iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into()), ("proposition", proposition.as_str().into())]), vec![], PUBLIC_POLICY);
+                    if let Some(a) = self.instances.get_mut(iid).and_then(|i| i.assertions.get_mut(&aid)) {
+                        a.creation_event_id = Some(ev_id);
+                    }
                 }
                 NarrativeEffect::SupersedeAssertion { old_proposition, new_proposition, perspective } => {
                     // AT-32: Link new assertion to old assertion without deleting history.
@@ -4673,12 +4947,47 @@ impl OmenDomain {
                             assertion_id: aid.clone(),
                             proposition: new_proposition.clone(),
                             perspective: perspective.clone(),
+                            kind: AssertionKind::Belief,
+                            supporting_refs: Vec::new(),
+                            creation_event_id: None,
                             active: true,
                             created_tick: self.tick,
                             supersedes: old_id,
                         },
                     );
-                    self.emit_event(JournalEventType::AssertionReinterpreted, iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into())]), vec![], PUBLIC_POLICY);
+                    let ev_id = self.emit_event(JournalEventType::AssertionReinterpreted, iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into())]), vec![], PUBLIC_POLICY);
+                    if let Some(a) = self.instances.get_mut(iid).and_then(|i| i.assertions.get_mut(&aid)) {
+                        a.creation_event_id = Some(ev_id);
+                    }
+                }
+                NarrativeEffect::SupersedeAssertionDetailed { old_proposition, new_proposition, perspective, kind, supporting_refs } => {
+                    let old_id = self.instances[iid]
+                        .assertions
+                        .values()
+                        .find(|a| a.proposition == *old_proposition && a.active)
+                        .map(|a| a.assertion_id.clone());
+                    if let Some(oid) = &old_id {
+                        self.instances.get_mut(iid).unwrap().assertions.get_mut(oid).unwrap().active = false;
+                    }
+                    let aid = self.alloc_id("assertion");
+                    self.instances.get_mut(iid).unwrap().assertions.insert(
+                        aid.clone(),
+                        AssertionRecord {
+                            assertion_id: aid.clone(),
+                            proposition: new_proposition.clone(),
+                            perspective: perspective.clone(),
+                            kind: *kind,
+                            supporting_refs: supporting_refs.clone(),
+                            creation_event_id: None,
+                            active: true,
+                            created_tick: self.tick,
+                            supersedes: old_id,
+                        },
+                    );
+                    let ev_id = self.emit_event(JournalEventType::AssertionReinterpreted, iid, Some(nid), Some(occ_id), Value::map([("assertion_id", aid.as_str().into())]), vec![], PUBLIC_POLICY);
+                    if let Some(a) = self.instances.get_mut(iid).and_then(|i| i.assertions.get_mut(&aid)) {
+                        a.creation_event_id = Some(ev_id);
+                    }
                 }
                 NarrativeEffect::OpenObligation { obligation_def_id } => {
                     let graph_id = self.instances[iid].graph_id.clone();
@@ -4692,6 +5001,8 @@ impl OmenDomain {
                                 definition_id: odef.id,
                                 instance_id: iid.into(),
                                 opening_occurrence_id: occ_id.into(),
+                                opening_event_id: None,
+                                relevant_bindings: bindings.clone(),
                                 status: ObligationStatus::Open,
                                 disposition: None,
                                 created_tick: self.tick,
@@ -4703,10 +5014,38 @@ impl OmenDomain {
                             },
                         );
                         // The same history record as an obligation opened by its definition's `open_on`.
-                        self.emit_event(JournalEventType::ObligationOpened, iid, None, Some(occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
+                        let ev_id = self.emit_event(JournalEventType::ObligationOpened, iid, None, Some(occ_id), Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
+                        if let Some(o) = self.instances.get_mut(iid).and_then(|i| i.obligations.get_mut(&ob_id)) {
+                            o.opening_event_id = Some(ev_id);
+                        }
                     }
                 }
                 NarrativeEffect::DisposeObligation { obligation_def_id, disposition, terminal_status } => {
+                    if !terminal_status.is_terminal() {
+                        return Err(NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            format!("dispose_obligation effect on {nid} uses non-terminal status {}", terminal_status.as_str()),
+                        ));
+                    }
+                    let graph_id = self.instances[iid].graph_id.clone();
+                    if let Some(g) = self.content.graphs.get(&graph_id) {
+                        if let Some(def) = g.obligations.get(obligation_def_id) {
+                            if !def.permitted_dispositions.contains(disposition) {
+                                return Err(NexusError::new(
+                                    ErrorCode::PreconditionFailed,
+                                    format!("obligation {obligation_def_id} does not permit disposition {disposition:?}"),
+                                ));
+                            }
+                            if let Some(expected) = g.obligation_disposition_states.get(obligation_def_id).and_then(|m| m.get(disposition)) {
+                                if expected != terminal_status {
+                                    return Err(NexusError::new(
+                                        ErrorCode::PreconditionFailed,
+                                        format!("obligation {obligation_def_id} maps disposition {disposition:?} to {}, not {}", expected.as_str(), terminal_status.as_str()),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     let inst = self.instances.get_mut(iid).unwrap();
                     // The oldest open obligation of this definition: the one opened first is answered first, whatever
                     // order the obligation ids sort in.
@@ -4805,6 +5144,57 @@ impl OmenDomain {
                         ("content_ref", content_ref.as_str().into()),
                         ("data", parameters.clone()),
                     ]);
+                    let payload_hash = json::hash(&params);
+                    let binding_references = self.build_binding_references(iid, bindings);
+                    self.outbox.insert(
+                        req_id.clone(),
+                        ExternalRequest {
+                            request_id: req_id.clone(),
+                            instance_id: iid.into(),
+                            occurrence_id: occ_id.into(),
+                            target_adapter: "disclosure".into(),
+                            action_type: DISCLOSE.into(),
+                            parameters: params,
+                            payload_hash,
+                            binding_references,
+                            schema_version: ExternalRequest::SCHEMA_VERSION,
+                            expected_provider_revision: None,
+                            created_tick: self.tick,
+                            deadline_tick,
+                            correlation_id: occ_id.into(),
+                            status: RequestStatus::Pending,
+                            result_payload: Value::Null,
+                            attempt: 1,
+                        },
+                    );
+                    self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap().request_ids.push(req_id);
+                    reqs += 1;
+                }
+                NarrativeEffect::RequestDisclosureDetailed {
+                    audience_id,
+                    content_ref,
+                    permitted_facts,
+                    perspective,
+                    parameters,
+                    ack_schema,
+                } => {
+                    if self.analysis_mode {
+                        continue;
+                    }
+                    let req_id = self.alloc_id("request");
+                    let mut pmap = BTreeMap::from([
+                        ("audience_id".into(), audience_id.as_str().into()),
+                        ("content_ref".into(), content_ref.as_str().into()),
+                        ("data".into(), parameters.clone()),
+                        ("permitted_facts".into(), Value::List(permitted_facts.iter().map(|f| f.as_str().into()).collect())),
+                    ]);
+                    if let Some(p) = perspective {
+                        pmap.insert("perspective".into(), p.as_str().into());
+                    }
+                    if let Some(schema) = ack_schema {
+                        pmap.insert("ack_schema".into(), schema.clone());
+                    }
+                    let params = Value::Map(pmap);
                     let payload_hash = json::hash(&params);
                     let binding_references = self.build_binding_references(iid, bindings);
                     self.outbox.insert(
@@ -6399,7 +6789,48 @@ impl OmenDomain {
         // A domain to read the records into that has no content and configuration of its own: the migration reads
         // and writes records, and a host's content and configuration are applied when what it returns is restored.
         let reader = OmenDomain::create_domain(DomainConfig::new(&domain_id, &world_id, 0), ContentPack::new("omen:checkpoint_migration", "1"), &BTreeSet::new())?;
-        let (restored, _) = reader.parse_checkpoint_body(body)?;
+        let (mut restored, _) = reader.parse_checkpoint_body(body)?;
+        // Backfill spec 17/18 event references and relevant bindings omitted by format-1 writers from the
+        // checkpoint's own journal and occurrences so resumed format-1 runs match format-2 runs bit-for-bit.
+        let mut ob_events: BTreeMap<String, String> = BTreeMap::new();
+        let mut assert_events: BTreeMap<String, String> = BTreeMap::new();
+        for ev in &restored.journal {
+            if ev.event_type == JournalEventType::ObligationOpened.as_str() {
+                if let Some(oid) = ev.payload.get("obligation_id").and_then(Value::as_str) {
+                    ob_events.entry(oid.to_string()).or_insert_with(|| ev.event_id.clone());
+                }
+            } else if ev.event_type == JournalEventType::AssertionEstablished.as_str()
+                || ev.event_type == JournalEventType::AssertionReinterpreted.as_str()
+            {
+                if let Some(aid) = ev.payload.get("assertion_id").and_then(Value::as_str) {
+                    assert_events.entry(aid.to_string()).or_insert_with(|| ev.event_id.clone());
+                }
+            }
+        }
+        for inst in restored.instances.values_mut() {
+            let occ_bindings: BTreeMap<String, BTreeMap<String, Vec<String>>> = inst
+                .occurrences
+                .iter()
+                .map(|(oid, o)| (oid.clone(), o.bindings.clone()))
+                .collect();
+            for ob in inst.obligations.values_mut() {
+                if ob.opening_event_id.is_none() {
+                    ob.opening_event_id = ob_events.get(&ob.obligation_id).cloned();
+                }
+                if ob.relevant_bindings.is_empty() {
+                    if let Some(b) = occ_bindings.get(&ob.opening_occurrence_id) {
+                        if !b.is_empty() {
+                            ob.relevant_bindings = b.clone();
+                        }
+                    }
+                }
+            }
+            for a in inst.assertions.values_mut() {
+                if a.creation_event_id.is_none() {
+                    a.creation_event_id = assert_events.get(&a.assertion_id).cloned();
+                }
+            }
+        }
         Ok(restored.checkpoint_envelope(&content_hash, &[CHECKPOINT_MIGRATION_1_TO_2]))
     }
 
@@ -7020,11 +7451,25 @@ impl OmenDomain {
             }
         }
 
-        // 5: No required obligation is unresolved in a resolved graph.
+        // 5: No required obligation is unresolved in a resolved graph, and every disposed obligation holds a permitted disposition.
         for inst in self.instances.values() {
             if inst.status == InstanceStatus::Resolved {
                 if let Some(ob) = inst.obligations.values().find(|o| o.closure_required && !o.status.is_terminal()) {
                     return broken(5, format!("resolved instance {} still has required obligation {} {}", inst.instance_id, ob.obligation_id, ob.status.as_str()));
+                }
+            }
+            if let Some(g) = self.content.graphs.get(&inst.graph_id) {
+                for ob in inst.obligations.values() {
+                    if let (Some(disp), Some(def)) = (&ob.disposition, g.obligations.get(&ob.definition_id)) {
+                        if !def.permitted_dispositions.contains(disp) {
+                            return broken(5, format!("obligation {} of instance {} holds unpermitted disposition {disp:?}", ob.obligation_id, inst.instance_id));
+                        }
+                        if let Some(expected) = g.obligation_disposition_states.get(&ob.definition_id).and_then(|m| m.get(disp)) {
+                            if *expected != ob.status {
+                                return broken(5, format!("obligation {} of instance {} has status {} for disposition {disp:?}, expected {}", ob.obligation_id, inst.instance_id, ob.status.as_str(), expected.as_str()));
+                            }
+                        }
+                    }
                 }
             }
         }

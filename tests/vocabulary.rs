@@ -175,7 +175,8 @@ fn the_built_in_names_are_a_vocabulary_owned_by_omen_core() {
     assert_eq!(field_names(SymbolKind::Action, "core:record_task_result", "parameters"), ["request_id", "status", "result"]);
     assert_eq!(field_names(SymbolKind::Action, "core:replace_binding", "parameters"), ["instance_id", "role_id", "entity_id", "cause"]);
     assert_eq!(field_names(SymbolKind::Action, "core:instantiate_graph", "parameters"), ["graph_id", "context"]);
-    assert_eq!(field_names(SymbolKind::Action, "core:disclose", "parameters"), ["audience_id", "content_ref", "data"]);
+    assert_eq!(field_names(SymbolKind::Action, "core:disclose", "parameters"), ["audience_id", "content_ref", "data", "permitted_facts", "perspective", "ack_schema"]);
+    assert_eq!(field_names(SymbolKind::Action, "core:acknowledge_disclosure", "parameters"), ["request_id", "acknowledgment"]);
     assert_eq!(field_names(SymbolKind::Action, "core:suspend_obligation", "parameters"), ["instance_id", "obligation_def_id"]);
     assert_eq!(field_names(SymbolKind::Action, "core:resume_obligation", "parameters"), ["instance_id", "obligation_def_id"]);
     assert_eq!(field_names(SymbolKind::Event, "graph.milestone_blocked", "fields"), ["group_id", "code", "count", "min_count", "max_count", "arc_id", "fallback"]);

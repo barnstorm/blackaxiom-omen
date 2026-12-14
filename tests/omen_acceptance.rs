@@ -572,6 +572,36 @@ fn at32_a_new_assertion_links_to_the_old_one_without_changing_history() {
     let kept = &a[&old.assertion_id];
     assert_eq!((kept.proposition.as_str(), kept.active), ("t:the_butler_did_it", false));
     assert_eq!(dom.journal[..history.len()], history[..], "history is appended to, not rewritten");
+    // Spec 18 (tw 545): assertions carry creation_event_id, supporting_refs, and Belief vs VerifiedWorldFact kind.
+    let g2 = r#"{"nodes": [
+        {"id": "t:rumor", "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}, "effects": [
+            {"type": "establish_assertion", "proposition": "t:suspect_fled", "perspective": "witness", "kind": "belief", "supporting_refs": ["pwse:w:event:1"]}
+        ]}]},
+        {"id": "t:verify", "eligibility": {"op": "fact_equals", "key": "verified", "value": true},
+         "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}, "effects": [
+            {"type": "supersede_assertion", "old": "t:suspect_fled", "new": "t:suspect_arrested", "perspective": "court", "kind": "verified_world_fact", "supporting_refs": ["pwse:w:event:2", "cng:ref:warrant"]}
+        ]}]}
+    ], "completion_condition": {"op": "lit", "value": "false"}}"#;
+    let mut w2 = world();
+    let (mut dom2, inst2) = start(g2, &w2);
+    dom2.process_epoch(&w2, 10).unwrap();
+    let a1 = dom2.instances[&inst2].assertions.values().next().unwrap().clone();
+    assert_eq!(a1.kind, omen::AssertionKind::Belief);
+    assert_eq!(a1.supporting_refs, vec!["pwse:w:event:1".to_string()]);
+    assert!(a1.creation_event_id.as_deref().is_some_and(|id| dom2.journal.iter().any(|e| e.event_id == id && e.event_type == "assertion.established")));
+    w2.set_fact("verified", true.into());
+    w2.advance_tick(1);
+    dom2.process_epoch(&w2, 10).unwrap();
+    let a2 = dom2.instances[&inst2].assertions.values().find(|x| x.proposition == "t:suspect_arrested").unwrap().clone();
+    assert_eq!(a2.kind, omen::AssertionKind::VerifiedWorldFact);
+    assert_eq!(a2.supporting_refs, vec!["pwse:w:event:2".to_string(), "cng:ref:warrant".to_string()]);
+    assert_eq!(a2.supersedes.as_deref(), Some(a1.assertion_id.as_str()));
+    assert!(a2.creation_event_id.as_deref().is_some_and(|id| dom2.journal.iter().any(|e| e.event_id == id && e.event_type == "assertion.reinterpreted")));
+    // Survives save/restore with identical fields.
+    let cp = dom2.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(dom2.cfg.clone(), dom2.content.clone(), &w2.capabilities()).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.instances[&inst2].assertions, dom2.instances[&inst2].assertions);
 }
 
 #[test]

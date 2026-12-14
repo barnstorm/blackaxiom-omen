@@ -6,8 +6,8 @@
 
 use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
-    BindingCorrelation, BindingScope, ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, EscalationStep, FailurePolicy,
-    GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect, NodeDef, NodeKind, ObligationDef,
+    AssertionKind, BindingCorrelation, BindingScope, ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, EscalationStep, FailurePolicy,
+    GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect, NodeDef, NodeKind, ObligationDef, ObligationResolutionCondition,
     MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, ResolutionScope, RoleDef, RoleMode, SuspensionPolicy,
 };
 use crate::state::{ObligationStatus, OccurrenceStatus};
@@ -593,8 +593,19 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             reject_unknown_keys(
                 &format!("obligation {oid}"),
                 o,
-                &["id", "open_on", "permitted_dispositions", "deadline_ticks", "escalation", "closure_required", "deadline_disposition", "priority"],
-                &["resolution_conditions"],
+                &[
+                    "id",
+                    "open_on",
+                    "permitted_dispositions",
+                    "disposition_states",
+                    "deadline_ticks",
+                    "escalation",
+                    "closure_required",
+                    "deadline_disposition",
+                    "priority",
+                    "resolution_conditions",
+                ],
+                &[],
             )?;
             let mut esc = Vec::new();
             if let Some(es) = o.get("escalation").filter(|x| **x != Value::Null) {
@@ -660,6 +671,40 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: closure_required must be a boolean"))),
             };
+            if let Some(ds) = o.get("disposition_states").filter(|x| **x != Value::Null) {
+                let Some(m) = ds.as_map() else {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: disposition_states must be a map of disposition -> terminal status")));
+                };
+                let mut map = BTreeMap::new();
+                for (disp, st_val) in m {
+                    let st_str = st_val.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: disposition_states[{disp:?}] must be a string")))?;
+                    let st = ObligationStatus::parse(st_str).filter(|s| s.is_terminal()).ok_or_else(|| {
+                        NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: disposition_states[{disp:?}] must be a terminal obligation status, not {st_str:?}"))
+                    })?;
+                    map.insert(disp.clone(), st);
+                }
+                g.obligation_disposition_states.insert(oid.clone(), map);
+            }
+            if let Some(rcs) = o.get("resolution_conditions").filter(|x| **x != Value::Null) {
+                let Some(list) = rcs.as_list() else {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: resolution_conditions must be a list")));
+                };
+                let mut parsed = Vec::new();
+                for rc in list {
+                    reject_unknown_keys(&format!("obligation {oid} resolution_condition"), rc, &["disposition", "status", "when"], &[])?;
+                    let disp = nexus::message::req_str(rc, "disposition")?;
+                    let st_str = nexus::message::req_str(rc, "status")?;
+                    let st = ObligationStatus::parse(&st_str).filter(|s| s.is_terminal()).ok_or_else(|| {
+                        NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: resolution_condition status {st_str:?} is not a terminal obligation status"))
+                    })?;
+                    let when = match rc.get("when").filter(|x| **x != Value::Null) {
+                        Some(w) => parse_cond(w)?,
+                        None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: resolution_condition requires \"when\""))),
+                    };
+                    parsed.push(ObligationResolutionCondition { disposition: disp, status: st, when });
+                }
+                g.obligation_resolution_conditions.insert(oid.clone(), parsed);
+            }
             g.add_obligation(ObligationDef {
                 id: oid.clone(),
                 open_on: nexus::message::req_str(o, "open_on")?,
@@ -1059,15 +1104,31 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
     let ty = nexus::message::req_str(v, "type")?;
     match ty.as_str() {
         "establish_assertion" => {
-            reject_unknown_keys("effect establish_assertion", v, &["type", "proposition", "perspective"], &[])?;
-            Ok(NarrativeEffect::EstablishAssertion {
-                proposition: nexus::message::req_str(v, "proposition")?,
-                perspective: match v.get("perspective") {
-                    None | Some(Value::Null) => "narrator".into(),
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "establish_assertion perspective must be a string")),
-                },
-            })
+            reject_unknown_keys("effect establish_assertion", v, &["type", "proposition", "perspective", "kind", "supporting_refs"], &[])?;
+            let proposition = nexus::message::req_str(v, "proposition")?;
+            let perspective = match v.get("perspective") {
+                None | Some(Value::Null) => "narrator".into(),
+                Some(Value::Str(s)) => s.clone(),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "establish_assertion perspective must be a string")),
+            };
+            let kind = match v.get("kind") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(s)) => Some(AssertionKind::parse(s).ok_or_else(|| {
+                    NexusError::new(ErrorCode::InvalidSchema, format!("establish_assertion kind {s:?} must be \"belief\" or \"verified_world_fact\""))
+                })?),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "establish_assertion kind must be a string")),
+            };
+            let supporting_refs = str_list("effect establish_assertion", v, "supporting_refs")?;
+            if kind.is_some() || !supporting_refs.is_empty() {
+                Ok(NarrativeEffect::EstablishAssertionDetailed {
+                    proposition,
+                    perspective,
+                    kind: kind.unwrap_or(AssertionKind::Belief),
+                    supporting_refs,
+                })
+            } else {
+                Ok(NarrativeEffect::EstablishAssertion { proposition, perspective })
+            }
         }
         "open_obligation" => {
             reject_unknown_keys("effect open_obligation", v, &["type", "obligation"], &[])?;
@@ -1110,12 +1171,38 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
             })
         }
         "request_disclosure" => {
-            reject_unknown_keys("effect request_disclosure", v, &["type", "audience", "content", "parameters"], &[])?;
-            Ok(NarrativeEffect::RequestDisclosure {
-                audience_id: nexus::message::req_str(v, "audience")?,
-                content_ref: nexus::message::req_str(v, "content")?,
-                parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
-            })
+            reject_unknown_keys(
+                "effect request_disclosure",
+                v,
+                &["type", "audience", "content", "permitted_facts", "perspective", "parameters", "ack_schema"],
+                &[],
+            )?;
+            let audience_id = nexus::message::req_str(v, "audience")?;
+            let content_ref = nexus::message::req_str(v, "content")?;
+            let parameters = v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new()));
+            let permitted_facts = str_list("effect request_disclosure", v, "permitted_facts")?;
+            let perspective = match v.get("perspective") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(s)) => Some(s.clone()),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "request_disclosure perspective must be a string")),
+            };
+            let ack_schema = match v.get("ack_schema") {
+                None | Some(Value::Null) => None,
+                Some(m @ Value::Map(_)) => Some(m.clone()),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "request_disclosure ack_schema must be an object")),
+            };
+            if !permitted_facts.is_empty() || perspective.is_some() || ack_schema.is_some() {
+                Ok(NarrativeEffect::RequestDisclosureDetailed {
+                    audience_id,
+                    content_ref,
+                    permitted_facts,
+                    perspective,
+                    parameters,
+                    ack_schema,
+                })
+            } else {
+                Ok(NarrativeEffect::RequestDisclosure { audience_id, content_ref, parameters })
+            }
         }
         "set_gate" => {
             reject_unknown_keys("effect set_gate", v, &["type", "gate"], &[])?;
@@ -1126,16 +1213,33 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
             Ok(NarrativeEffect::ClearGate { gate_id: nexus::message::req_str(v, "gate")? })
         }
         "supersede_assertion" => {
-            reject_unknown_keys("effect supersede_assertion", v, &["type", "old", "new", "perspective"], &[])?;
-            Ok(NarrativeEffect::SupersedeAssertion {
-                old_proposition: nexus::message::req_str(v, "old")?,
-                new_proposition: nexus::message::req_str(v, "new")?,
-                perspective: match v.get("perspective") {
-                    None | Some(Value::Null) => "narrator".into(),
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "supersede_assertion perspective must be a string")),
-                },
-            })
+            reject_unknown_keys("effect supersede_assertion", v, &["type", "old", "new", "perspective", "kind", "supporting_refs"], &[])?;
+            let old_proposition = nexus::message::req_str(v, "old")?;
+            let new_proposition = nexus::message::req_str(v, "new")?;
+            let perspective = match v.get("perspective") {
+                None | Some(Value::Null) => "narrator".into(),
+                Some(Value::Str(s)) => s.clone(),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "supersede_assertion perspective must be a string")),
+            };
+            let kind = match v.get("kind") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(s)) => Some(AssertionKind::parse(s).ok_or_else(|| {
+                    NexusError::new(ErrorCode::InvalidSchema, format!("supersede_assertion kind {s:?} must be \"belief\" or \"verified_world_fact\""))
+                })?),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "supersede_assertion kind must be a string")),
+            };
+            let supporting_refs = str_list("effect supersede_assertion", v, "supporting_refs")?;
+            if kind.is_some() || !supporting_refs.is_empty() {
+                Ok(NarrativeEffect::SupersedeAssertionDetailed {
+                    old_proposition,
+                    new_proposition,
+                    perspective,
+                    kind: kind.unwrap_or(AssertionKind::Belief),
+                    supporting_refs,
+                })
+            } else {
+                Ok(NarrativeEffect::SupersedeAssertion { old_proposition, new_proposition, perspective })
+            }
         }
         "request_host_task" => {
             reject_unknown_keys("effect request_host_task", v, &["type", "task", "parameters"], &[])?;

@@ -479,8 +479,23 @@ fn a_format_1_checkpoint_of_content_whose_hash_an_earlier_engine_gave_restores_w
     restored.check_invariants().unwrap();
     let mut state = restored.canonical_state();
     assert_eq!(state.get("content_hash").and_then(Value::as_str), Some(scenario::inquiry_pack().manifest_hash().as_str()), "the state is now recorded under this engine's content hash");
+    // Migration 1>2 backfills spec 17/18 opening_event_id and creation_event_id from the format-1 journal.
+    let inst_m = restored.instances.values().next().unwrap();
+    assert_eq!(inst_m.obligations.values().next().unwrap().opening_event_id.as_deref(), Some("cng:event:3"));
+    assert_eq!(inst_m.assertions.values().next().unwrap().creation_event_id.as_deref(), Some("cng:event:4"));
+    // Stripping only those two newly migrated fields and swapping the earlier content_hash reproduces MIDRUN.1 bit-for-bit.
     map(&mut state).insert("content_hash".into(), content_hash.into());
-    assert_eq!(json::hash(&state), MIDRUN.1, "everything but the content's hash is the state the format-1 engine hashed");
+    if let Some(Value::Map(insts)) = map(&mut state).get_mut("instances") {
+        for iv in insts.values_mut() {
+            if let Some(Value::List(obs)) = map(iv).get_mut("obligations") {
+                for o in obs { map(o).remove("opening_event_id"); }
+            }
+            if let Some(Value::List(as_)) = map(iv).get_mut("assertions") {
+                for a in as_ { map(a).remove("creation_event_id"); }
+            }
+        }
+    }
+    assert_eq!(json::hash(&state), MIDRUN.1, "everything but the content hash and backfilled event refs is the state the format-1 engine hashed");
     let inst = restored.instances.values().next().unwrap();
     assert_eq!(inst.obligations.values().next().unwrap().status, ObligationStatus::Open);
     let pending = restored.read_pending_requests(Some("world"));
@@ -522,8 +537,19 @@ fn a_run_resumed_from_the_format_1_engine_checkpoint_ends_where_the_run_that_nev
     assert_eq!((inst.status, inst.terminal_outcome.as_deref()), (InstanceStatus::Resolved, Some("impossible")));
     let debt = inst.obligations.values().next().unwrap();
     assert_eq!((debt.status, debt.disposition.as_deref(), debt.deadline_expired_tick), (ObligationStatus::Broken, Some("impossible"), Some(20)));
+    assert_eq!(debt.opening_event_id.as_deref(), Some("cng:event:3"));
     let mut state = restored.canonical_state();
     map(&mut state).insert("content_hash".into(), body(&cp).get("content_hash").unwrap().clone());
+    if let Some(Value::Map(insts)) = map(&mut state).get_mut("instances") {
+        for iv in insts.values_mut() {
+            if let Some(Value::List(obs)) = map(iv).get_mut("obligations") {
+                for o in obs { map(o).remove("opening_event_id"); }
+            }
+            if let Some(Value::List(as_)) = map(iv).get_mut("assertions") {
+                for a in as_ { map(a).remove("creation_event_id"); }
+            }
+        }
+    }
     assert_eq!(json::hash(&state), IMPOSSIBLE.1);
     let unbroken = scenario::run_path_deadline_impossible().unwrap();
     assert_eq!(unbroken.get("outcome").and_then(Value::as_str), Some("impossible"));

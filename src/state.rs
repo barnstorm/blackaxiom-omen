@@ -3,6 +3,7 @@
 //! Each record writes itself as a `Value` and reads itself back (spec 6, 27.1), so a checkpoint keeps every
 //! field and a restored record is the record that was saved.
 
+use crate::schema::AssertionKind;
 use nexus::message::{req, req_int, req_str};
 use nexus::{ErrorCode, NexusError, Result, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -285,6 +286,10 @@ pub struct ObligationRecord {
     pub definition_id: String,
     pub instance_id: String,
     pub opening_occurrence_id: String,
+    /// Narrative journal event ID that opened this obligation (spec 17: "opening occurrence and event references").
+    pub opening_event_id: Option<String>,
+    /// Role bindings held by the opening occurrence when this obligation opened (spec 17: "relevant bindings").
+    pub relevant_bindings: BTreeMap<String, Vec<String>>,
     pub status: ObligationStatus,
     pub disposition: Option<String>,
     pub created_tick: Tick,
@@ -306,6 +311,12 @@ pub struct AssertionRecord {
     pub assertion_id: String,
     pub proposition: String,
     pub perspective: String,
+    /// Belief vs verified world fact distinction (spec 18).
+    pub kind: AssertionKind,
+    /// Causal/evidence references supporting this assertion (spec 18: "supporting references").
+    pub supporting_refs: Vec<String>,
+    /// Narrative journal event ID that created this assertion (spec 18: "creation event").
+    pub creation_event_id: Option<String>,
     pub active: bool,
     pub created_tick: Tick,
     pub supersedes: Option<String>,
@@ -320,6 +331,12 @@ pub struct DisclosureRecord {
     pub request_id: String,
     pub acknowledged: bool,
     pub ack_tick: Tick,
+    /// Facts permitted to be disclosed by this disclosure request (spec 18).
+    pub permitted_facts: Vec<String>,
+    /// Optional presentation perspective specified on the disclosure request (spec 18).
+    pub perspective: Option<String>,
+    /// Validated acknowledgment payload supplied by the host on `core:acknowledge_disclosure` (spec 18).
+    pub ack_payload: Value,
 }
 
 /// Recorded committed world event matched/delivered to an instance, persisted across checkpoints (spec 9.3, OM-03.T1).
@@ -763,20 +780,36 @@ impl ObligationRecord {
             ("closure_required", self.closure_required.into()),
             ("applied_escalations", strs(self.applied_escalations.iter().cloned())),
         ]);
-        if self.priority != 0 {
-            if let Value::Map(m) = &mut v {
+        if let Value::Map(m) = &mut v {
+            if self.priority != 0 {
                 m.insert("priority".into(), self.priority.into());
+            }
+            if let Some(ev) = &self.opening_event_id {
+                m.insert("opening_event_id".into(), ev.as_str().into());
+            }
+            if !self.relevant_bindings.is_empty() {
+                m.insert(
+                    "relevant_bindings".into(),
+                    Value::Map(self.relevant_bindings.iter().map(|(r, ents)| (r.clone(), strs(ents.iter().cloned()))).collect()),
+                );
             }
         }
         v
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
+        let relevant_bindings = match v.get("relevant_bindings") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Map(m)) => m.iter().map(|(r, xs)| Ok((r.clone(), str_list(xs)?))).collect::<Result<_>>()?,
+            Some(_) => return Err(bad("field \"relevant_bindings\" must be a map")),
+        };
         Ok(ObligationRecord {
             obligation_id: req_str(v, "id")?,
             definition_id: req_str(v, "definition_id")?,
             instance_id: req_str(v, "instance_id")?,
             opening_occurrence_id: req_str(v, "opening_occurrence_id")?,
+            opening_event_id: opt_str(v, "opening_event_id")?,
+            relevant_bindings,
             status: status(v, "status", ObligationStatus::parse, "obligation status")?,
             disposition: opt_str(v, "disposition")?,
             created_tick: req_int(v, "created_tick")?,
@@ -791,21 +824,44 @@ impl ObligationRecord {
 
 impl AssertionRecord {
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             ("id", self.assertion_id.as_str().into()),
             ("proposition", self.proposition.as_str().into()),
             ("perspective", self.perspective.as_str().into()),
             ("active", self.active.into()),
             ("created_tick", self.created_tick.into()),
             ("supersedes", self.supersedes.as_deref().map_or(Value::Null, Value::from)),
-        ])
+        ]);
+        if let Value::Map(m) = &mut v {
+            if self.kind != AssertionKind::Belief {
+                m.insert("kind".into(), self.kind.as_str().into());
+            }
+            if !self.supporting_refs.is_empty() {
+                m.insert("supporting_refs".into(), strs(self.supporting_refs.iter().cloned()));
+            }
+            if let Some(ev) = &self.creation_event_id {
+                m.insert("creation_event_id".into(), ev.as_str().into());
+            }
+        }
+        v
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
+        let kind = match opt_str(v, "kind")? {
+            None => AssertionKind::Belief,
+            Some(s) => AssertionKind::parse(&s).ok_or_else(|| bad(&format!("unknown assertion kind {s:?}")))?,
+        };
+        let supporting_refs = match v.get("supporting_refs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(l) => str_list(l)?,
+        };
         Ok(AssertionRecord {
             assertion_id: req_str(v, "id")?,
             proposition: req_str(v, "proposition")?,
             perspective: req_str(v, "perspective")?,
+            kind,
+            supporting_refs,
+            creation_event_id: opt_str(v, "creation_event_id")?,
             active: req_bool(v, "active")?,
             created_tick: req_int(v, "created_tick")?,
             supersedes: opt_str(v, "supersedes")?,
@@ -815,17 +871,33 @@ impl AssertionRecord {
 
 impl DisclosureRecord {
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut v = Value::map([
             ("id", self.disclosure_id.as_str().into()),
             ("audience_id", self.audience_id.as_str().into()),
             ("content_ref", self.content_ref.as_str().into()),
             ("request_id", self.request_id.as_str().into()),
             ("acknowledged", self.acknowledged.into()),
             ("ack_tick", self.ack_tick.into()),
-        ])
+        ]);
+        if let Value::Map(m) = &mut v {
+            if !self.permitted_facts.is_empty() {
+                m.insert("permitted_facts".into(), strs(self.permitted_facts.iter().cloned()));
+            }
+            if let Some(p) = &self.perspective {
+                m.insert("perspective".into(), p.as_str().into());
+            }
+            if self.ack_payload != Value::Null {
+                m.insert("ack_payload".into(), self.ack_payload.clone());
+            }
+        }
+        v
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
+        let permitted_facts = match v.get("permitted_facts") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(l) => str_list(l)?,
+        };
         Ok(DisclosureRecord {
             disclosure_id: req_str(v, "id")?,
             audience_id: req_str(v, "audience_id")?,
@@ -833,6 +905,9 @@ impl DisclosureRecord {
             request_id: req_str(v, "request_id")?,
             acknowledged: req_bool(v, "acknowledged")?,
             ack_tick: req_int(v, "ack_tick")?,
+            permitted_facts,
+            perspective: opt_str(v, "perspective")?,
+            ack_payload: v.get("ack_payload").cloned().unwrap_or(Value::Null),
         })
     }
 }

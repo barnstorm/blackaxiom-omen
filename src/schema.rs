@@ -192,15 +192,51 @@ impl RepeatScope {
     }
 }
 
+/// Whether a narrative assertion expresses a belief/interpretation or a verified world fact
+/// (spec 18: "Distinguish an assertion of belief from an assertion of verified world fact").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AssertionKind {
+    #[default]
+    Belief,
+    VerifiedWorldFact,
+}
+
+impl AssertionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssertionKind::Belief => "belief",
+            AssertionKind::VerifiedWorldFact => "verified_world_fact",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "belief" => Some(AssertionKind::Belief),
+            "verified_world_fact" => Some(AssertionKind::VerifiedWorldFact),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NarrativeEffect {
     EstablishAssertion { proposition: String, perspective: String },
+    EstablishAssertionDetailed { proposition: String, perspective: String, kind: AssertionKind, supporting_refs: Vec<String> },
     SupersedeAssertion { old_proposition: String, new_proposition: String, perspective: String },
+    SupersedeAssertionDetailed { old_proposition: String, new_proposition: String, perspective: String, kind: AssertionKind, supporting_refs: Vec<String> },
     OpenObligation { obligation_def_id: String },
     DisposeObligation { obligation_def_id: String, disposition: String, terminal_status: ObligationStatus },
     RequestWorldAction { action_type: String, actor_role: Option<String>, parameters: Value },
     RequestHostTask { task_type: String, parameters: Value },
     RequestDisclosure { audience_id: String, content_ref: String, parameters: Value },
+    RequestDisclosureDetailed {
+        audience_id: String,
+        content_ref: String,
+        permitted_facts: Vec<String>,
+        perspective: Option<String>,
+        parameters: Value,
+        ack_schema: Option<Value>,
+    },
     AdjustUrgency { node_id: String, delta: i64 },
     SetGate { gate_id: String },
     /// Closes a gate again, so a recurring structure (an escalation that opens a fallback) can rearm.
@@ -523,6 +559,15 @@ pub struct DeadlineDisposition {
     pub status: ObligationStatus,
 }
 
+/// Declarative resolution condition for an obligation (spec 17: "Each obligation shall contain ... resolution
+/// conditions"). When `when` evaluates true for an open obligation, it takes `disposition` and terminal `status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObligationResolutionCondition {
+    pub disposition: String,
+    pub status: ObligationStatus,
+    pub when: CondExpr,
+}
+
 /// What a terminal outcome group counts (spec 7.1: "Each group shall specify its minimum and maximum accepted outcome
 /// count, eligible member outcomes, and resolution scope").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -628,6 +673,10 @@ pub struct GraphDef {
     /// shall contain ... priority"), for the obligations that declare one; zero for the others. An obligation record
     /// takes it when it opens.
     pub obligation_priorities: BTreeMap<String, i64>,
+    /// Obligation definition id -> declarative resolution conditions evaluated each epoch (spec 17).
+    pub obligation_resolution_conditions: BTreeMap<String, Vec<ObligationResolutionCondition>>,
+    /// Obligation definition id -> optional authored mapping of each permitted disposition to its terminal status (spec 17).
+    pub obligation_disposition_states: BTreeMap<String, BTreeMap<String, ObligationStatus>>,
 }
 
 impl GraphDef {
@@ -650,6 +699,8 @@ impl GraphDef {
             activation_triggers: Vec::new(),
             deadline_dispositions: BTreeMap::new(),
             obligation_priorities: BTreeMap::new(),
+            obligation_resolution_conditions: BTreeMap::new(),
+            obligation_disposition_states: BTreeMap::new(),
         }
     }
 

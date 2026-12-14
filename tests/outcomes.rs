@@ -396,3 +396,103 @@ fn a_cancelled_request_is_recorded_as_dispatched_then_cancel_requested_then_canc
     assert_eq!(ask(&restored, &inst).status, OccurrenceStatus::Cancelled);
     restored.check_invariants().unwrap();
 }
+
+#[test]
+fn disclosure_request_carries_permitted_facts_perspective_and_ack_schema_validated_on_acknowledgment() {
+    // Spec 18 (tw 545): "A disclosure request shall specify audience ID, content reference, permitted facts,
+    // perspective, presentation parameters, and acknowledgment schema."
+    let text = r#"{
+        "pack_id": "t:disc",
+        "graphs": {"t:g": {
+            "nodes": [{
+                "id": "t:brief",
+                "kind": "disclose",
+                "start_effects": [{
+                    "type": "request_disclosure",
+                    "audience": "audience:council",
+                    "content": "briefing:missing_report",
+                    "permitted_facts": ["fact:report_missing", "fact:witness_seen"],
+                    "perspective": "inspector",
+                    "parameters": {"tone": "formal"},
+                    "ack_schema": {
+                        "required": ["confirmed_by", "channel"],
+                        "fields": {"confirmed_by": "string", "channel": "string", "receipt_num": "int"},
+                        "additional_fields": false
+                    }
+                }],
+                "outcomes": [{"id": "briefed", "when": {"op": "request_result_is", "value": "completed"}}]
+            }],
+            "completion_condition": {"op": "outcome_is", "node": "t:brief", "outcome": "briefed"}
+        }}
+    }"#;
+    let p = load::content_pack(&nexus::json::parse(text).unwrap()).unwrap();
+    let w = ReferenceNarrativeWorld::new("w");
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p.clone(), &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+
+    let req = dom.read_pending_requests(Some("disclosure")).remove(0);
+    assert_eq!(req.parameters.get("audience_id").and_then(Value::as_str), Some("audience:council"));
+    assert_eq!(req.parameters.get("content_ref").and_then(Value::as_str), Some("briefing:missing_report"));
+    assert_eq!(
+        req.parameters.get("permitted_facts"),
+        Some(&Value::List(vec!["fact:report_missing".into(), "fact:witness_seen".into()]))
+    );
+    assert_eq!(req.parameters.get("perspective").and_then(Value::as_str), Some("inspector"));
+    assert!(req.parameters.get("ack_schema").and_then(Value::as_map).is_some());
+
+    let before = dom.state_hash();
+    // 1. Missing acknowledgment payload refused InvalidSchema.
+    let err = dom.submit_input("a:1", "core:acknowledge_disclosure", None, Value::map([("request_id", req.request_id.as_str().into())])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+    // 2. Missing required field ("channel") refused InvalidSchema.
+    let err = dom.submit_input(
+        "a:2",
+        "core:acknowledge_disclosure",
+        None,
+        Value::map([("request_id", req.request_id.as_str().into()), ("acknowledgment", Value::map([("confirmed_by", "clerk".into())]))]),
+    ).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+    // 3. Wrong field type ("receipt_num": "not_an_int") refused InvalidSchema.
+    let err = dom.submit_input(
+        "a:3",
+        "core:acknowledge_disclosure",
+        None,
+        Value::map([
+            ("request_id", req.request_id.as_str().into()),
+            ("acknowledgment", Value::map([("confirmed_by", "clerk".into()), ("channel", "scroll".into()), ("receipt_num", "oops".into())])),
+        ]),
+    ).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+    // 4. Disallowed extra field refused InvalidSchema.
+    let err = dom.submit_input(
+        "a:4",
+        "core:acknowledge_disclosure",
+        None,
+        Value::map([
+            ("request_id", req.request_id.as_str().into()),
+            ("acknowledgment", Value::map([("confirmed_by", "clerk".into()), ("channel", "scroll".into()), ("rogue", true.into())])),
+        ]),
+    ).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+    assert_eq!(dom.state_hash(), before, "rejected acknowledgments must not mutate state");
+
+    // 5. Valid acknowledgment conforms to schema, completes disclosure, and persists across save/restore.
+    let ack = Value::map([("confirmed_by", "clerk".into()), ("channel", "scroll".into()), ("receipt_num", 42.into())]);
+    dom.submit_input(
+        "a:ok",
+        "core:acknowledge_disclosure",
+        None,
+        Value::map([("request_id", req.request_id.as_str().into()), ("acknowledgment", ack.clone())]),
+    ).unwrap();
+    let rec = &dom.instances[&inst].disclosures[0];
+    assert_eq!(rec.permitted_facts, vec!["fact:report_missing".to_string(), "fact:witness_seen".to_string()]);
+    assert_eq!(rec.perspective.as_deref(), Some("inspector"));
+    assert_eq!(rec.ack_payload, ack);
+
+    let cp = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p, &w.capabilities()).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.instances[&inst].disclosures, dom.instances[&inst].disclosures);
+    restored.check_invariants().unwrap();
+}
