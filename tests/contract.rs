@@ -952,3 +952,394 @@ fn om_r03_t1_provider_view_resumes_unfinished_epoch_at_old_frontier_and_falls_ba
     assert!(nodes2.contains(&"t:early_a") && nodes2.contains(&"t:late_c") && !nodes2.contains(&"t:early_b"));
     dom2.check_invariants().unwrap();
 }
+
+#[test]
+fn an_epoch_s_reads_are_bound_to_the_frontier_it_read_first() {
+    // Spec 20 (tw 522): "The world provider shall expose a consistent snapshot for the duration of an epoch or
+    // provide an equivalent versioned read contract. The CNG shall not combine data from different revisions in
+    // one evaluation. If the snapshot expires, restart the uncommitted evaluation at a new frontier and record
+    // the restart."
+    use nexus::provider::{EventPage, ProjectionPage};
+    use nexus::{ErrorCode, EventFilter, NexusError};
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    struct MovingProvider {
+        world_id: String,
+        tick: Cell<Tick>,
+        rev: Cell<u64>,
+        /// Facts at rev 1 (f1): fact_a = true, fact_b = false.
+        /// Facts at rev 2 (f2): fact_a = false, fact_b = true.
+        /// A torn read combining rev 1 (fact_a) and rev 2 (fact_b) would see BOTH true and select t:torn!
+        queries_made: Cell<usize>,
+        /// Mode: 0 = versioned snapshots (serves f1 accurately even after moving to f2);
+        /// 1 = snapshot expires mid-epoch (returns STALE_CURSOR on second query at f1, then serves f2 cleanly).
+        /// 2 = query_at(Some) returns UNSUPPORTED and live frontier drifts mid-epoch from f1 to f2.
+        mode: u8,
+        pinned_frontiers_seen: RefCell<Vec<Option<String>>>,
+        through_cursors_seen: RefCell<Vec<Option<u64>>>,
+    }
+
+    impl MovingProvider {
+        fn new(mode: u8) -> Self {
+            MovingProvider {
+                world_id: "w:move".into(),
+                tick: Cell::new(1),
+                rev: Cell::new(1),
+                queries_made: Cell::new(0),
+                mode,
+                pinned_frontiers_seen: RefCell::new(Vec::new()),
+                through_cursors_seen: RefCell::new(Vec::new()),
+            }
+        }
+        fn cur_frontier(&self) -> Frontier {
+            Frontier { revision: Revision(format!("r{}", self.rev.get())), cursor: self.rev.get(), tick: self.tick.get() }
+        }
+        fn facts_for(rev: &str) -> BTreeMap<&'static str, Value> {
+            if rev == "r1" {
+                BTreeMap::from([("t:fact_a", Value::Bool(true)), ("t:fact_b", Value::Bool(false)), ("t:done_f2", Value::Bool(false))])
+            } else {
+                BTreeMap::from([("t:fact_a", Value::Bool(false)), ("t:fact_b", Value::Bool(true)), ("t:done_f2", Value::Bool(true))])
+            }
+        }
+    }
+
+    impl Provider for MovingProvider {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new(&self.world_id, "moving", "1");
+            d.capabilities = [cap::STATE_QUERY, cap::HISTORY_READ, cap::ACTION_SUBMIT, cap::PRESENTATION_DISCLOSE]
+                .iter()
+                .map(|x| x.to_string())
+                .collect();
+            d
+        }
+        fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+            Ok(self.cur_frontier())
+        }
+        fn query_at(&self, frontier: Option<&Frontier>, q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+            let sq = SharedQuery::try_from_value(q)?;
+            if let Some(SharedQuery::WorldFact { predicate, .. }) = &sq {
+                if predicate == "__omen_frontier_probe__" {
+                    if self.mode == 2 && frontier.is_some() {
+                        return Err(NexusError::new(ErrorCode::Unsupported, "no historical snapshots"));
+                    }
+                    return Ok(ProjectionPage { frontier: self.cur_frontier(), items: vec![] });
+                }
+            }
+            self.pinned_frontiers_seen.borrow_mut().push(frontier.map(|f| f.revision.0.clone()));
+            let n = self.queries_made.get() + 1;
+            self.queries_made.set(n);
+            // After the very first real query (reading t:fact_a at r1), the provider moves to r2!
+            if n == 1 && self.rev.get() == 1 {
+                self.rev.set(2);
+                self.tick.set(2);
+            }
+            if self.mode == 1 {
+                if let Some(f) = frontier {
+                    if f.revision.0 == "r1" && n >= 2 {
+                        return Err(NexusError::new(ErrorCode::StaleCursor, "r1 snapshot expired"));
+                    }
+                }
+            }
+            let effective_rev = match frontier {
+                Some(f) if self.mode != 2 => f.revision.0.clone(),
+                _ => format!("r{}", self.rev.get()),
+            };
+            let facts = Self::facts_for(&effective_rev);
+            let items = match sq {
+                Some(SharedQuery::WorldFact { predicate, .. }) => facts
+                    .get(predicate.as_str())
+                    .map(|v| Value::map([("value", v.clone())]))
+                    .into_iter()
+                    .collect(),
+                _ => vec![],
+            };
+            Ok(ProjectionPage {
+                frontier: frontier.cloned().unwrap_or_else(|| self.cur_frontier()),
+                items,
+            })
+        }
+        fn read_events(&self, _scope: &str, after: Cursor, through: Option<Cursor>, _f: &EventFilter, _o: &Observer, _limit: usize) -> Result<EventPage> {
+            self.through_cursors_seen.borrow_mut().push(through);
+            let cur = through.unwrap_or(self.rev.get());
+            let mut events = Vec::new();
+            for seq in (after + 1)..=cur {
+                events.push(Event {
+                    event_id: format!("w:move:ev:{seq}"),
+                    source: self.world_id.clone(),
+                    sequence: seq,
+                    tick: seq as Tick,
+                    event_type: if seq == 1 { "t:ev_r1".into() } else { "t:ev_r2".into() },
+                    actor_id: None,
+                    subject_ids: vec![],
+                    payload: Value::map([]),
+                    cause_event_ids: vec![],
+                    correlation_id: None,
+                    visibility: nexus::provider::PUBLIC_POLICY.into(),
+                    schema_version: 1,
+                });
+            }
+            Ok(EventPage { events, next_cursor: cur.max(after), frontier: self.cur_frontier() })
+        }
+    }
+
+    // Graph: t:torn requires BOTH t:fact_a == true AND t:fact_b == true (impossible at any single revision!).
+    // t:only_r1 requires t:fact_a == true; t:only_r2 requires t:done_f2 == true.
+    let pack = omen::load::content_pack(&nexus::json::parse(r#"{
+        "pack_id": "t:frontier_bind",
+        "graphs": {
+            "t:g": {
+                "nodes": [
+                    {"id": "t:torn", "kind": "narrative", "priority": 50,
+                     "eligibility": {"op": "all", "args": [
+                         {"op": "fact_equals", "key": "t:fact_a", "value": true},
+                         {"op": "fact_equals", "key": "t:fact_b", "value": true}
+                     ]},
+                     "outcomes": [{"id": "bad", "when": {"op": "lit", "value": "true"}}]},
+                    {"id": "t:only_r1", "kind": "narrative", "priority": 20,
+                     "eligibility": {"op": "fact_equals", "key": "t:fact_a", "value": true},
+                     "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]},
+                    {"id": "t:only_r2", "kind": "narrative", "priority": 10,
+                     "eligibility": {"op": "fact_equals", "key": "t:done_f2", "value": true},
+                     "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}
+                ],
+                "completion_condition": {"op": "lit", "value": "false"}
+            }
+        }
+    }"#).unwrap()).unwrap();
+    let obs = Observer::unrestricted("omen");
+
+    // Mode 0: Versioned provider — every query in epoch 1 pins r1, even after live state moved to r2!
+    let p0 = MovingProvider::new(0);
+    let mut dom0 = OmenDomain::create_domain(DomainConfig::new("d0", "w:move", 1), pack.clone(), &p0.describe().capabilities).unwrap();
+    let i0 = dom0.instantiate_graph("t:g", BTreeMap::new(), "cmd:0").unwrap();
+    NarrativeRunner::run_epoch(&mut dom0, &p0, &obs, 10).unwrap();
+    assert!(
+        p0.pinned_frontiers_seen.borrow().iter().all(|f| f.as_deref() == Some("r1")),
+        "every query in epoch 1 must pin r1: {:?}",
+        p0.pinned_frontiers_seen.borrow()
+    );
+    assert!(
+        p0.through_cursors_seen.borrow().iter().all(|c| *c == Some(1)),
+        "read_events must pass through_cursor = Some(1): {:?}",
+        p0.through_cursors_seen.borrow()
+    );
+    let nodes0: Vec<&str> = dom0.instances[&i0].occurrences.values().map(|o| o.node_id.as_str()).collect();
+    assert!(!nodes0.contains(&"t:torn"), "must NEVER combine r1 and r2: {nodes0:?}");
+    assert_eq!(nodes0, vec!["t:only_r1"], "epoch 1 read strictly r1");
+    dom0.check_invariants().unwrap();
+
+    // Mode 1: Snapshot expires with STALE_CURSOR mid-epoch -> uncommitted r1 work rolled back, restarted at r2 with epoch.restarted!
+    let p1 = MovingProvider::new(1);
+    let mut dom1 = OmenDomain::create_domain(DomainConfig::new("d1", "w:move", 1), pack.clone(), &p1.describe().capabilities).unwrap();
+    let i1 = dom1.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    NarrativeRunner::run_epoch(&mut dom1, &p1, &obs, 10).unwrap();
+    let nodes1: Vec<&str> = dom1.instances[&i1].occurrences.values().map(|o| o.node_id.as_str()).collect();
+    assert!(!nodes1.contains(&"t:torn"), "expired snapshot must NEVER combine r1 and r2: {nodes1:?}");
+    assert_eq!(nodes1, vec!["t:only_r2"], "restarted cleanly at r2: {nodes1:?}");
+    assert!(
+        dom1.journal.iter().any(|e| e.event_type == "epoch.restarted" && e.payload.get("reason").and_then(Value::as_str) == Some("STALE_CURSOR")),
+        "restart on expired snapshot must be recorded: {:?}",
+        dom1.journal
+    );
+    dom1.check_invariants().unwrap();
+
+    // Mode 2: Provider returns UNSUPPORTED for query_at(Some) and drifts mid-epoch -> drift detected, rolled back, restarted at r2!
+    let p2 = MovingProvider::new(2);
+    let mut dom2 = OmenDomain::create_domain(DomainConfig::new("d2", "w:move", 1), pack, &p2.describe().capabilities).unwrap();
+    let i2 = dom2.instantiate_graph("t:g", BTreeMap::new(), "cmd:2").unwrap();
+    NarrativeRunner::run_epoch(&mut dom2, &p2, &obs, 10).unwrap();
+    let nodes2: Vec<&str> = dom2.instances[&i2].occurrences.values().map(|o| o.node_id.as_str()).collect();
+    assert!(!nodes2.contains(&"t:torn"), "drifting unpinned provider must NEVER combine r1 and r2: {nodes2:?}");
+    assert_eq!(nodes2, vec!["t:only_r2"], "restarted cleanly at r2 after drift: {nodes2:?}");
+    assert!(
+        dom2.journal.iter().any(|e| e.event_type == "epoch.restarted" && e.payload.get("reason").and_then(Value::as_str) == Some("FRONTIER_DRIFT")),
+        "drift restart must be recorded: {:?}",
+        dom2.journal
+    );
+    dom2.check_invariants().unwrap();
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_failed_world_read_is_PROVIDER_UNAVAILABLE() {
+    // Spec 22.2 (tw 523 OMEN half): failed provider frontier or event reads surface ErrorCode::ProviderUnavailable
+    // without mutating narrative state, and recover cleanly once the provider is available again.
+    use nexus::provider::{EventPage, ProjectionPage};
+    use nexus::{ErrorCode, EventFilter, NexusError};
+    use std::collections::BTreeMap;
+    struct FailingProvider {
+        w: ReferenceNarrativeWorld,
+        fail_frontier: bool,
+        fail_events: bool,
+    }
+    impl Provider for FailingProvider {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new(self.w.world_id(), "failing", "1");
+            d.capabilities = self.w.capabilities();
+            d
+        }
+        fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+            if self.fail_frontier {
+                return Err(NexusError::new(ErrorCode::ProviderUnavailable, "world offline"));
+            }
+            Ok(Frontier { revision: Revision(format!("r{}", self.w.revision())), cursor: self.w.cursor(), tick: self.w.tick() })
+        }
+        fn query_at(&self, _f: Option<&Frontier>, q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+            let f = self.get_frontier("world")?;
+            let items = match SharedQuery::try_from_value(q)? {
+                Some(SharedQuery::WorldFact { predicate, .. }) => self.w.fact(&predicate).map(|v| Value::map([("value", v)])).into_iter().collect(),
+                _ => vec![],
+            };
+            Ok(ProjectionPage { frontier: f, items })
+        }
+        fn read_events(&self, _scope: &str, after: Cursor, through: Option<Cursor>, _f: &EventFilter, _o: &Observer, limit: usize) -> Result<EventPage> {
+            if self.fail_events {
+                return Err(NexusError::new(ErrorCode::ProviderUnavailable, "event store offline"));
+            }
+            let mut evs: Vec<Event> = self.w.events_since(after).into_iter().filter(|e| through.map_or(true, |t| e.sequence <= t)).collect();
+            evs.truncate(limit);
+            let next_cursor = evs.last().map_or(after, |e| e.sequence);
+            Ok(EventPage { events: evs, next_cursor, frontier: self.get_frontier("world")? })
+        }
+    }
+
+    let pack = omen::load::content_pack(&nexus::json::parse(r#"{
+        "pack_id": "t:unavail",
+        "graphs": {"t:g": {
+            "nodes": [{"id": "t:n", "kind": "observe",
+                       "eligibility": {"op": "event_occurred", "event_type": "t:go"},
+                       "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}}]}],
+            "completion_condition": {"op": "lit", "value": "false"}
+        }}
+    }"#).unwrap()).unwrap();
+    let mut fp = FailingProvider { w: ReferenceNarrativeWorld::new("w:fail"), fail_frontier: true, fail_events: false };
+    fp.w.emit_event("t:go", Value::map([]));
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d:fail", "w:fail", 1), pack, &fp.w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    let obs = Observer::unrestricted("omen");
+    let before = dom.state_hash();
+
+    // 1. Frontier read fails -> PROVIDER_UNAVAILABLE, state unchanged.
+    let err = NarrativeRunner::run_epoch(&mut dom, &fp, &obs, 10).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
+    assert_eq!(dom.state_hash(), before);
+
+    // 2. Event read fails -> PROVIDER_UNAVAILABLE, state unchanged.
+    fp.fail_frontier = false;
+    fp.fail_events = true;
+    let err = NarrativeRunner::run_epoch(&mut dom, &fp, &obs, 10).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
+    assert_eq!(dom.state_hash(), before);
+
+    // 3. Recovers cleanly once provider is back online.
+    fp.fail_events = false;
+    let r = NarrativeRunner::run_epoch(&mut dom, &fp, &obs, 10).unwrap();
+    assert_eq!(r.get("occurrences_selected"), Some(&Value::Int(1)));
+    assert_eq!(dom.instances[&inst].occurrences.len(), 1);
+    dom.check_invariants().unwrap();
+}
+
+#[test]
+fn a_restored_domain_reconciles_its_pending_requests_against_the_world_s_receipts() {
+    // Spec 16.2, 20, 27.3 step 6 (tw 542 OMEN half): after restore, reconcile against the world provider's receipt
+    // store — completed receipts resolve occurrences, CancelRequested requests unknown to the receiver move to
+    // Cancelled, and live CancelRequested requests invoke Provider::cancel on the receiver and move to Cancelled.
+    use nexus::provider::{EventPage, ProjectionPage};
+    use nexus::{ErrorCode, EventFilter, NexusError, Receipt};
+    use std::collections::BTreeMap;
+
+    struct ReceiptWorld {
+        w: ReferenceNarrativeWorld,
+        receipts: BTreeMap<String, Receipt>,
+        cancelled_calls: Vec<String>,
+    }
+    impl Provider for ReceiptWorld {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new(self.w.world_id(), "rcpt_world", "1");
+            d.capabilities = self.w.capabilities();
+            d
+        }
+        fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+            Ok(Frontier { revision: Revision(format!("r{}", self.w.revision())), cursor: self.w.cursor(), tick: self.w.tick() })
+        }
+        fn query_at(&self, _f: Option<&Frontier>, _q: &Value, _o: &Observer) -> Result<ProjectionPage> {
+            Ok(ProjectionPage { frontier: self.get_frontier("world")?, items: vec![] })
+        }
+        fn read_events(&self, _scope: &str, after: Cursor, _through: Option<Cursor>, _f: &EventFilter, _o: &Observer, _limit: usize) -> Result<EventPage> {
+            Ok(EventPage { events: vec![], next_cursor: after, frontier: self.get_frontier("world")? })
+        }
+        fn status(&self, operation_id: &str) -> Result<Receipt> {
+            self.receipts
+                .get(operation_id)
+                .cloned()
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown {operation_id}")))
+        }
+        fn cancel(&mut self, operation_id: &str, _reason: &str) -> Result<Receipt> {
+            self.cancelled_calls.push(operation_id.to_string());
+            let r = Receipt::new(operation_id, Status::Cancelled);
+            self.receipts.insert(operation_id.to_string(), r.clone());
+            Ok(r)
+        }
+    }
+
+    let pack = omen::load::content_pack(&nexus::json::parse(r#"{
+        "pack_id": "t:reconcile",
+        "graphs": {"t:g": {
+            "nodes": [
+                {"id": "t:a", "kind": "world_action",
+                 "start_effects": [{"type": "request_world_action", "action": "t:act_a"}],
+                 "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]},
+                {"id": "t:b", "kind": "world_action",
+                 "start_effects": [{"type": "request_world_action", "action": "t:act_b"}],
+                 "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]},
+                {"id": "t:c", "kind": "world_action",
+                 "start_effects": [{"type": "request_world_action", "action": "t:act_c"}],
+                 "outcomes": [{"id": "ok", "when": {"op": "request_result_is", "value": "completed"}}]}
+            ],
+            "completion_condition": {"op": "lit", "value": "false"}
+        }}
+    }"#).unwrap()).unwrap();
+    let w = ReferenceNarrativeWorld::new("w:rec");
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d:rec", "w:rec", 1), pack.clone(), &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+
+    let req_of = |d: &OmenDomain, node: &str| {
+        d.instances[&inst].occurrences.values().find(|o| o.node_id == node).unwrap().request_ids[0].clone()
+    };
+    let occ_of = |d: &OmenDomain, node: &str| {
+        d.instances[&inst].occurrences.values().find(|o| o.node_id == node).unwrap().occurrence_id.clone()
+    };
+    let (ra, rb, rc) = (req_of(&dom, "t:a"), req_of(&dom, "t:b"), req_of(&dom, "t:c"));
+    // Mark ra and rb dispatched, then cancel t:b and t:c occurrences -> rb and rc become CancelRequested.
+    dom.submit_input("d1", "core:record_request_dispatched", None, Value::map([("request_id", ra.as_str().into())])).unwrap();
+    dom.submit_input("d2", "core:record_request_dispatched", None, Value::map([("request_id", rb.as_str().into())])).unwrap();
+    dom.submit_input("cb", "core:cancel_occurrence", None, Value::map([("instance_id", inst.as_str().into()), ("occurrence_id", occ_of(&dom, "t:b").into())])).unwrap();
+    dom.submit_input("cc", "core:cancel_occurrence", None, Value::map([("instance_id", inst.as_str().into()), ("occurrence_id", occ_of(&dom, "t:c").into())])).unwrap();
+    assert_eq!(dom.outbox[&rb].status, omen::RequestStatus::CancelRequested);
+    assert_eq!(dom.outbox[&rc].status, omen::RequestStatus::CancelRequested);
+
+    let cp = dom.export_checkpoint();
+    // Receiver state: ra Completed, rb Queued (still open on receiver -> needs cancel!), rc unknown (never reached receiver!).
+    let mut rw = ReceiptWorld {
+        w: w.clone(),
+        receipts: BTreeMap::from([
+            (ra.clone(), Receipt::new(&ra, Status::Completed)),
+            (rb.clone(), Receipt::new(&rb, Status::Queued)),
+        ]),
+        cancelled_calls: Vec::new(),
+    };
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("d:rec", "w:rec", 1), pack, &w.capabilities()).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    let rec = restored.reconcile_and_cancel_pending_requests(&mut rw).unwrap();
+    assert_eq!(rw.cancelled_calls, vec![rb.clone()], "must invoke Provider::cancel on live CancelRequested request");
+    assert!(rec.contains(&(ra.clone(), omen::RequestStatus::Completed)), "{rec:?}");
+    assert!(rec.contains(&(rb.clone(), omen::RequestStatus::Cancelled)), "{rec:?}");
+    assert!(rec.contains(&(rc.clone(), omen::RequestStatus::Cancelled)), "{rec:?}");
+    assert_eq!(restored.outbox[&ra].status, omen::RequestStatus::Completed);
+    assert_eq!(restored.outbox[&rb].status, omen::RequestStatus::Cancelled);
+    assert_eq!(restored.outbox[&rc].status, omen::RequestStatus::Cancelled);
+    assert_eq!(restored.instances[&inst].occurrences[&occ_of(&restored, "t:a")].status, omen::OccurrenceStatus::Resolved);
+    restored.check_invariants().unwrap();
+}

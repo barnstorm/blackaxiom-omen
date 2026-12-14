@@ -6,6 +6,7 @@
 
 use crate::provider::{EntityTypeAnswer, WorldView};
 use nexus::{json, ErrorCode, Observer, Provider, Receipt, Result, SharedQuery, Tick, Value};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 /// A `nexus::Provider` as the domain reads it. The domain's `world_id` must be the provider's instance id.
@@ -17,26 +18,77 @@ pub struct ProviderView<'a> {
     /// How many events one page of the world's journal holds (spec 28: "event page size"): the domain's configured
     /// `RetentionLimits::event_page_size`, or the default page.
     page_size: usize,
-    /// Optional pinned historical frontier for spec 19.1 old-frontier resumption via `Provider::query_at(Some(&f), ...)`.
+    /// Optional pinned frontier for spec 20 consistent-snapshot reads and spec 19.1 old-frontier resumption.
     frontier: Option<nexus::Frontier>,
+    /// Whether `query_at(Some(&frontier), ...)` is passed to the provider (true when supported; false falls back to
+    /// `query_at(None, ...)` with mid-epoch frontier drift detection).
+    use_frontier_in_query: bool,
+    /// Set when a pinned snapshot expires (`STALE_CURSOR`) or drifts (`FRONTIER_DRIFT`) mid-epoch (spec 20).
+    expired_reason: RefCell<Option<String>>,
 }
 
 impl<'a> ProviderView<'a> {
     pub fn new(provider: &'a dyn Provider, observer: Observer) -> Self {
         let id = provider.describe().instance_id;
-        ProviderView { provider, observer, id, page_size: crate::schema::RetentionLimits::default().event_page_size, frontier: None }
+        ProviderView {
+            provider,
+            observer,
+            id,
+            page_size: crate::schema::RetentionLimits::default().event_page_size,
+            frontier: None,
+            use_frontier_in_query: false,
+            expired_reason: RefCell::new(None),
+        }
     }
 
     /// A view whose pages of the world's journal hold `page_size` events (the domain's `event_page_size()`).
     pub fn with_page_size(provider: &'a dyn Provider, observer: Observer, page_size: usize) -> Self {
         let id = provider.describe().instance_id;
-        ProviderView { provider, observer, id, page_size: page_size.max(1), frontier: None }
+        ProviderView {
+            provider,
+            observer,
+            id,
+            page_size: page_size.max(1),
+            frontier: None,
+            use_frontier_in_query: false,
+            expired_reason: RefCell::new(None),
+        }
     }
 }
 
 impl ProviderView<'_> {
+    fn query_provider(&self, q: &Value) -> Result<nexus::provider::ProjectionPage> {
+        if let Some(pinned) = &self.frontier {
+            if self.use_frontier_in_query {
+                let res = self.provider.query_at(Some(pinned), q, &self.observer);
+                if let Err(e) = &res {
+                    if e.code == ErrorCode::StaleCursor {
+                        let mut slot = self.expired_reason.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some("STALE_CURSOR".into());
+                        }
+                    }
+                }
+                res
+            } else {
+                let res = self.provider.query_at(None, q, &self.observer);
+                if let Ok(cur) = self.provider.get_frontier("world") {
+                    if cur != *pinned {
+                        let mut slot = self.expired_reason.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some("FRONTIER_DRIFT".into());
+                        }
+                    }
+                }
+                res
+            }
+        } else {
+            self.provider.query_at(None, q, &self.observer)
+        }
+    }
+
     fn one(&self, q: SharedQuery) -> Option<Value> {
-        let page = self.provider.query_at(self.frontier.as_ref(), &q.to_value(), &self.observer).ok()?;
+        let page = self.query_provider(&q.to_value()).ok()?;
         page.items.first().cloned()
     }
 }
@@ -91,8 +143,7 @@ impl WorldView for ProviderView<'_> {
     }
 
     fn entities_of_type(&self, entity_type: &str) -> Vec<String> {
-        self.provider
-            .query_at(self.frontier.as_ref(), &SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value(), &self.observer)
+        self.query_provider(&SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value())
             .map(|p| p.items.iter().filter_map(|i| i.get("id").and_then(Value::as_str).map(str::to_string)).collect())
             .unwrap_or_default()
     }
@@ -102,7 +153,7 @@ impl WorldView for ProviderView<'_> {
     /// an operation it does not offer) declares that it does not answer for types (spec 20; rule 1); any other failed
     /// read cannot say, and binds nothing (spec 9.1).
     fn entity_type_answer(&self, entity_id: &str, entity_type: &str) -> EntityTypeAnswer {
-        match self.provider.query_at(self.frontier.as_ref(), &SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value(), &self.observer) {
+        match self.query_provider(&SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value()) {
             Ok(page) => {
                 if page.items.iter().any(|i| i.get("id").and_then(Value::as_str) == Some(entity_id)) {
                     EntityTypeAnswer::Of
@@ -127,6 +178,42 @@ impl WorldView for ProviderView<'_> {
         self.one(SharedQuery::WorldFact { predicate: key.into(), subject: None })?.get("value").cloned()
     }
 
+    fn check_frontier_available(&self) -> Result<()> {
+        if self.frontier.is_none() {
+            self.provider.get_frontier("world")?;
+        }
+        Ok(())
+    }
+
+    fn supports_snapshot_restart(&self) -> bool {
+        true
+    }
+
+    fn snapshot_expired_reason(&self) -> Option<String> {
+        self.expired_reason.borrow().clone()
+    }
+
+    fn snapshot_for_epoch<'a>(&'a self) -> Result<Option<Box<dyn WorldView + 'a>>> {
+        if self.frontier.is_some() {
+            return Ok(None);
+        }
+        let f = self.provider.get_frontier("world")?;
+        let probe = SharedQuery::WorldFact { predicate: "__omen_frontier_probe__".into(), subject: None }.to_value();
+        let use_frontier_in_query = match self.provider.query_at(Some(&f), &probe, &self.observer) {
+            Err(e) if e.code == ErrorCode::Unsupported => false,
+            _ => true,
+        };
+        Ok(Some(Box::new(ProviderView {
+            provider: self.provider,
+            observer: self.observer.clone(),
+            id: self.id.clone(),
+            page_size: self.page_size,
+            frontier: Some(f),
+            use_frontier_in_query,
+            expired_reason: RefCell::new(None),
+        })))
+    }
+
     fn at_frontier<'a>(&'a self, frontier: &nexus::Frontier) -> Result<Box<dyn WorldView + 'a>> {
         // Probe the provider at `Some(frontier)` via `query_at` (NEXUS §8): succeeds only if the provider retains
         // the requested historical snapshot; returns `STALE_CURSOR` or `UNSUPPORTED` otherwise.
@@ -138,6 +225,8 @@ impl WorldView for ProviderView<'_> {
             id: self.id.clone(),
             page_size: self.page_size,
             frontier: Some(frontier.clone()),
+            use_frontier_in_query: true,
+            expired_reason: RefCell::new(None),
         }))
     }
 
@@ -149,12 +238,20 @@ impl WorldView for ProviderView<'_> {
     }
 
     fn events_page_since(&self, after_cursor: u64) -> Result<(Vec<nexus::Event>, u64)> {
-        // The world's journal through the contract (NEXUS §8): bounded by any pinned historical frontier cursor,
+        // The world's journal through the contract (NEXUS §8): bounded by any pinned frontier cursor,
         // as the observer may read it, and the page's own cursor, which advances past what the observer may not
-        // read (NEXUS §10, I-16). A read that fails reads as no events, as before.
+        // read (NEXUS §10, I-16). ProviderUnavailable, HistoryGap, and StaleCursor surface directly (spec 20, 22.2).
         let through = self.frontier.as_ref().map(|f| f.cursor);
         let (events, next_cursor) = match self.provider.read_events(nexus::journal::WORLD, after_cursor, through, &nexus::EventFilter::any(), &self.observer, self.page_size) {
             Ok(page) => (page.events, page.next_cursor),
+            Err(e) if e.code == ErrorCode::StaleCursor => {
+                let mut slot = self.expired_reason.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some("STALE_CURSOR".into());
+                }
+                return Err(e);
+            }
+            Err(e) if matches!(e.code, ErrorCode::ProviderUnavailable | ErrorCode::HistoryGap) => return Err(e),
             Err(_) => (Vec::new(), after_cursor),
         };
         // Continuity (spec 19.1 step 2) is checked on what was shown: an unrestricted observer is shown everything the

@@ -353,3 +353,46 @@ fn om_r02_t4_frontier_aware_outcome_evaluation_and_resumed_cancelled_expired_res
         assert_eq!(work_occ.status, OccurrenceStatus::Failed, "resumed occurrence must process {term_status} result");
     }
 }
+
+#[test]
+fn a_cancelled_request_is_recorded_as_dispatched_then_cancel_requested_then_cancelled() {
+    // Spec 16.2, 22.1 (tw 542): request transitions pending -> dispatched -> cancel_requested -> cancelled,
+    // persisting every state across checkpoint/restore.
+    let p = load::content_pack(&nexus::json::parse(&pack(
+        "",
+        r#"[{"id": "came", "when": {"op": "request_result_is", "value": "completed"}}]"#,
+    )).unwrap()).unwrap();
+    let w = ReferenceNarrativeWorld::new("w");
+    let mut dom = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p.clone(), &w.capabilities()).unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    dom.process_epoch(&w, 10).unwrap();
+    let occ_id = ask(&dom, &inst).occurrence_id.clone();
+    let req_id = ask(&dom, &inst).request_ids[0].clone();
+    assert_eq!(dom.outbox[&req_id].status, RequestStatus::Pending);
+
+    // 1. pending -> dispatched
+    dom.submit_input("cmd:disp", "core:record_request_dispatched", None, Value::map([("request_id", req_id.as_str().into())])).unwrap();
+    assert_eq!(dom.outbox[&req_id].status, RequestStatus::Dispatched);
+
+    // 2. dispatched -> cancel_requested (via core:cancel_occurrence)
+    dom.submit_input(
+        "cmd:canc",
+        "core:cancel_occurrence",
+        None,
+        Value::map([("instance_id", inst.as_str().into()), ("occurrence_id", occ_id.as_str().into()), ("reason", "retracted".into())]),
+    ).unwrap();
+    assert_eq!(dom.outbox[&req_id].status, RequestStatus::CancelRequested);
+    assert_eq!(ask(&dom, &inst).status, OccurrenceStatus::Cancelled);
+
+    // Persist mid-cancellation across save/restore.
+    let cp = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(DomainConfig::new("d", "w", 1), p, &w.capabilities()).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.outbox[&req_id].status, RequestStatus::CancelRequested);
+
+    // 3. cancel_requested -> cancelled (receiver confirms cancellation)
+    result(&mut restored, "cmd:term", &req_id, "cancelled").unwrap();
+    assert_eq!(restored.outbox[&req_id].status, RequestStatus::Cancelled);
+    assert_eq!(ask(&restored, &inst).status, OccurrenceStatus::Cancelled);
+    restored.check_invariants().unwrap();
+}

@@ -532,13 +532,13 @@ fn om_r03_t5_provider_boundary_fault_injection_preserves_invariants_and_recovers
     assert!(dom.instances[&inst].occurrences.is_empty());
     dom.check_invariants().unwrap();
 
-    // 2. ProviderUnavailable on read_events: the adapter surfaces the failure as an epoch that authorizes nothing
-    //    (the event the node waits for is not delivered), and the domain's committed narrative state does not move
-    //    in a way that selects or resolves anything.
+    // 2. ProviderUnavailable on read_events (spec 22.2, tw 523): surfaces Err(ProviderUnavailable) without
+    //    mutating committed narrative state (before: silently read as empty page).
     fp.fail_events = Some(ErrorCode::ProviderUnavailable);
-    let r = NarrativeRunner::run_epoch(&mut dom, &fp, &obs, 10).unwrap();
-    assert_eq!(r.get("occurrences_selected"), Some(&Value::Int(0)), "a failed event read authorizes no selection");
-    assert_eq!(r.get("events_processed"), Some(&Value::Int(0)));
+    let before_hash = dom.state_hash();
+    let err = NarrativeRunner::run_epoch(&mut dom, &fp, &obs, 10).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "a failed event read surfaces PROVIDER_UNAVAILABLE");
+    assert_eq!(dom.state_hash(), before_hash, "failed read must not mutate narrative state");
     assert!(dom.instances[&inst].occurrences.is_empty());
     dom.check_invariants().unwrap();
 

@@ -60,6 +60,28 @@ pub trait WorldView {
     /// against its original snapshot before a newer frontier is processed (spec 19.1, NEXUS §8). Returns
     /// `UNSUPPORTED` when the view does not retain historical snapshots, or `STALE_CURSOR` when the requested
     /// snapshot has expired (spec 20).
+    /// Verifies the underlying provider frontier is reachable before mutating narrative state (spec 22.2:
+    /// `PROVIDER_UNAVAILABLE`). Default succeeds for in-memory views.
+    fn check_frontier_available(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// True when this view supports pinning a consistent epoch snapshot and rolling back/restarting uncommitted
+    /// evaluation on snapshot expiry or frontier drift (spec 20).
+    fn supports_snapshot_restart(&self) -> bool {
+        false
+    }
+
+    /// Pins this view to the provider's current frontier for the duration of one epoch (spec 20).
+    fn snapshot_for_epoch<'a>(&'a self) -> Result<Option<Box<dyn WorldView + 'a>>> {
+        Ok(None)
+    }
+
+    /// Non-`None` when a pinned epoch snapshot expired (`STALE_CURSOR`) or drifted (`FRONTIER_DRIFT`) mid-epoch.
+    fn snapshot_expired_reason(&self) -> Option<String> {
+        None
+    }
+
     fn at_frontier<'a>(&'a self, _frontier: &nexus::Frontier) -> Result<Box<dyn WorldView + 'a>> {
         Err(NexusError::new(ErrorCode::Unsupported, "world view does not serve historical frontiers"))
     }

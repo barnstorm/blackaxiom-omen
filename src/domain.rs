@@ -3334,6 +3334,63 @@ impl OmenDomain {
     /// newer frontier; if the provider cannot serve the older frontier (`STALE_CURSOR`, `UNSUPPORTED`, etc.),
     /// restarts the uncommitted evaluation at the newer frontier and records the reason in `epoch.restarted` (spec 20).
     pub fn process_epoch(&mut self, world: &dyn WorldView, work_budget: usize) -> Result<EpochResult> {
+        world.check_frontier_available()?;
+        if world.supports_snapshot_restart() {
+            const MAX_SNAPSHOT_RESTARTS: usize = 3;
+            let mut recorded_restarts: Vec<Value> = Vec::new();
+            for _attempt in 0..MAX_SNAPSHOT_RESTARTS {
+                let rollback = self.clone();
+                let pinned = world.snapshot_for_epoch()?;
+                let view: &dyn WorldView = match pinned.as_deref() {
+                    Some(p) => p,
+                    None => world,
+                };
+                let old_frontier = (view.tick(), view.revision(), view.cursor());
+                let result = self.dispatch_epoch(view, work_budget);
+                let expired = view.snapshot_expired_reason().or_else(|| match &result {
+                    Err(e) if e.code == ErrorCode::StaleCursor && pinned.is_some() => Some("STALE_CURSOR".into()),
+                    _ => None,
+                });
+                if let Some(reason) = expired {
+                    // Spec 20: "The CNG shall not combine data from different revisions in one evaluation.
+                    // If the snapshot expires, restart the uncommitted evaluation at a new frontier and record the restart."
+                    *self = rollback;
+                    world.check_frontier_available()?;
+                    let (to_tick, to_rev, to_cursor) = (world.tick(), world.revision(), world.cursor());
+                    let token = format!("snapshot:{}:{}:{}:{}", old_frontier.0, old_frontier.1, old_frontier.2, self.revision);
+                    recorded_restarts.push(Value::map([
+                        ("token", token.as_str().into()),
+                        ("from_tick", old_frontier.0.into()),
+                        ("from_revision", (old_frontier.1 as i64).into()),
+                        ("from_cursor", (old_frontier.2 as i64).into()),
+                        ("to_tick", to_tick.into()),
+                        ("to_revision", (to_rev as i64).into()),
+                        ("to_cursor", (to_cursor as i64).into()),
+                        ("reason", reason.as_str().into()),
+                    ]));
+                    continue;
+                }
+                let result = match result {
+                    Ok(r) => r,
+                    Err(e) => {
+                        *self = rollback;
+                        return Err(e);
+                    }
+                };
+                let domain_id = self.cfg.domain_id.clone();
+                for payload in recorded_restarts {
+                    self.emit_event(JournalEventType::EpochRestarted, &domain_id, None, None, payload, vec![], PUBLIC_POLICY);
+                }
+                if cfg!(debug_assertions) {
+                    self.check_invariants()?;
+                }
+                return Ok(result);
+            }
+            return Err(NexusError::new(
+                ErrorCode::StaleCursor,
+                "provider snapshot expired repeatedly during epoch evaluation",
+            ));
+        }
         let before = (world.tick(), world.revision(), world.cursor());
         let result = self.dispatch_epoch(world, work_budget);
         Self::world_unchanged(world, before, "processed an epoch")?;
@@ -6698,7 +6755,94 @@ impl OmenDomain {
                     }
                 }
                 Err(e) if e.code == ErrorCode::UnknownReference => {
-                    // Receiver has no record of this request yet; leave it in its restored status.
+                    if cur_status == RequestStatus::CancelRequested {
+                        // Receiver has no record of this cancelled request: transition CancelRequested -> Cancelled.
+                        let cmd_id = format!("reconcile:{req_id}:cancelled");
+                        self.submit_input(
+                            &cmd_id,
+                            InputType::RecordTaskResult.as_str(),
+                            None,
+                            Value::map([("request_id", req_id.as_str().into()), ("status", "cancelled".into())]),
+                        )?;
+                        reconciled.push((req_id, RequestStatus::Cancelled));
+                    }
+                    // Otherwise receiver has no record of this request yet; leave it in its restored status.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(reconciled)
+    }
+
+    /// Reconciles every non-terminal world request against `world`'s receipt store AND issues `Provider::cancel`
+    /// for any live `CancelRequested` request that the receiver still holds non-terminal (spec 16.2, 20, 27.3 step 6).
+    pub fn reconcile_and_cancel_pending_requests(&mut self, world: &mut dyn nexus::Provider) -> Result<Vec<(String, RequestStatus)>> {
+        let open_world_reqs: Vec<(String, RequestStatus)> = self
+            .outbox
+            .iter()
+            .filter(|(_, r)| r.target_adapter == "world" && !r.status.is_terminal())
+            .map(|(id, r)| (id.clone(), r.status))
+            .collect();
+        let mut reconciled = Vec::new();
+        for (req_id, cur_status) in open_world_reqs {
+            match world.status(&req_id) {
+                Ok(receipt) => {
+                    let map_status = |st: Status| match st {
+                        Status::Completed => Some(("completed", RequestStatus::Completed)),
+                        Status::Failed | Status::Rejected => Some(("failed", RequestStatus::Failed)),
+                        Status::Cancelled => Some(("cancelled", RequestStatus::Cancelled)),
+                        Status::Expired => Some(("expired", RequestStatus::Expired)),
+                        _ => None,
+                    };
+                    if let Some((st_str, st_enum)) = map_status(receipt.status) {
+                        let cmd_id = format!("reconcile:{req_id}:{st_str}");
+                        self.submit_input(
+                            &cmd_id,
+                            InputType::RecordTaskResult.as_str(),
+                            None,
+                            Value::map([("request_id", req_id.as_str().into()), ("status", st_str.into()), ("result", receipt.details)]),
+                        )?;
+                        reconciled.push((req_id, st_enum));
+                    } else if cur_status == RequestStatus::CancelRequested {
+                        match world.cancel(&req_id, "omen:cancel_requested") {
+                            Ok(cancel_rcpt) => {
+                                let (st_str, st_enum) = map_status(cancel_rcpt.status).unwrap_or(("cancelled", RequestStatus::Cancelled));
+                                let cmd_id = format!("reconcile:{req_id}:{st_str}");
+                                self.submit_input(
+                                    &cmd_id,
+                                    InputType::RecordTaskResult.as_str(),
+                                    None,
+                                    Value::map([("request_id", req_id.as_str().into()), ("status", st_str.into()), ("result", cancel_rcpt.details)]),
+                                )?;
+                                reconciled.push((req_id, st_enum));
+                            }
+                            Err(e) if e.code == ErrorCode::Unsupported => {
+                                // Receiver does not support cancellation; leave CancelRequested until final receipt arrives.
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else if cur_status == RequestStatus::Pending || cur_status == RequestStatus::Dispatched {
+                        let cmd_id = format!("reconcile:{req_id}:ack");
+                        self.submit_input(
+                            &cmd_id,
+                            InputType::RecordRequestAck.as_str(),
+                            None,
+                            Value::map([("request_id", req_id.as_str().into())]),
+                        )?;
+                        reconciled.push((req_id, RequestStatus::Acknowledged));
+                    }
+                }
+                Err(e) if e.code == ErrorCode::UnknownReference => {
+                    if cur_status == RequestStatus::CancelRequested {
+                        let cmd_id = format!("reconcile:{req_id}:cancelled");
+                        self.submit_input(
+                            &cmd_id,
+                            InputType::RecordTaskResult.as_str(),
+                            None,
+                            Value::map([("request_id", req_id.as_str().into()), ("status", "cancelled".into())]),
+                        )?;
+                        reconciled.push((req_id, RequestStatus::Cancelled));
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -6726,7 +6870,7 @@ impl OmenDomain {
         let mut binding_replaced_counts: BTreeMap<String, usize> = BTreeMap::new();
         for e in &self.journal {
             let key = match e.event_type.as_str() {
-                "graph.instantiated" | "graph.suspended" | "graph.resumed" | "graph.resolved" | "graph.cancelled" | "graph.failed" => Some(e.instance_id.clone()),
+                "graph.instantiated" | "graph.suspended" | "graph.resumed" | "graph.resolved" | "graph.cancelled" | "graph.failed" | "diagnostic.cycle_detected" => Some(e.instance_id.clone()),
                 "graph.milestone_blocked" => named(e, "group_id").map(|g| format!("{}|{g}", e.instance_id)),
                 "binding.replaced" => named(e, "role_id").map(|r| {
                     let k = format!("{}|{r}", e.instance_id);
@@ -6987,7 +7131,7 @@ impl OmenDomain {
             }
             let iid = &inst.instance_id;
             if !recorded("graph.instantiated", iid)
-                || (inst.status == InstanceStatus::Suspended && !recorded("graph.suspended", iid))
+                || (inst.status == InstanceStatus::Suspended && !recorded("graph.suspended", iid) && !recorded("diagnostic.cycle_detected", iid))
                 || (inst.status == InstanceStatus::Resolved && !recorded("graph.resolved", iid))
                 || (inst.status == InstanceStatus::Cancelled && !recorded("graph.cancelled", iid))
                 || (inst.status == InstanceStatus::Failed && !recorded("graph.failed", iid))
