@@ -124,6 +124,7 @@ fn rebound() -> GraphDef {
         hard: true,
         soft_penalty: 0,
         reason_code: "NOT_YET".into(),
+        ..ConstraintDef::default()
     });
     g.completion_condition = CondExpr::Lit(TriBool::False);
     g
@@ -205,8 +206,8 @@ fn volatile() -> GraphDef {
     quiet.outcomes = vec![outcome("ok", CondExpr::Lit(TriBool::True), 1, vec![])];
     g.add_node(quiet);
 
-    g.add_constraint(ConstraintDef { id: "example:alarm_costs".into(), target_node: None, condition: CondExpr::EventOccurred { event_type: "example:alarm".into() }, hard: false, soft_penalty: 3, reason_code: "ALARM".into() });
-    g.add_constraint(ConstraintDef { id: "example:not_after_presence".into(), target_node: Some("example:quiet".into()), condition: CondExpr::HasAssertion { proposition: "example:was_present".into() }, hard: true, soft_penalty: 0, reason_code: "PRESENCE_FORBIDS".into() });
+    g.add_constraint(ConstraintDef { id: "example:alarm_costs".into(), target_node: None, condition: CondExpr::EventOccurred { event_type: "example:alarm".into() }, hard: false, soft_penalty: 3, reason_code: "ALARM".into(), ..ConstraintDef::default() });
+    g.add_constraint(ConstraintDef { id: "example:not_after_presence".into(), target_node: Some("example:quiet".into()), condition: CondExpr::HasAssertion { proposition: "example:was_present".into() }, hard: true, soft_penalty: 0, reason_code: "PRESENCE_FORBIDS".into(), ..ConstraintDef::default() });
     // A consuming condition that takes each ping about the instance once, at most one every twenty-fifth tick: the pings
     // it has still to take pile up, and those of one kind are left in the world's journal and read back from it
     // (spec 28: "paged journal storage"). Both paths must count and read back the same ones.
@@ -542,6 +543,7 @@ fn held_back_pack() -> ContentPack {
             hard: true,
             soft_penalty: 0,
             reason_code: "EXAMPLE_NEVER".into(),
+            ..ConstraintDef::default()
         });
     }
     pack

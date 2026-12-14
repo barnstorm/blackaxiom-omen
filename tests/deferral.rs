@@ -74,7 +74,7 @@ fn every_reason() -> GraphDef {
     g.add_node(unknown);
     // A hard constraint, with the reason code its author gave it.
     g.add_node(node("example:forbidden", NodeKind::Observe, CondExpr::Lit(TriBool::True)));
-    g.add_constraint(ConstraintDef { id: "example:curfew".into(), target_node: Some("example:forbidden".into()), condition: CondExpr::Lit(TriBool::True), hard: true, soft_penalty: 0, reason_code: "CURFEW".into() });
+    g.add_constraint(ConstraintDef { id: "example:curfew".into(), target_node: Some("example:forbidden".into()), condition: CondExpr::Lit(TriBool::True), hard: true, soft_penalty: 0, reason_code: "CURFEW".into(), ..ConstraintDef::default() });
     // One stage for every instance: a host task holds it until the host answers.
     let mut stage = host_task("example:stage", CondExpr::Lit(TriBool::True));
     stage.exclusion_keys = vec!["example:stage".into()];

@@ -128,24 +128,63 @@ impl GraphSubscriptions {
         for e in g.edges.iter().filter(|e| e.instance_scope == crate::schema::EdgeScope::Graph && !e.kind.is_effect()) {
             s.volatile_nodes.insert(e.target_node.clone());
         }
-        for c in &g.constraints {
-            match &c.target_node {
-                Some(target) => {
-                    if s.scan(&c.condition, &LeafTarget::Node(target.clone())) {
-                        s.volatile_nodes.insert(target.clone());
-                    }
-                }
-                None => {
-                    if s.scan(&c.condition, &LeafTarget::AllNodes) {
-                        s.volatile_nodes.extend(g.nodes.keys().cloned());
-                    }
-                }
+        for (nid, n) in &g.nodes {
+            if g.effective_policy(n) == crate::schema::ControlPolicy::Scripted {
+                s.volatile_nodes.insert(nid.clone());
             }
         }
-        // A group that counts the outcomes of every instance of the graph is not told when another instance ends one:
-        // the completion of each is read in every round.
-        let shared_groups = g.outcome_groups.iter().any(|grp| grp.resolution_scope == crate::schema::ResolutionScope::Graph);
-        s.completion_volatile = s.scan(&g.completion_condition, &LeafTarget::Completion) || shared_groups;
+        for c in &g.constraints {
+            let exp_volatile = c.expires_at_tick.is_some();
+            if c.evaluation_phase == crate::schema::ConstraintPhase::Completion {
+                if s.scan(&c.condition, &LeafTarget::Completion) || exp_volatile {
+                    s.completion_volatile = true;
+                }
+            }
+            match c.scope {
+                crate::schema::ConstraintScope::Node => match &c.target_node {
+                    Some(target) => {
+                        if s.scan(&c.condition, &LeafTarget::Node(target.clone())) || exp_volatile {
+                            s.volatile_nodes.insert(target.clone());
+                        }
+                    }
+                    None => {
+                        if s.scan(&c.condition, &LeafTarget::AllNodes) || exp_volatile {
+                            s.volatile_nodes.extend(g.nodes.keys().cloned());
+                        }
+                    }
+                },
+                crate::schema::ConstraintScope::Arc => {
+                    let targets: Vec<String> = g
+                        .nodes
+                        .iter()
+                        .filter(|(_, n)| c.target_arc.as_deref().map_or(true, |a| n.arc_id == a))
+                        .map(|(nid, _)| nid.clone())
+                        .collect();
+                    let cond_vol = s.scan(&c.condition, &LeafTarget::AllNodes);
+                    if cond_vol || exp_volatile {
+                        s.volatile_nodes.extend(targets);
+                    }
+                }
+                crate::schema::ConstraintScope::Instance | crate::schema::ConstraintScope::Domain => match &c.target_node {
+                    Some(target) => {
+                        if s.scan(&c.condition, &LeafTarget::Node(target.clone())) || exp_volatile {
+                            s.volatile_nodes.insert(target.clone());
+                        }
+                    }
+                    None => {
+                        if s.scan(&c.condition, &LeafTarget::AllNodes) || exp_volatile {
+                            s.volatile_nodes.extend(g.nodes.keys().cloned());
+                        }
+                    }
+                },
+            }
+        }
+        // A group that counts the outcomes of every instance of the graph, or has an evaluation deadline, is read in every round.
+        let shared_groups = g
+            .outcome_groups
+            .iter()
+            .any(|grp| grp.resolution_scope == crate::schema::ResolutionScope::Graph || grp.deadline_ticks.is_some());
+        s.completion_volatile |= s.scan(&g.completion_condition, &LeafTarget::Completion) || shared_groups;
         s
     }
 
@@ -389,8 +428,16 @@ pub(crate) struct EventIndex {
 impl EventIndex {
     pub fn from_pack(pack: &ContentPack) -> Self {
         let mut idx = EventIndex::default();
+        let has_domain_constraints = pack.graphs.values().any(|g| {
+            g.constraints.iter().any(|c| c.scope == crate::schema::ConstraintScope::Domain)
+        });
         for (gid, g) in &pack.graphs {
-            idx.subs.insert(gid.clone(), GraphSubscriptions::from_graph(g));
+            let mut sub = GraphSubscriptions::from_graph(g);
+            if has_domain_constraints {
+                sub.volatile_nodes.extend(g.nodes.keys().cloned());
+                sub.completion_volatile = true;
+            }
+            idx.subs.insert(gid.clone(), sub);
             for t in &g.activation_triggers {
                 let entry = (t.priority, gid.clone(), t.id.clone());
                 match &t.event_type {

@@ -549,12 +549,13 @@ fn om_r04_t2_and_t3_strict_loader_and_validator_reject_unknown_keys_coercions_an
     assert!(rep.diagnostics.iter().any(|d| d.definition_id == "t:obs" && d.code == "POLICY_VIOLATION"), "{:?}", rep.diagnostics);
     assert!(rep.diagnostics.iter().any(|d| d.definition_id == "t:bad_arc" && d.code == "UNKNOWN_REFERENCE"), "{:?}", rep.diagnostics);
 
-    // 3. Unimplemented ControlPolicy values (Directed, Scripted) produce UNSUPPORTED diagnostic.
-    for pol in ["directed", "scripted"] {
-        let j = json::parse(&format!(r#"{{"pack_id": "t:p", "graphs": {{"t:g": {{"default_policy": "{pol}", "nodes": [{{"id": "t:n"}}]}}}}}}"#)).unwrap();
-        let rep = OmenDomain::validate_content(&load::content_pack(&j).unwrap());
-        assert!(!rep.valid && rep.diagnostics.iter().any(|d| d.code == "UNSUPPORTED"), "{pol} must be diagnosed UNSUPPORTED: {:?}", rep.diagnostics);
-    }
+    // 3. Directed policy stays UNSUPPORTED (Rule 3 / D5); Scripted requires an alternate_disposition (spec 13).
+    let j_dir = json::parse(r#"{"pack_id": "t:p", "graphs": {"t:g": {"default_policy": "directed", "nodes": [{"id": "t:n"}]}}}"#).unwrap();
+    let rep_dir = OmenDomain::validate_content(&load::content_pack(&j_dir).unwrap());
+    assert!(!rep_dir.valid && rep_dir.diagnostics.iter().any(|d| d.code == "UNSUPPORTED"), "directed must be diagnosed UNSUPPORTED: {:?}", rep_dir.diagnostics);
+    let j_scr_no_alt = json::parse(r#"{"pack_id": "t:p", "graphs": {"t:g": {"default_policy": "scripted", "nodes": [{"id": "t:n"}]}}}"#).unwrap();
+    let rep_scr = OmenDomain::validate_content(&load::content_pack(&j_scr_no_alt).unwrap());
+    assert!(!rep_scr.valid && rep_scr.diagnostics.iter().any(|d| d.code == "INVALID_SCHEMA"), "scripted without alternate_disposition must fail validation: {:?}", rep_scr.diagnostics);
 
     // 4. Silent coercions are now refused with InvalidSchema.
     let bad_coercions = [
@@ -587,11 +588,43 @@ fn om_r04_t2_and_t3_strict_loader_and_validator_reject_unknown_keys_coercions_an
         r#"{"pack_id": "t:p", "graphs": {"t:g": {"roles": [{"id": "t:r", "ranking_expression": "x + 1"}]}}}"#,
         r#"{"pack_id": "t:p", "graphs": {"t:g": {"roles": [{"id": "t:r", "selection_predicate": {"op": "lit", "value": "true"}}]}}}"#,
         r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:n", "triggers": []}]}}}"#,
-        r#"{"pack_id": "t:p", "graphs": {"t:g": {"constraints": [{"id": "t:c", "condition": {"op": "lit", "value": "true"}, "evaluation_phase": "request"}]}}}"#,
     ];
     for text in unsupported_cases {
         let err = load::content_pack(&json::parse(text).unwrap()).unwrap_err();
         assert_eq!(err.code, ErrorCode::Unsupported, "unsupported spec key must fail Unsupported: {text} -> {err:?}");
+    }
+}
+
+#[test]
+fn an_observe_node_that_asks_the_world_or_the_host_is_refused() {
+    // Spec 8.1 (tw 539): Observe nodes recognize committed occurrences and must not issue external requests in
+    // start_effects, outcomes, or late_result_policy.
+    for case in [
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:obs", "kind": "observe", "start_effects": [{"type": "request_world_action", "action": "t:act"}]}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:obs", "kind": "observe", "start_effects": [{"type": "request_host_task", "task": "t:ask"}]}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:obs", "kind": "observe", "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}, "effects": [{"type": "request_world_action", "action": "t:act"}]}]}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:obs", "kind": "observe", "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}, "effects": [{"type": "request_host_task", "task": "t:ask"}]}]}]}}}"#,
+    ] {
+        let pack = load::content_pack(&json::parse(case).unwrap()).unwrap();
+        let rep = OmenDomain::validate_content(&pack);
+        assert!(!rep.valid && rep.diagnostics.iter().any(|d| d.definition_id == "t:obs" && d.code == "POLICY_VIOLATION"), "case must fail POLICY_VIOLATION: {case} -> {:?}", rep.diagnostics);
+    }
+}
+
+#[test]
+fn a_narrative_node_that_changes_more_than_narrative_state_is_refused() {
+    // Spec 8.1 (tw 539): Narrative nodes change only narrative state; Disclose/HostTask/WorldAction match their effect kinds.
+    for case in [
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:nar", "kind": "narrative", "start_effects": [{"type": "request_world_action", "action": "t:act"}]}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:nar", "kind": "narrative", "outcomes": [{"id": "ok", "when": {"op": "lit", "value": "true"}, "effects": [{"type": "request_disclosure", "audience": "a:1", "content": "c:1"}]}]}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:nar", "kind": "narrative", "late_result_policy": {"kind": "compensate", "target_adapter": "world", "action": "t:undo"}}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:disc", "kind": "disclose", "start_effects": [{"type": "request_world_action", "action": "t:act"}]}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:ht", "kind": "host_task", "start_effects": [{"type": "request_world_action", "action": "t:act"}]}]}}}"#,
+        r#"{"pack_id": "t:p", "graphs": {"t:g": {"nodes": [{"id": "t:wa", "kind": "world_action", "start_effects": [{"type": "request_host_task", "task": "t:ask"}]}]}}}"#,
+    ] {
+        let pack = load::content_pack(&json::parse(case).unwrap()).unwrap();
+        let rep = OmenDomain::validate_content(&pack);
+        assert!(!rep.valid && rep.diagnostics.iter().any(|d| d.code == "POLICY_VIOLATION"), "kind mismatch must fail POLICY_VIOLATION: {case} -> {:?}", rep.diagnostics);
     }
 }
 
