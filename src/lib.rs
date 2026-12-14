@@ -22,7 +22,7 @@ pub use domain::{
     ActivationDecision, CandidateExplanation, CandidateStatus, DomainConfig, EpochResult, EpochWork,
     BudgetScope, BudgetUnit, NarrativeBudget, BUDGET_EXHAUSTED, OmenDomain, RankedCandidate, ReachabilityClass, ReachabilityReport, ScoreOverflow, ScorePolicy, ScoreTerms, SCORE_OVERFLOW, SelectionExplanation, ValidationDiagnostic,
     BINDING_SEARCH_LIMIT, REBOUND_UNAVAILABLE, LIMIT_EXCEEDED, ExpiredDetail, CheckpointMigration, registered_checkpoint_migrations, LEGACY_CHECKPOINT_FORMAT_VERSION,
-    CHECKPOINT_FORMAT_VERSION, CHECKPOINT_MIGRATION_1_TO_2,
+    CHECKPOINT_FORMAT_VERSION, CHECKPOINT_MIGRATION_1_TO_2, INPUT_MERGE_RULE,
     ValidationReport, ValidationRules,
 };
 pub use decision::{DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};

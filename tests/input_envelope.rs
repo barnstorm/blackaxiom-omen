@@ -314,3 +314,124 @@ fn a_cancel_input_cancels_the_instance_and_its_occurrences_and_requests() {
     );
     dom.check_invariants().unwrap();
 }
+
+#[test]
+fn an_external_event_reaches_the_epoch_through_the_gateway_in_gateway_sequence() {
+    // Spec 22.1, 19.2 (tw 503): core:ingest_external_event is a published input type, validates issuer/schema/world/idempotency,
+    // queues the event with a durable gateway sequence, survives checkpoint/restore, and delivers it in the next epoch
+    // in gateway sequence order.
+    let t = InputType::parse("core:ingest_external_event").expect("core:ingest_external_event must be in InputType");
+    assert_eq!(t.as_str(), "core:ingest_external_event");
+    let v = omen::builtin_vocabulary();
+    assert!(v.get(SymbolKind::Action, "core:ingest_external_event").is_some(), "published in builtin_vocabulary");
+
+    let pack = omen::load::content_pack(&nexus::json::parse(r#"{
+        "pack_id": "t:ext_events",
+        "graphs": {
+            "t:g": {
+                "nodes": [
+                    {"id": "t:first", "kind": "observe",
+                     "eligibility": {"op": "event_occurred", "event_type": "t:signal_a"},
+                     "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"},
+                                   "effects": [{"type": "set_gate", "gate": "t:got_a"}]}]},
+                    {"id": "t:second", "kind": "observe",
+                     "eligibility": {"op": "all", "args": [
+                         {"op": "gate_active", "gate_id": "t:got_a"},
+                         {"op": "event_matched", "event_type": "t:signal_b", "payload_equals": {"code": "ok"}}
+                     ]},
+                     "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"}}]}
+                ],
+                "completion_condition": {"op": "outcome_is", "node": "t:second", "outcome": "done"}
+            }
+        }
+    }"#).unwrap()).unwrap();
+    let world = omen::provider::ReferenceNarrativeWorld::new("w:ext");
+    let mut cfg = DomainConfig::new("d:ext", "w:ext", 1);
+    cfg.authorized_issuers.insert("host:gateway".into());
+    let mut dom = OmenDomain::create_domain(cfg.clone(), pack.clone(), &world.capabilities).unwrap();
+    let inst = dom.submit_input_as("cmd:start", INSTANTIATE, "host:gateway", None, Value::map([("graph_id", "t:g".into())])).unwrap().message;
+
+    // Unknown world_id is refused IncompatibleVersion without mutation.
+    let err = dom.submit_input_as(
+        "cmd:bad_world",
+        "core:ingest_external_event",
+        "host:gateway",
+        None,
+        Value::map([("event_type", "t:signal_a".into()), ("world_id", "w:other".into())]),
+    ).unwrap_err();
+    assert_eq!(err.code, ErrorCode::IncompatibleVersion);
+
+    // Missing event_type is refused InvalidSchema.
+    let err = dom.submit_input_as("cmd:no_type", "core:ingest_external_event", "host:gateway", None, Value::map([])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema);
+
+    // Submit two external events in order: signal_a (seq 1) then signal_b (seq 2).
+    let r1 = dom.submit_input_as(
+        "cmd:ev1",
+        "core:ingest_external_event",
+        "host:gateway",
+        None,
+        Value::map([("event_type", "t:signal_a".into()), ("world_id", "w:ext".into())]),
+    ).unwrap();
+    assert_eq!(r1.status, Status::Queued, "ingested external event returns Queued until merged in epoch");
+    let seq1 = r1.details.get("gateway_sequence").and_then(Value::as_int).expect("gateway_sequence in receipt");
+
+    let r2 = dom.submit_input_as(
+        "cmd:ev2",
+        "core:ingest_external_event",
+        "host:gateway",
+        None,
+        Value::map([
+            ("event_type", "t:signal_b".into()),
+            ("world_id", "w:ext".into()),
+            ("payload", Value::map([("code", "ok".into())])),
+        ]),
+    ).unwrap();
+    assert_eq!(r2.status, Status::Queued);
+    let seq2 = r2.details.get("gateway_sequence").and_then(Value::as_int).expect("gateway_sequence in receipt");
+    assert!(seq2 > seq1, "strictly increasing gateway sequences: {seq1} < {seq2}");
+
+    // Duplicate same payload is idempotent; conflicting payload is DuplicateConflict.
+    assert_eq!(
+        dom.submit_input_as("cmd:ev1", "core:ingest_external_event", "host:gateway", None, Value::map([("event_type", "t:signal_a".into()), ("world_id", "w:ext".into())])).unwrap().details,
+        r1.details
+    );
+    assert_eq!(
+        dom.submit_input_as("cmd:ev1", "core:ingest_external_event", "host:gateway", None, Value::map([("event_type", "t:other".into())])).unwrap_err().code,
+        ErrorCode::DuplicateConflict
+    );
+
+    // Queued external events survive checkpoint & restore before the epoch runs.
+    let cp = dom.export_checkpoint();
+    let mut restored = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
+    restored.restore_checkpoint(&cp).unwrap();
+    assert_eq!(restored.pending_gateway_input_count(), 2);
+
+    let er = restored.process_epoch(&world, 16).unwrap();
+    assert_eq!(er.merged_gateway_sequences, vec![seq1 as u64, seq2 as u64]);
+    assert_eq!(restored.instances[&inst].status, InstanceStatus::Resolved);
+    assert_eq!(restored.pending_gateway_input_count(), 0);
+    restored.check_invariants().unwrap();
+}
+
+#[test]
+fn an_input_from_an_issuer_without_authority_is_refused_and_changes_nothing() {
+    // Spec 22.1, 22.2 (tw 503): unauthorized issuers are refused across all input types with zero state mutation.
+    let mut cfg = DomainConfig::new("d", "inquiry_world", 1);
+    cfg.authorized_issuers.insert("host:trusted".into());
+    let mut dom = OmenDomain::create_domain(cfg, scenario::inquiry_pack(), &caps()).unwrap();
+    let inst = dom.submit_input_as("cmd:inst", INSTANTIATE, "host:trusted", None, Value::map([("graph_id", "example:inquiry".into())])).unwrap().message;
+    let before_hash = dom.state_hash();
+    let before_journal = dom.journal.len();
+
+    for (cid, ty, payload) in [
+        ("c:1", "core:suspend_instance", Value::map([("instance_id", inst.as_str().into())])),
+        ("c:2", "core:cancel_instance", Value::map([("instance_id", inst.as_str().into())])),
+        ("c:3", "core:ingest_external_event", Value::map([("event_type", "example:review_requested".into())])),
+    ] {
+        let err = dom.submit_input_as(cid, ty, "untrusted:caller", None, payload).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotAuthorised, "{ty}");
+    }
+    assert_eq!(dom.state_hash(), before_hash);
+    assert_eq!(dom.journal.len(), before_journal);
+}

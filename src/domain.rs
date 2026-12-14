@@ -62,6 +62,11 @@ pub const REBOUND_UNAVAILABLE: &str = "BINDING_NO_LONGER_HELD";
 /// The reason a candidate whose binding search the limit cut short is deferred (spec 11, 22.2; AT-12).
 pub const BINDING_SEARCH_LIMIT: &str = "BINDING_SEARCH_LIMIT";
 
+/// Explicit merge rule applied at each frontier (spec 19.2: "Define an explicit merge rule: at one frontier,
+/// apply world events in provider sequence, then host inputs in gateway sequence, then deadline evaluation.
+/// Record this order").
+pub const INPUT_MERGE_RULE: &str = "world_events_provider_seq -> host_inputs_gateway_seq -> deadlines";
+
 /// The reason a node is not a candidate while a `suspends` edge holds a token on it, followed by the tokens.
 pub const SUSPENDED: &str = "SUSPENDED";
 /// The reason a node is not a candidate when an `excludes` edge keeps it from an outcome, followed by the edge.
@@ -112,6 +117,12 @@ pub struct DomainConfig {
     /// Configurable operational and retention limits (spec 28). Zero means no limit; the defaults keep what the
     /// engine always did.
     pub limits: RetentionLimits,
+    /// When true, host inputs submitted through `submit_input`, `Provider::submit`, and
+    /// `NarrativeRunner::submit_narrative_input` are queued into the durable gateway input sequence and merged at the
+    /// next `process_epoch` frontier in strict §19.2 order (world events -> host inputs -> deadlines). When false
+    /// (default for immediate-commit callers), `enqueue_input` and `core:ingest_external_event` still queue into the
+    /// frontier merge order.
+    pub defer_host_inputs_to_epoch: bool,
 }
 
 /// The diagnostic code of a definition that exceeds a configured static limit, or of a runtime limit reached.
@@ -326,6 +337,7 @@ impl DomainConfig {
             late_result_policy: LateResultPolicy::JournalOnly,
             archived_references: ArchivedReferencePolicy::default(),
             limits: RetentionLimits::default(),
+            defer_host_inputs_to_epoch: false,
         }
     }
 }
@@ -610,6 +622,10 @@ pub struct EpochResult {
     pub deferred: Vec<(String, String, String)>,
     /// The continuation token when the epoch's limit left work (spec 19.1), `None` when it left none.
     pub continuation: Option<String>,
+    /// The declared §19.2 frontier merge rule applied during this epoch.
+    pub merge_rule: String,
+    /// Durable gateway input sequences merged at this frontier (after world events, before deadlines).
+    pub merged_gateway_sequences: Vec<u64>,
 }
 
 /// What the most recent epoch examined (spec 28: "evaluated predicate count"; "Verify that indexed evaluation
@@ -628,6 +644,48 @@ pub struct EpochWork {
 struct StoredInputReceipt {
     payload_hash: String,
     receipt: Receipt,
+}
+
+/// Durable gateway-queued host input awaiting frontier merge in `process_epoch` (spec 19.2, 22.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueuedGatewayInput {
+    gateway_sequence: u64,
+    command_id: String,
+    input_type: String,
+    issuer_id: Option<String>,
+    payload: Value,
+    payload_hash: String,
+}
+
+impl QueuedGatewayInput {
+    fn to_value(&self) -> Value {
+        Value::map([
+            ("gateway_sequence", (self.gateway_sequence as i64).into()),
+            ("command_id", self.command_id.as_str().into()),
+            ("input_type", self.input_type.as_str().into()),
+            ("issuer_id", self.issuer_id.as_deref().map_or(Value::Null, Value::from)),
+            ("payload", self.payload.clone()),
+            ("payload_hash", self.payload_hash.as_str().into()),
+        ])
+    }
+
+    fn from_value(v: &Value) -> Result<Self> {
+        let seq = u64::try_from(req_int(v, "gateway_sequence")?)
+            .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "queued input gateway_sequence out of range"))?;
+        let issuer_id = match v.get("issuer_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) => Some(s.clone()),
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "queued input issuer_id must be a string or null")),
+        };
+        Ok(QueuedGatewayInput {
+            gateway_sequence: seq,
+            command_id: req_str(v, "command_id")?,
+            input_type: req_str(v, "input_type")?,
+            issuer_id,
+            payload: req(v, "payload")?.clone(),
+            payload_hash: req_str(v, "payload_hash")?,
+        })
+    }
 }
 
 impl StoredInputReceipt {
@@ -668,6 +726,10 @@ pub struct OmenDomain {
     pub holds: BTreeMap<String, (String, String, String)>,
     pub journal: Vec<NarrativeEvent>,
     input_receipts: BTreeMap<String, StoredInputReceipt>,
+    /// Monotonically increasing durable gateway input sequence (spec 19.2).
+    gateway_input_seq: u64,
+    /// Host inputs and ingested external events queued in gateway sequence for the next frontier merge.
+    pending_gateway_inputs: Vec<QueuedGatewayInput>,
     selection_traces: BTreeMap<String, SelectionExplanation>,
     activation_trace: Vec<ActivationDecision>,
     trigger_dedup_events: BTreeSet<String>,
@@ -715,6 +777,8 @@ impl Clone for OmenDomain {
             holds: self.holds.clone(),
             journal: self.journal.clone(),
             input_receipts: self.input_receipts.clone(),
+            gateway_input_seq: self.gateway_input_seq,
+            pending_gateway_inputs: self.pending_gateway_inputs.clone(),
             selection_traces: self.selection_traces.clone(),
             activation_trace: self.activation_trace.clone(),
             trigger_dedup_events: self.trigger_dedup_events.clone(),
@@ -1461,6 +1525,8 @@ impl OmenDomain {
             holds: BTreeMap::new(),
             journal: Vec::new(),
             input_receipts: BTreeMap::new(),
+            gateway_input_seq: 0,
+            pending_gateway_inputs: Vec::new(),
             selection_traces: BTreeMap::new(),
             activation_trace: Vec::new(),
             trigger_dedup_events: BTreeSet::new(),
@@ -1664,6 +1730,44 @@ impl OmenDomain {
         Ok(receipt)
     }
 
+    /// Queues an authorized host input into the durable gateway input sequence for merging at the next
+    /// `process_epoch` frontier in strict §19.2 order (world events -> host inputs -> deadlines). Returns a
+    /// `Status::Queued` receipt naming `gateway_sequence` in `details` (spec 19.2, 22.1, 22.2).
+    pub fn enqueue_input(
+        &mut self,
+        command_id: &str,
+        input_type: &str,
+        expected_revision: Option<u64>,
+        payload: Value,
+    ) -> Result<Receipt> {
+        let rev = expected_revision.map(|r| format!("r{r}"));
+        self.enqueue_input_internal(command_id, input_type, None, rev.as_deref(), None, payload)
+    }
+
+    /// Queues an authorized host input carrying an explicit `issuer_id` into the durable gateway input sequence
+    /// (spec 19.2, 22.1).
+    pub fn enqueue_input_as(
+        &mut self,
+        command_id: &str,
+        input_type: &str,
+        issuer_id: &str,
+        expected_revision: Option<u64>,
+        payload: Value,
+    ) -> Result<Receipt> {
+        let rev = expected_revision.map(|r| format!("r{r}"));
+        self.enqueue_input_internal(command_id, input_type, Some(issuer_id), rev.as_deref(), None, payload)
+    }
+
+    /// Current durable gateway input sequence counter (spec 19.2).
+    pub fn gateway_input_sequence(&self) -> u64 {
+        self.gateway_input_seq
+    }
+
+    /// Number of host inputs and ingested external events queued for the next epoch frontier merge.
+    pub fn pending_gateway_input_count(&self) -> usize {
+        self.pending_gateway_inputs.len()
+    }
+
     pub(crate) fn submit_input_internal(
         &mut self,
         command_id: &str,
@@ -1673,7 +1777,170 @@ impl OmenDomain {
         execution_epoch_check: Option<Option<u64>>,
         payload: Value,
     ) -> Result<Receipt> {
+        if input_type == InputType::IngestExternalEvent.as_str() || self.cfg.defer_host_inputs_to_epoch {
+            return self.enqueue_input_internal(command_id, input_type, issuer_id, expected_revision, execution_epoch_check, payload);
+        }
         let receipt = self.apply_input(command_id, input_type, issuer_id, expected_revision, execution_epoch_check, payload, None)?;
+        if cfg!(debug_assertions) {
+            self.check_invariants()?;
+        }
+        Ok(receipt)
+    }
+
+    fn validate_external_event_payload(&self, payload: &Value) -> Result<()> {
+        let _ = payload
+            .get("event_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "event_type must be a non-empty string"))?;
+        if let Some(wid) = payload.get("world_id").filter(|v| **v != Value::Null) {
+            let wid_s = wid
+                .as_str()
+                .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "world_id must be a string"))?;
+            if wid_s != self.cfg.world_id {
+                return Err(NexusError::new(
+                    ErrorCode::IncompatibleVersion,
+                    format!("external event world_id {wid_s:?} does not match domain world {}", self.cfg.world_id),
+                ));
+            }
+        }
+        if let Some(subs) = payload.get("subject_ids").filter(|v| **v != Value::Null) {
+            let list = subs
+                .as_list()
+                .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "subject_ids must be a list of strings"))?;
+            if list.iter().any(|x| x.as_str().is_none()) {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "subject_ids must contain only strings"));
+            }
+        }
+        if let Some(t) = payload.get("tick").filter(|v| **v != Value::Null) {
+            if t.as_int().is_none() {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "tick must be an integer"));
+            }
+        }
+        Ok(())
+    }
+
+    fn build_ingested_event(&self, q: &QueuedGatewayInput) -> Result<nexus::Event> {
+        let event_type = q
+            .payload
+            .get("event_type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "event_type must be a string"))?
+            .to_string();
+        let event_id = q
+            .payload
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ext:{}", q.command_id));
+        let source = q
+            .payload
+            .get("source")
+            .and_then(Value::as_str)
+            .or(q.issuer_id.as_deref())
+            .unwrap_or("external")
+            .to_string();
+        let tick = q.payload.get("tick").and_then(Value::as_int).unwrap_or(self.tick);
+        let actor_id = q.payload.get("actor_id").and_then(Value::as_str).map(str::to_string);
+        let subject_ids = q
+            .payload
+            .get("subject_ids")
+            .and_then(Value::as_list)
+            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let payload = q.payload.get("payload").cloned().unwrap_or_else(|| Value::map([]));
+        let visibility = q
+            .payload
+            .get("visibility")
+            .and_then(Value::as_str)
+            .unwrap_or(PUBLIC_POLICY)
+            .to_string();
+        Ok(nexus::Event {
+            event_id,
+            source,
+            sequence: q.gateway_sequence,
+            tick,
+            event_type,
+            actor_id,
+            subject_ids,
+            payload,
+            cause_event_ids: Vec::new(),
+            correlation_id: Some(q.command_id.clone()),
+            visibility,
+            schema_version: 1,
+        })
+    }
+
+    fn enqueue_input_internal(
+        &mut self,
+        command_id: &str,
+        input_type: &str,
+        issuer_id: Option<&str>,
+        expected_revision: Option<&str>,
+        execution_epoch_check: Option<Option<u64>>,
+        payload: Value,
+    ) -> Result<Receipt> {
+        self.authorize_issuer(issuer_id, None)?;
+        if let Some(provided_epoch) = execution_epoch_check {
+            if let Some(required_epoch) = self.execution_epoch {
+                if provided_epoch != Some(required_epoch) {
+                    return Err(NexusError::new(
+                        ErrorCode::NotAuthorised,
+                        format!("execution_epoch {provided_epoch:?} does not match domain epoch {required_epoch}"),
+                    ));
+                }
+            }
+        }
+        let parsed_type = InputType::parse(input_type)
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("unknown input type {input_type:?}")))?;
+        match parsed_type {
+            InputType::AcknowledgeDisclosure => {
+                self.authorize_issuer(issuer_id, Some("disclosure"))?;
+            }
+            InputType::RecordRequestDispatched | InputType::RecordRequestAck | InputType::RecordTaskResult => {
+                if let Some(req_id) = payload.get("request_id").and_then(Value::as_str) {
+                    if let Some(req) = self.outbox.get(req_id) {
+                        let target_adapter = req.target_adapter.clone();
+                        self.authorize_issuer(issuer_id, Some(&target_adapter))?;
+                    }
+                }
+            }
+            InputType::IngestExternalEvent => {
+                self.validate_external_event_payload(&payload)?;
+            }
+            _ => {}
+        }
+        let canonical = Value::map([("type", input_type.into()), ("payload", payload.clone())]);
+        let hash = json::hash(&canonical);
+        if let Some(prev) = self.input_receipts.get(command_id) {
+            if prev.payload_hash == hash {
+                return Ok(prev.receipt.clone());
+            }
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("command {command_id} reused with different payload")));
+        }
+        if let Some(exp) = expected_revision {
+            let current = format!("r{}", self.revision);
+            if exp != current {
+                return Err(NexusError::new(ErrorCode::RevisionConflict, format!("expected revision {exp}, domain at {current}")));
+            }
+        }
+        self.gateway_input_seq += 1;
+        let seq = self.gateway_input_seq;
+        self.pending_gateway_inputs.push(QueuedGatewayInput {
+            gateway_sequence: seq,
+            command_id: command_id.into(),
+            input_type: input_type.into(),
+            issuer_id: issuer_id.map(str::to_string),
+            payload,
+            payload_hash: hash.clone(),
+        });
+        let mut receipt = Receipt::new(command_id, Status::Queued);
+        receipt.authority_revision = Some(format!("r{}", self.revision));
+        receipt.details = Value::map([
+            ("gateway_sequence", (seq as i64).into()),
+            ("merge_rule", INPUT_MERGE_RULE.into()),
+        ]);
+        self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
         if cfg!(debug_assertions) {
             self.check_invariants()?;
         }
@@ -1733,6 +2000,23 @@ impl OmenDomain {
                 return Err(NexusError::new(ErrorCode::RevisionConflict, format!("expected revision {exp}, domain at {current}")));
             }
         }
+        let made = self.execute_input_body(input_type, issuer_id, &payload, world)?;
+        self.revision += 1;
+        let mut receipt = Receipt::new(command_id, Status::Completed);
+        receipt.message = made;
+        receipt.authority_revision = Some(format!("r{}", self.revision));
+        self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
+        Ok(receipt)
+    }
+
+    fn execute_input_body(
+        &mut self,
+        input_type: &str,
+        issuer_id: Option<&str>,
+        payload: &Value,
+        world: Option<&dyn WorldView>,
+    ) -> Result<String> {
+        let parsed_type = InputType::parse(input_type);
         let s = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         // What the input made, for the receipt's message: the instance an instantiation started.
         let mut made = String::new();
@@ -1908,11 +2192,7 @@ impl OmenDomain {
                         &req_id,
                         "completed",
                     );
-                    self.revision += 1;
-                    let mut receipt = Receipt::new(command_id, Status::Completed);
-                    receipt.authority_revision = Some(format!("r{}", self.revision));
-                    self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
-                    return Ok(receipt);
+                    return Ok(String::new());
                 }
                 let (audience, content_ref) = {
                     let req = self.outbox.get_mut(&req_id).unwrap();
@@ -2268,14 +2548,12 @@ impl OmenDomain {
                     self.place_hold(&inst_id, &role_id, &new_ent, &h);
                 }
             }
+            Some(InputType::IngestExternalEvent) => {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, "external events are merged during process_epoch via the gateway queue"));
+            }
             None => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown input type {input_type:?}"))),
         }
-        self.revision += 1;
-        let mut receipt = Receipt::new(command_id, Status::Completed);
-        receipt.message = made;
-        receipt.authority_revision = Some(format!("r{}", self.revision));
-        self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
-        Ok(receipt)
+        Ok(made)
     }
 
     fn hold_id(inst_id: &str, role_id: &str, entity: &str) -> String {
@@ -3129,6 +3407,8 @@ impl OmenDomain {
                         history_gap: true,
                         deferred: Vec::new(),
                         continuation: self.continuation().map(str::to_string),
+                        merge_rule: INPUT_MERGE_RULE.into(),
+                        merged_gateway_sequences: Vec::new(),
                     });
                 }
                 other => other?,
@@ -3168,15 +3448,93 @@ impl OmenDomain {
         self.world_revision = Some(world.provider_revision());
         let pid = world.provider_id();
         self.world_provider_id = (pid != self.cfg.world_id).then(|| pid.to_string());
-        let events_processed = world_events.len();
         let max_sel = work_budget.min(self.cfg.max_occurrences_per_epoch);
 
-        // Step 4a: Evaluate declared graph-level activation triggers (OM-01.T1–T3).
-        let activations_pending = self.evaluate_graph_triggers(world, &world_events, max_sel)?;
+        // Step 4a: Evaluate declared graph-level activation triggers (OM-01.T1–T3) on world events in provider sequence.
+        let mut activations_pending = self.evaluate_graph_triggers(world, &world_events, max_sel)?;
 
-        // Step 4b: put the committed events, in their order, to the instances (spec 9.3). An instance a trigger
-        // has just started receives the batch that started it.
+        // Step 4b: put the committed world events, in provider sequence, to the instances (spec 9.3, 19.2).
         self.last_epoch_work.routing_checks = self.event_index.route(&self.content, &mut self.instances, &world_events, indexed);
+
+        // Step 4b1: Merge rule (spec 19.2): at one frontier, apply world events in provider sequence (above),
+        // then queued host inputs (and ingested external events) in durable gateway sequence, then deadlines (below).
+        let mut merged_gateway_sequences: Vec<u64> = Vec::new();
+        let mut events_processed = world_events.len();
+        if !self.pending_gateway_inputs.is_empty() {
+            let mut queued = std::mem::take(&mut self.pending_gateway_inputs);
+            queued.sort_by_key(|q| q.gateway_sequence);
+            let world_seqs: Vec<Value> = world_events.iter().map(|e| (e.sequence as i64).into()).collect();
+            let gw_seqs: Vec<Value> = queued.iter().map(|q| (q.gateway_sequence as i64).into()).collect();
+            for q in &queued {
+                merged_gateway_sequences.push(q.gateway_sequence);
+            }
+            let domain_id = self.cfg.domain_id.clone();
+            self.emit_event(
+                JournalEventType::EpochMerged,
+                &domain_id,
+                None,
+                None,
+                Value::map([
+                    ("merge_rule", INPUT_MERGE_RULE.into()),
+                    ("world_event_sequences", Value::List(world_seqs)),
+                    ("gateway_input_sequences", Value::List(gw_seqs)),
+                    ("deadlines_after_inputs", true.into()),
+                ]),
+                vec![],
+                PUBLIC_POLICY,
+            );
+            for q in queued {
+                if q.input_type == InputType::IngestExternalEvent.as_str() {
+                    let ev = self.build_ingested_event(&q)?;
+                    let slice = [ev];
+                    activations_pending |= self.evaluate_graph_triggers(world, &slice, max_sel)?;
+                    self.last_epoch_work.routing_checks += self.event_index.route(&self.content, &mut self.instances, &slice, indexed);
+                    events_processed += 1;
+                    self.revision += 1;
+                    let mut receipt = Receipt::new(&q.command_id, Status::Completed);
+                    receipt.authority_revision = Some(format!("r{}", self.revision));
+                    receipt.details = Value::map([
+                        ("gateway_sequence", (q.gateway_sequence as i64).into()),
+                        ("merge_rule", INPUT_MERGE_RULE.into()),
+                    ]);
+                    self.input_receipts.insert(
+                        q.command_id.clone(),
+                        StoredInputReceipt { payload_hash: q.payload_hash, receipt },
+                    );
+                } else {
+                    match self.execute_input_body(&q.input_type, q.issuer_id.as_deref(), &q.payload, Some(world)) {
+                        Ok(made) => {
+                            self.revision += 1;
+                            let mut receipt = Receipt::new(&q.command_id, Status::Completed);
+                            receipt.message = made;
+                            receipt.authority_revision = Some(format!("r{}", self.revision));
+                            receipt.details = Value::map([
+                                ("gateway_sequence", (q.gateway_sequence as i64).into()),
+                                ("merge_rule", INPUT_MERGE_RULE.into()),
+                            ]);
+                            self.input_receipts.insert(
+                                q.command_id.clone(),
+                                StoredInputReceipt { payload_hash: q.payload_hash, receipt },
+                            );
+                        }
+                        Err(e) => {
+                            let mut receipt = Receipt::new(&q.command_id, Status::Rejected);
+                            receipt.message = format!("{}: {}", e.code.as_str(), e.message);
+                            receipt.authority_revision = Some(format!("r{}", self.revision));
+                            receipt.details = Value::map([
+                                ("gateway_sequence", (q.gateway_sequence as i64).into()),
+                                ("merge_rule", INPUT_MERGE_RULE.into()),
+                                ("error_code", e.code.as_str().into()),
+                            ]);
+                            self.input_receipts.insert(
+                                q.command_id.clone(),
+                                StoredInputReceipt { payload_hash: q.payload_hash, receipt },
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         // Step 4b2: Resolve active occurrences whose terminal request results were deferred awaiting the live world
         // frontier (spec 16.1 step 7, spec 19.1 step 4).
@@ -3881,6 +4239,8 @@ impl OmenDomain {
             history_gap,
             deferred,
             continuation: self.continuation().map(str::to_string),
+            merge_rule: INPUT_MERGE_RULE.into(),
+            merged_gateway_sequences,
         })
     }
 
@@ -5840,6 +6200,15 @@ impl OmenDomain {
                 m.insert("expired_detail".into(), self.expired_detail_report());
             }
         }
+        if self.gateway_input_seq > 0 || !self.pending_gateway_inputs.is_empty() {
+            if let Value::Map(m) = &mut state {
+                m.insert("gateway_input_seq".into(), (self.gateway_input_seq as i64).into());
+                m.insert(
+                    "pending_gateway_inputs".into(),
+                    Value::List(self.pending_gateway_inputs.iter().map(QueuedGatewayInput::to_value).collect()),
+                );
+            }
+        }
         state
     }
 
@@ -6061,6 +6430,16 @@ impl OmenDomain {
                 .map(NarrativeEvent::from_value)
                 .collect::<Result<Vec<_>>>()?,
             input_receipts: crate::state::record_map(state, "input_receipts", StoredInputReceipt::from_value)?,
+            gateway_input_seq: match state.get("gateway_input_seq") {
+                None | Some(Value::Null) => 0,
+                Some(Value::Int(n)) if *n >= 0 => *n as u64,
+                Some(_) => return Err(bad("field \"gateway_input_seq\" must be a non-negative integer".into())),
+            },
+            pending_gateway_inputs: match state.get("pending_gateway_inputs") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::List(l)) => l.iter().map(QueuedGatewayInput::from_value).collect::<Result<Vec<_>>>()?,
+                Some(_) => return Err(bad("field \"pending_gateway_inputs\" must be a list".into())),
+            },
             // The traces (spec 23), when the checkpoint carries them; one written before they were carried has none.
             selection_traces: match body.get("traces").and_then(|t| t.get("selection")) {
                 None => BTreeMap::new(),

@@ -189,6 +189,8 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
             ("work_limit_reached", r.work_limit_reached.into()),
             ("history_gap", r.history_gap.into()),
             ("continuation", r.continuation.as_deref().map_or(Value::Null, Value::from)),
+            ("merge_rule", r.merge_rule.as_str().into()),
+            ("merged_gateway_sequences", Value::List(r.merged_gateway_sequences.iter().map(|s| (*s as i64).into()).collect())),
             (
                 "code",
                 if r.history_gap {

@@ -55,10 +55,12 @@ pub enum InputType {
     ReplaceBinding,
     /// Starts a graph instance, with the context its context roles read (specification 7.2, 22.1).
     InstantiateGraph,
+    /// Ingests an authorized external event through the gateway in durable gateway sequence (specification 22.1, 19.2).
+    IngestExternalEvent,
 }
 
 impl InputType {
-    pub const ALL: [InputType; 13] = [
+    pub const ALL: [InputType; 14] = [
         InputType::RecordRequestDispatched,
         InputType::RecordRequestAck,
         InputType::RecordTaskResult,
@@ -72,6 +74,7 @@ impl InputType {
         InputType::CancelOccurrence,
         InputType::ReplaceBinding,
         InputType::InstantiateGraph,
+        InputType::IngestExternalEvent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -89,6 +92,7 @@ impl InputType {
             InputType::CancelOccurrence => "core:cancel_occurrence",
             InputType::ReplaceBinding => "core:replace_binding",
             InputType::InstantiateGraph => "core:instantiate_graph",
+            InputType::IngestExternalEvent => "core:ingest_external_event",
         }
     }
 
@@ -111,6 +115,7 @@ impl InputType {
             InputType::CancelOccurrence => "Cancel an active or suspended occurrence",
             InputType::ReplaceBinding => "Give a role to another entity",
             InputType::InstantiateGraph => "Start a graph instance, with the context its context roles read",
+            InputType::IngestExternalEvent => "Ingest an external event through the gateway in durable gateway sequence",
         }
     }
 
@@ -143,6 +148,17 @@ impl InputType {
             InputType::CancelOccurrence => vec![instance(), field("occurrence_id", "string", true), field("reason", "string", false)],
             InputType::ReplaceBinding => vec![instance(), field("role_id", "string", true), field("entity_id", "entity", true), field("cause", "string", false)],
             InputType::InstantiateGraph => vec![field("graph_id", "string", true), field("context", "map", false)],
+            InputType::IngestExternalEvent => vec![
+                field("event_type", "string", true),
+                field("event_id", "string", false),
+                field("source", "string", false),
+                field("world_id", "string", false),
+                field("actor_id", "string", false),
+                field("subject_ids", "list", false),
+                field("payload", "any", false),
+                field("visibility", "string", false),
+                field("tick", "int", false),
+            ],
         }
     }
 }
@@ -188,6 +204,8 @@ pub enum JournalEventType {
     RoleHoldReleased,
     HoldResult,
     CycleDetected,
+    /// Records the §19.2 frontier merge order (world events in provider sequence, then host inputs in gateway sequence, then deadlines).
+    EpochMerged,
     EpochResumed,
     EpochRestarted,
     /// A configured runtime limit was reached (spec 28); the payload names the limit.
@@ -197,7 +215,7 @@ pub enum JournalEventType {
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 37] = [
+    pub const ALL: [JournalEventType; 38] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphSuspended,
         JournalEventType::GraphResumed,
@@ -231,6 +249,7 @@ impl JournalEventType {
         JournalEventType::RoleHoldReleased,
         JournalEventType::HoldResult,
         JournalEventType::CycleDetected,
+        JournalEventType::EpochMerged,
         JournalEventType::EpochResumed,
         JournalEventType::EpochRestarted,
         JournalEventType::LimitReached,
@@ -272,6 +291,7 @@ impl JournalEventType {
             JournalEventType::RoleHoldReleased => "role.hold_released",
             JournalEventType::HoldResult => "hold.result",
             JournalEventType::CycleDetected => "diagnostic.cycle_detected",
+            JournalEventType::EpochMerged => "epoch.merged",
             JournalEventType::EpochResumed => "epoch.resumed",
             JournalEventType::EpochRestarted => "epoch.restarted",
             JournalEventType::LimitReached => "diagnostic.limit_reached",
@@ -318,6 +338,7 @@ impl JournalEventType {
             JournalEventType::RoleHoldReleased => "The world was asked to release a role's hold",
             JournalEventType::HoldResult => "The world answered a request about a role's hold",
             JournalEventType::CycleDetected => "A reaction chain repeated a state within one tick and was stopped",
+            JournalEventType::EpochMerged => "At one frontier, world events (provider sequence) were merged with host inputs (gateway sequence) before deadline evaluation",
             JournalEventType::EpochResumed => "An epoch resumed the work an earlier epoch's limit left, at the same frontier",
             JournalEventType::EpochRestarted => "The work an earlier epoch's limit left was restarted at a newer frontier",
             JournalEventType::LimitReached => "A configured runtime limit was reached and work was left for a later epoch",
@@ -358,6 +379,12 @@ impl JournalEventType {
             JournalEventType::RoleHoldRequested | JournalEventType::RoleHoldReleased => vec![text("role"), carried("entity", "entity"), text("hold")],
             JournalEventType::HoldResult => vec![text("request_id"), text("status")],
             JournalEventType::CycleDetected => vec![text("reason")],
+            JournalEventType::EpochMerged => vec![
+                text("merge_rule"),
+                carried("world_event_sequences", "list"),
+                carried("gateway_input_sequences", "list"),
+                carried("deadlines_after_inputs", "bool"),
+            ],
             JournalEventType::EpochResumed => vec![text("token")],
             JournalEventType::EpochRestarted => vec![
                 text("token"),
