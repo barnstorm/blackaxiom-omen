@@ -3,6 +3,7 @@
 //! coordinated checkpoints, and invariant verification (spec 11-28, 30.1).
 
 use crate::decision::{reason, source, DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
+use crate::logic::CondExpr;
 use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBool};
 use crate::provider::WorldView;
 use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
@@ -77,6 +78,8 @@ pub struct DomainConfig {
     pub domain_id: String,
     pub world_id: String,
     pub seed: u64,
+    /// Runs in an observation-only deployment profile. World-changing requests and host tasks are not dispatched.
+    pub observational_profile: bool,
     pub max_binding_search: usize,
     pub max_zero_time_cycles: usize,
     pub max_occurrences_per_epoch: usize,
@@ -324,6 +327,7 @@ impl DomainConfig {
             domain_id: domain_id.into(),
             world_id: world_id.into(),
             seed,
+            observational_profile: false,
             max_binding_search: 256,
             max_zero_time_cycles: 16,
             max_occurrences_per_epoch: 64,
@@ -801,6 +805,17 @@ impl Clone for OmenDomain {
 }
 
 impl OmenDomain {
+    fn constraint_pairs_conflict(left: &CondExpr, right: &CondExpr) -> bool {
+        match (left, right) {
+            (CondExpr::Not(a), b) => a.as_ref() == b,
+            (a, CondExpr::Not(b)) => a == b.as_ref(),
+            (CondExpr::All(a), CondExpr::All(b)) => {
+                a.iter().any(|left_item| b.iter().any(|right_item| Self::constraint_pairs_conflict(left_item, right_item)))
+            }
+            _ => false,
+        }
+    }
+
     /// Static content pack validation (spec 25.1, AT-01, AT-02, AT-35), with the default rules for the severity of
     /// the non-fatal diagnostics.
     pub fn validate_content(pack: &ContentPack) -> ValidationReport {
@@ -937,7 +952,7 @@ impl OmenDomain {
                     message: "graph id must be qualified".into(),
                 });
             }
-            if matches!(g.default_policy, ControlPolicy::Directed | ControlPolicy::Scripted) {
+            if g.default_policy == ControlPolicy::Directed {
                 diagnostics.push(ValidationDiagnostic {
                     definition_id: gid.clone(),
                     severity: "error".into(),
@@ -955,7 +970,7 @@ impl OmenDomain {
                         message: format!("node {nid} declares arc_id {:?}, which is not in graph {gid}'s arcs", node.arc_id),
                     });
                 }
-                if matches!(node.policy, ControlPolicy::Directed | ControlPolicy::Scripted) {
+                if node.policy == ControlPolicy::Directed {
                     diagnostics.push(ValidationDiagnostic {
                         definition_id: nid.clone(),
                         severity: "error".into(),
@@ -1053,6 +1068,58 @@ impl OmenDomain {
                         severity: "error".into(),
                         code: "STATIC_CONTRADICTION".into(),
                         message: format!("node {nid} has statically contradictory eligibility condition"),
+                    });
+                }
+                for effect in node.start_effects.iter().chain(
+                    node.outcomes.iter().flat_map(|o| o.effects.iter())
+                ) {
+                    let mismatch = match node.kind {
+                        crate::schema::NodeKind::Observe => matches!(effect,
+                            NarrativeEffect::RequestWorldAction { .. }
+                                | NarrativeEffect::RequestHostTask { .. }
+                                | NarrativeEffect::RequestDisclosure { .. }
+                                | NarrativeEffect::RequestDisclosureDetailed { .. }),
+                        crate::schema::NodeKind::Narrative => matches!(effect,
+                            NarrativeEffect::RequestWorldAction { .. }
+                                | NarrativeEffect::RequestHostTask { .. }
+                                | NarrativeEffect::RequestDisclosure { .. }
+                                | NarrativeEffect::RequestDisclosureDetailed { .. }),
+                        crate::schema::NodeKind::WorldAction => matches!(effect,
+                            NarrativeEffect::RequestHostTask { .. }
+                                | NarrativeEffect::RequestDisclosure { .. }
+                                | NarrativeEffect::RequestDisclosureDetailed { .. }),
+                        crate::schema::NodeKind::HostTask => false,
+                        crate::schema::NodeKind::Disclose => matches!(effect,
+                            NarrativeEffect::RequestWorldAction { .. }
+                                | NarrativeEffect::RequestHostTask { .. }),
+                    };
+                    if mismatch {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: nid.clone(),
+                            severity: "error".into(),
+                            code: "POLICY_VIOLATION".into(),
+                            message: format!("node {nid} of kind {} cannot carry this external effect", node.kind.as_str()),
+                        });
+                    }
+                }
+                if let Some(policy) = node.late_result_policy.as_ref().or(g.late_result_policy.as_ref()) {
+                    if matches!(policy, LateResultPolicy::Compensate { .. }) &&
+                        matches!(node.kind, crate::schema::NodeKind::Observe | crate::schema::NodeKind::Narrative)
+                    {
+                        diagnostics.push(ValidationDiagnostic {
+                            definition_id: nid.clone(),
+                            severity: "error".into(),
+                            code: "POLICY_VIOLATION".into(),
+                            message: format!("node {nid} of kind {} cannot compensate a late result", node.kind.as_str()),
+                        });
+                    }
+                }
+                if node.policy == ControlPolicy::Scripted && node.alternate_disposition.is_none() {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: nid.clone(),
+                        severity: "error".into(),
+                        code: "INVALID_SCHEMA".into(),
+                        message: format!("scripted node {nid} requires alternate_disposition"),
                     });
                 }
                 // Check observational policy isolation (spec 13, AT-48): neither start_effects, outcome.effects, nor
@@ -1412,6 +1479,28 @@ impl OmenDomain {
                 }
                 Self::validate_cond_refs(g, &c.id, &c.condition, &mut diagnostics);
             }
+            for (i, left) in g.constraints.iter().enumerate() {
+                if !left.hard {
+                    continue;
+                }
+                for right in g.constraints.iter().skip(i + 1) {
+                    if !right.hard
+                        || left.evaluation_phase != right.evaluation_phase
+                        || !Self::constraint_pairs_conflict(&left.condition, &right.condition)
+                    {
+                        continue;
+                    }
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: left.id.clone(),
+                        severity: "error".into(),
+                        code: "CONSTRAINT_CONFLICT".into(),
+                        message: format!(
+                            "constraints {} and {} are contradictory hard constraints",
+                            left.id, right.id
+                        ),
+                    });
+                }
+            }
             for og in &g.outcome_groups {
                 if og.min_count > og.max_count {
                     diagnostics.push(ValidationDiagnostic {
@@ -1598,6 +1687,7 @@ impl OmenDomain {
 
     pub fn create_domain(cfg: DomainConfig, content: ContentPack, world_caps: &BTreeSet<String>) -> Result<Self> {
         cfg.score.check()?;
+        let observational_profile = cfg.observational_profile;
         let mut budget_ids = BTreeSet::new();
         for b in &cfg.budgets {
             let unknown_graph = matches!(&b.scope, BudgetScope::Graph(g) if !content.graphs.contains_key(g));
@@ -1653,7 +1743,7 @@ impl OmenDomain {
             continuation: None,
             next_id: 1,
             next_event_seq: 1,
-            analysis_mode: false,
+            analysis_mode: observational_profile,
             execution_epoch,
             expired: ExpiredDetail::default(),
             decision_point: None,
@@ -2964,6 +3054,23 @@ impl OmenDomain {
         let mut fallback_world = crate::provider::ReferenceNarrativeWorld::new(&self.cfg.world_id);
         fallback_world.tick = self.tick;
         let eval_world: &dyn WorldView = world.unwrap_or(&fallback_world);
+        let outcome_constraint = {
+            let inst_ref = &self.instances[inst_id];
+            let graph = &self.content.graphs[&inst_ref.graph_id];
+            graph.constraints.iter().find(|c| {
+                c.evaluation_phase == crate::schema::ConstraintPhase::Outcome
+                    && c.hard
+                    && c.is_active_at(self.tick)
+                    && c.applies_to(Some(node_id.as_str()), Some(node.arc_id.as_str()))
+                    && evaluate_cond(&c.condition, eval_world, inst_ref, &bindings, Some(req_status)).value == TriBool::True
+            }).cloned()
+        };
+        if let Some(c) = outcome_constraint {
+            let occ = self.instances.get_mut(inst_id).unwrap().occurrences.get_mut(occ_id).unwrap();
+            occ.transition(OccurrenceStatus::Suspended)?;
+            occ.suspension_tokens.insert(c.reason_code.clone());
+            return Ok(());
+        }
         // Match outcomes against request_status and frontier (AT-19: detect ambiguous matching outcomes without declared order)
         let inst_ref = &self.instances[inst_id];
         let mut matched: Vec<&crate::schema::OutcomeDef> = node
@@ -4089,8 +4196,10 @@ impl OmenDomain {
             let mut waiting: Vec<(String, String, bool)> = Vec::new();
             let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>, ScoreTerms)> = Vec::new();
             for (iid, stale_nodes) in &plan {
-                let inst = &self.instances[iid];
-                let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
+                let inst = self.instances[iid].clone();
+                let Some(graph) = self.content.graphs.get(&inst.graph_id).cloned() else { continue };
+                let instances_snapshot = self.instances.clone();
+                let reservations_snapshot = self.reservations.clone();
                 let nodes: Vec<(&String, &NodeDef)> = match stale_nodes {
                     None => graph.nodes.iter().collect(),
                     Some(ids) => ids.iter().filter_map(|nid| graph.nodes.get_key_value(nid)).collect(),
@@ -4100,8 +4209,46 @@ impl OmenDomain {
                     // A dynamic role is a choice: put to the decision point when the domain has one, else taken in
                     // fixed order (spec 11; rule 3; D5).
                     let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
-                    match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, &self.instances, point, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
+                    match Self::evaluate_node(&self.cfg, self.tick, &reservations_snapshot, &instances_snapshot, point, world, &graph, &inst, node, &mut self.last_epoch_work.predicates_evaluated) {
                         NodeVerdict::Candidate { terms, bindings, roles, keys } => {
+                            let domain_refusal = self.content.graphs.values()
+                                .flat_map(|dg| dg.constraints.iter())
+                                .find(|c| c.scope == crate::schema::ConstraintScope::Domain
+                                    && c.evaluation_phase == crate::schema::ConstraintPhase::Candidate
+                                    && c.hard
+                                    && c.is_active_at(self.tick)
+                                    && c.applies_to(Some(nid.as_str()), Some(node.arc_id.as_str()))
+                                    && evaluate_cond(&c.condition, world, &inst, &bindings, None).value == TriBool::True)
+                                .map(|c| c.reason_code.clone());
+                            if let Some(reason) = domain_refusal {
+                                self.event_index.set_reason(iid, nid, reason);
+                                waiting.push((iid.clone(), nid.clone(), false));
+                                continue;
+                            }
+                            for c in &graph.constraints {
+                                if c.severity == crate::schema::ConstraintSeverity::Informational
+                                    && c.evaluation_phase == crate::schema::ConstraintPhase::Candidate
+                                    && c.is_active_at(self.tick)
+                                    && c.applies_to(Some(nid.as_str()), Some(node.arc_id.as_str()))
+                                    && evaluate_cond(&c.condition, world, &inst, &bindings, None).value == TriBool::True
+                                {
+                                    self.emit_event(
+                                        JournalEventType::ConstraintDiagnostic,
+                                        iid,
+                                        Some(nid),
+                                        None,
+                                        Value::map([
+                                            ("constraint_id", c.id.as_str().into()),
+                                            ("phase", "candidate".into()),
+                                            ("scope", c.scope.as_str().into()),
+                                            ("reason_code", c.reason_code.as_str().into()),
+                                            ("target", nid.as_str().into()),
+                                        ]),
+                                        vec![],
+                                        PUBLIC_POLICY,
+                                    );
+                                }
+                            }
                             self.event_index.clear_reason(iid, nid);
                             candidates.push((terms.score(), iid.clone(), nid.clone(), bindings, keys, roles, terms));
                             waiting.push((iid.clone(), nid.clone(), true));
@@ -4113,6 +4260,99 @@ impl OmenDomain {
                             waiting.push((iid.clone(), nid.clone(), true));
                         }
                         NodeVerdict::Left(reason) => {
+                            let held_conflicts: Vec<_> = graph
+                                .constraints
+                                .iter()
+                                .filter(|c| c.hard
+                                    && c.evaluation_phase == crate::schema::ConstraintPhase::Candidate
+                                    && c.is_active_at(self.tick)
+                                    && c.applies_to(Some(nid.as_str()), Some(node.arc_id.as_str()))
+                                    && evaluate_cond(&c.condition, world, &inst, &BTreeMap::new(), None).value == TriBool::True)
+                                .collect();
+                            if held_conflicts.len() >= 2 {
+                                let already_recorded = self.journal.iter().any(|e|
+                                    e.event_type == JournalEventType::ConstraintConflict.as_str()
+                                        && e.instance_id == *iid
+                                        && e.node_id.as_deref() == Some(nid.as_str()));
+                                if !already_recorded {
+                                    self.emit_event(
+                                        JournalEventType::ConstraintConflict,
+                                        iid,
+                                        Some(nid),
+                                        None,
+                                        Value::map([
+                                            ("constraints", Value::List(held_conflicts.iter().map(|c| c.id.as_str().into()).collect())),
+                                            ("reason_codes", Value::List(held_conflicts.iter().map(|c| c.reason_code.as_str().into()).collect())),
+                                            ("phase", "candidate".into()),
+                                            ("target", nid.as_str().into()),
+                                            ("fallback", graph.constraint_fallback.as_str().into()),
+                                        ]),
+                                        vec![],
+                                        PUBLIC_POLICY,
+                                    );
+                                }
+                                if let crate::schema::MilestoneFallback::SetGate { gate_id } = &graph.constraint_fallback {
+                                    self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
+                                    let fallback_nodes = graph.nodes.values()
+                                        .filter(|n| n.eligibility == crate::logic::CondExpr::GateActive { gate_id: gate_id.clone() })
+                                        .cloned()
+                                        .collect::<Vec<NodeDef>>();
+                                    for fallback in fallback_nodes {
+                                        let inst = &self.instances[iid];
+                                        if inst.occurrences.values().any(|o| o.node_id == fallback.id) {
+                                            continue;
+                                        }
+                                        let outcome = fallback.outcomes.iter().find(|o| {
+                                            evaluate_cond(&o.when, world, inst, &BTreeMap::new(), None).value == TriBool::True
+                                        }).cloned();
+                                        if let Some(outcome) = outcome {
+                                            let occ_id = self.alloc_id("occurrence");
+                                            let repeat_key = fallback.id.clone();
+                                            self.instances.get_mut(iid).unwrap().occurrences.insert(
+                                                occ_id.clone(),
+                                                Occurrence {
+                                                    occurrence_id: occ_id.clone(),
+                                                    instance_id: iid.to_string(),
+                                                    node_id: fallback.id.clone(),
+                                                    status: OccurrenceStatus::Resolved,
+                                                    bindings: BTreeMap::new(),
+                                                    selected_tick: self.tick,
+                                                    deadline_tick: None,
+                                                    outcome_id: Some(outcome.id.clone()),
+                                                    exclusion_keys: Vec::new(),
+                                                    request_ids: Vec::new(),
+                                                    suspension_tokens: BTreeSet::new(),
+                                                    visibility_policy: fallback.visibility_policy.clone(),
+                                                    repeat_key,
+                                                },
+                                            );
+                                            let inst_mut = self.instances.get_mut(iid).unwrap();
+                                            *inst_mut.node_terminal_counts.entry(fallback.id.clone()).or_insert(0) += 1;
+                                            *inst_mut.repeat_terminal_counts.entry(fallback.id.clone()).or_insert(0) += 1;
+                                            *inst_mut.repeat_selected_counts.entry(fallback.id.clone()).or_insert(0) += 1;
+                                            self.revision += 1;
+                                            self.emit_event(
+                                                JournalEventType::NodeSelected,
+                                                iid,
+                                                Some(&fallback.id),
+                                                Some(&occ_id),
+                                                Value::map([("occurrence_id", occ_id.as_str().into())]),
+                                                vec![],
+                                                &fallback.visibility_policy,
+                                            );
+                                            self.emit_event(
+                                                JournalEventType::NodeResolved,
+                                                iid,
+                                                Some(&fallback.id),
+                                                Some(&occ_id),
+                                                Value::map([("outcome", outcome.id.as_str().into())]),
+                                                vec![],
+                                                &fallback.visibility_policy,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             self.event_index.set_reason(iid, nid, reason);
                             waiting.push((iid.clone(), nid.clone(), false));
                         }
@@ -4495,8 +4735,22 @@ impl OmenDomain {
         // clock decides; without, of every running instance.
         for iid in self.event_index.take_completions(&self.instances, indexed) {
             // Spec 13: a required outcome group nothing can resolve any more is recorded as `MILESTONE_BLOCKED`.
-            self.evaluate_milestones(&iid)?;
+            self.evaluate_milestones(&iid, world)?;
             if self.instances[&iid].status != InstanceStatus::Running {
+                continue;
+            }
+            let completion_blocked = {
+                let inst = &self.instances[&iid];
+                let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
+                graph.constraints.iter().any(|c| {
+                    c.evaluation_phase == crate::schema::ConstraintPhase::Completion
+                        && c.hard
+                        && c.is_active_at(self.tick)
+                        && c.applies_to(None, None)
+                        && evaluate_cond(&c.condition, world, inst, &BTreeMap::new(), None).value == TriBool::True
+                })
+            };
+            if completion_blocked {
                 continue;
             }
             let resolves = {
@@ -4604,7 +4858,7 @@ impl OmenDomain {
     /// maximum (they cannot be taken back) or fewer than its minimum and no member can still end with one. The block is
     /// recorded in the journal and the instance, then the group's fallback applies: nothing more, a gate set so
     /// authored fallback nodes can take over, or the instance failed.
-    fn evaluate_milestones(&mut self, iid: &str) -> Result<()> {
+    fn evaluate_milestones(&mut self, iid: &str, world: &dyn WorldView) -> Result<()> {
         let blocked: Vec<(crate::schema::OutcomeGroupDef, Option<String>, usize)> = {
             let inst = &self.instances[iid];
             let Some(graph) = self.content.graphs.get(&inst.graph_id) else { return Ok(()) };
@@ -4613,6 +4867,12 @@ impl OmenDomain {
                 let violation = self.group_counts(graph, inst, grp).into_iter().find(|(arc, n)| *n > grp.max_count || (*n < grp.min_count && !Self::group_can_still_resolve(graph, inst, grp, arc.as_deref())));
                 if let Some((arc, n)) = violation {
                     blocked.push((grp.clone(), arc, n));
+                } else if let Some(deadline) = grp.deadline_ticks {
+                    let deadline_reached = self.tick >= inst.created_tick.saturating_add(deadline);
+                    let count_below_min = self.group_counts(graph, inst, grp).iter().all(|(_, n)| *n < grp.min_count);
+                    if deadline_reached && count_below_min {
+                        blocked.push((grp.clone(), None, 0));
+                    }
                 }
             }
             blocked
@@ -4638,6 +4898,76 @@ impl OmenDomain {
                 crate::schema::MilestoneFallback::Record => {}
                 crate::schema::MilestoneFallback::SetGate { gate_id } => {
                     self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
+                    self.event_index.touch(iid);
+                    // Apply the authored fallback immediately at the boundary. It is a node with an eligibility gate,
+                    // not a second name for the missing milestone. Resolve matching lit-true outcomes now so the
+                    // completion pass can observe the same frontier as an uninterrupted run.
+                    let (_graph_id, fallback_nodes) = {
+                        let inst = &self.instances[iid];
+                        let graph_id = inst.graph_id.clone();
+                        let nodes = self.content.graphs.get(&graph_id).map(|g| g.nodes.values()
+                            .filter(|n| n.eligibility == crate::logic::CondExpr::GateActive { gate_id: gate_id.clone() })
+                            .cloned()
+                            .collect::<Vec<NodeDef>>()).unwrap_or_default();
+                        (graph_id, nodes)
+                    };
+                    for node in fallback_nodes {
+                        let inst = &self.instances[iid];
+                        if inst.occurrences.values().any(|o| o.node_id == node.id) {
+                            continue;
+                        }
+                        let outcome = node.outcomes.iter().find(|o| {
+                            evaluate_cond(&o.when, world, inst, &BTreeMap::new(), None).value == TriBool::True
+                        }).cloned();
+                        if let Some(outcome) = outcome {
+                            let occ_id = self.alloc_id("occurrence");
+                            let repeat_key = node.id.clone();
+                            self.instances.get_mut(iid).unwrap().occurrences.insert(
+                                occ_id.clone(),
+                                Occurrence {
+                                    occurrence_id: occ_id.clone(),
+                                    instance_id: iid.to_string(),
+                                    node_id: node.id.clone(),
+                                    status: OccurrenceStatus::Resolved,
+                                    bindings: BTreeMap::new(),
+                                    selected_tick: self.tick,
+                                    deadline_tick: None,
+                                    outcome_id: Some(outcome.id.clone()),
+                                    exclusion_keys: Vec::new(),
+                                    request_ids: Vec::new(),
+                                    suspension_tokens: BTreeSet::new(),
+                                    visibility_policy: node.visibility_policy.clone(),
+                                    repeat_key,
+                                },
+                            );
+                            let inst_mut = self.instances.get_mut(iid).unwrap();
+                            *inst_mut.node_terminal_counts.entry(node.id.clone()).or_insert(0) += 1;
+                            *inst_mut.repeat_terminal_counts.entry(node.id.clone()).or_insert(0) += 1;
+                            *inst_mut.repeat_selected_counts.entry(node.id.clone()).or_insert(0) += 1;
+                            self.revision += 1;
+                            self.emit_event(
+                                JournalEventType::NodeSelected,
+                                iid,
+                                Some(&node.id),
+                                Some(&occ_id),
+                                Value::map([
+                                    ("occurrence_id", occ_id.as_str().into()),
+                                    ("bindings", Value::Map(BTreeMap::new())),
+                                ]),
+                                vec![],
+                                &node.visibility_policy,
+                            );
+                            self.emit_event(
+                                JournalEventType::NodeResolved,
+                                iid,
+                                Some(&node.id),
+                                Some(&occ_id),
+                                Value::map([("outcome", outcome.id.as_str().into())]),
+                                vec![],
+                                &node.visibility_policy,
+                            );
+                        }
+                    }
                 }
                 crate::schema::MilestoneFallback::Fail => self.fail_instance(iid, &format!("MILESTONE_BLOCKED: {}", grp.id), &event),
             }
@@ -4775,12 +5105,22 @@ impl OmenDomain {
         let ev = evaluate_cond(&node.eligibility, world, inst, &bindings, None);
         *predicates += ev.leaves.len();
         if ev.value != TriBool::True {
-            return NodeVerdict::Left(format!("ELIGIBILITY_{}", ev.value.as_str().to_uppercase()));
+            if graph.effective_policy(node) == ControlPolicy::Scripted
+                && matches!(node.alternate_disposition, Some(crate::schema::ScriptedAlternate::Outcome { .. }))
+            {
+                // Scripted nodes may take their authored alternate outcome when their external prerequisite is unsatisfied.
+            } else {
+                return NodeVerdict::Left(format!("ELIGIBILITY_{}", ev.value.as_str().to_uppercase()));
+            }
         }
         // Evaluate hard & soft constraints (AT-14)
         let mut soft_pen = 0i64;
         for c in &graph.constraints {
-            if c.target_node.as_deref().map_or(false, |tn| tn != nid.as_str()) {
+            if c.evaluation_phase == crate::schema::ConstraintPhase::Outcome
+                || c.evaluation_phase == crate::schema::ConstraintPhase::Completion
+                || !c.is_active_at(tick)
+                || !c.applies_to(Some(nid.as_str()), Some(node.arc_id.as_str()))
+            {
                 continue;
             }
             let held = evaluate_cond(&c.condition, world, inst, &bindings, None);
@@ -4788,8 +5128,9 @@ impl OmenDomain {
             if held.value == TriBool::True {
                 if c.hard {
                     return NodeVerdict::Left(c.reason_code.clone());
+                } else if c.severity == crate::schema::ConstraintSeverity::Soft {
+                    soft_pen = soft_pen.saturating_add(c.soft_penalty);
                 }
-                soft_pen = soft_pen.saturating_add(c.soft_penalty);
             }
         }
         // Check shared exclusion keys (AT-09)
@@ -4839,6 +5180,53 @@ impl OmenDomain {
         world: &dyn WorldView,
         bindings: &BTreeMap<String, Vec<String>>,
     ) -> Result<()> {
+        let outcome_constraint = {
+            let inst = &self.instances[iid];
+            let graph = &self.content.graphs[&inst.graph_id];
+            graph.constraints.iter().find(|c| {
+                c.evaluation_phase == crate::schema::ConstraintPhase::Outcome
+                    && c.hard
+                    && c.is_active_at(self.tick)
+                    && c.applies_to(Some(nid), Some(node.arc_id.as_str()))
+                    && evaluate_cond(&c.condition, world, inst, bindings, None).value == TriBool::True
+            }).cloned()
+        };
+        if let Some(c) = outcome_constraint {
+            let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap();
+            occ.transition(OccurrenceStatus::Suspended)?;
+            occ.suspension_tokens.insert(c.reason_code);
+            return Ok(());
+        }
+        if node.policy == ControlPolicy::Scripted
+            && evaluate_cond(&node.eligibility, world, &self.instances[iid], bindings, None).value != TriBool::True
+        {
+            if let Some(crate::schema::ScriptedAlternate::Outcome { outcome }) = node.alternate_disposition.as_ref() {
+                if let Some(out) = node.outcomes.iter().find(|o| o.id == *outcome) {
+                    let excl_keys = {
+                        let inst = self.instances.get_mut(iid).unwrap();
+                        let occ = inst.occurrences.get_mut(occ_id).unwrap();
+                        occ.transition(OccurrenceStatus::Resolved)?;
+                        occ.outcome_id = Some(out.id.clone());
+                        *inst.node_terminal_counts.entry(nid.to_string()).or_insert(0) += 1;
+                        *inst.repeat_terminal_counts.entry(occ.repeat_key.clone()).or_insert(0) += 1;
+                        occ.exclusion_keys.clone()
+                    };
+                    for k in excl_keys {
+                        if self.reservations.get(&k).map(String::as_str) == Some(occ_id) {
+                            self.reservations.remove(&k);
+                        }
+                    }
+                    self.apply_effects(iid, occ_id, nid, &out.effects, bindings)?;
+                    let resolved = self.emit_event(JournalEventType::NodeResolved, iid, Some(nid), Some(occ_id), Value::map([
+                        ("outcome", out.id.as_str().into()),
+                        ("alternate_disposition", true.into()),
+                    ]), vec![], &node.visibility_policy);
+                    self.process_effect_edges(iid, occ_id, &resolved)?;
+                    self.emit_event(JournalEventType::ScriptedAlternate, iid, Some(nid), Some(occ_id), Value::map([("disposition", "outcome".into()), ("outcome", out.id.as_str().into())]), vec![], &node.visibility_policy);
+                    return Ok(());
+                }
+            }
+        }
         let mut matched: Vec<&crate::schema::OutcomeDef> = node
             .outcomes
             .iter()
@@ -5068,6 +5456,19 @@ impl OmenDomain {
                 NarrativeEffect::RequestWorldAction { action_type, actor_role, parameters } => {
                     // AT-38: Analysis mode never dispatches live external requests.
                     if self.analysis_mode {
+                        self.emit_event(
+                            JournalEventType::PolicyBlocked,
+                            iid,
+                            Some(nid),
+                            Some(occ_id),
+                            Value::map([
+                                ("reason", "OBSERVATIONAL_PROFILE".into()),
+                                ("policy", "observational".into()),
+                                ("action_type", action_type.as_str().into()),
+                            ]),
+                            vec![],
+                            PUBLIC_POLICY,
+                        );
                         continue;
                     }
                     let req_id = self.alloc_id("request");

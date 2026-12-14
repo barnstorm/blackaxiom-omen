@@ -441,15 +441,6 @@ fn pending_requests_carry_spec_16_binding_references_schema_version_and_expected
             actor_role: Some("example:witness".into()),
             parameters: Value::map([("under_oath", true.into())]),
         },
-        NarrativeEffect::RequestHostTask {
-            task_type: "example:prompt".into(),
-            parameters: Value::map([("line", s("state your name"))]),
-        },
-        NarrativeEffect::RequestDisclosure {
-            audience_id: "audience:court".into(),
-            content_ref: "example:brief".into(),
-            parameters: Value::map([("sealed", false.into())]),
-        },
     ];
     act.outcomes = vec![OutcomeDef { id: "done".into(), when: CondExpr::RequestResultIs { expected: "completed".into() }, order: Some(1), effects: vec![] }];
     g.add_node(act);
@@ -486,7 +477,7 @@ fn pending_requests_carry_spec_16_binding_references_schema_version_and_expected
     nexus::conformance::check_pending_requests(&dom).expect("pending requests conform to NEXUS PendingRequest");
 
     let pending = NarrativeRunner::pending_requests(&dom);
-    assert_eq!(pending.len(), 5, "3 world + 1 host + 1 disclosure: {pending:?}");
+    assert_eq!(pending.len(), 3, "3 world requests: {pending:?}");
     let by_action = |action: &str| pending.iter().find(|r| r.get("action_type").and_then(Value::as_str) == Some(action)).unwrap_or_else(|| panic!("{action} missing from {pending:?}"));
 
     let venue_ref = Value::map([
@@ -543,16 +534,6 @@ fn pending_requests_carry_spec_16_binding_references_schema_version_and_expected
     assert_eq!(record.get("schema_version"), Some(&Value::Int(1)));
     assert_eq!(record.get("expected_provider_revision"), Some(&s("r1")));
     assert_eq!(record.get("binding_references"), Some(&Value::List(vec![])), "a node with no roles has an empty binding_references list");
-
-    let host_task = by_action("example:prompt");
-    assert_eq!(host_task.get("schema_version"), Some(&Value::Int(1)));
-    assert_eq!(host_task.get("expected_provider_revision"), Some(&Value::Null), "provider revision is not applicable to host tasks");
-    assert_eq!(host_task.get("binding_references"), Some(&both_refs));
-
-    let disclose = by_action("core:disclose");
-    assert_eq!(disclose.get("schema_version"), Some(&Value::Int(1)));
-    assert_eq!(disclose.get("expected_provider_revision"), Some(&Value::Null), "provider revision is not applicable to disclosures");
-    assert_eq!(disclose.get("binding_references"), Some(&both_refs));
 
     // Advance world to revision "r2" and fail testify attempt 1 -> retry creates attempt 2 carrying "r2".
     comp.step_tick(&mut world, None, Some(&mut dom), &obs, 2, 100).unwrap();

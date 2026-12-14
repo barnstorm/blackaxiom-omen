@@ -293,10 +293,10 @@ fn a_world_condition_in_a_constraint_or_in_the_completion_is_read_again_with_no_
     // One graph with a hard constraint on one node and a completion the world and the clock decide; another with a
     // hard constraint on the whole graph. Apart, so that neither makes the other's nodes be read again.
     let mut curfew = graph("example:curfew", acts());
-    curfew.add_constraint(ConstraintDef { id: "example:curfew".into(), target_node: Some("example:walk".into()), condition: fact("example:curfew"), hard: true, soft_penalty: 0, reason_code: "CURFEW".into() });
+    curfew.add_constraint(ConstraintDef { id: "example:curfew".into(), target_node: Some("example:walk".into()), condition: fact("example:curfew"), hard: true, soft_penalty: 0, reason_code: "CURFEW".into(), ..ConstraintDef::default() });
     curfew.completion_condition = CondExpr::All(vec![fact("example:over"), CondExpr::TickAtLeast(7)]);
     let mut siege = graph("example:siege", acts());
-    siege.add_constraint(ConstraintDef { id: "example:siege".into(), target_node: None, condition: fact("example:siege"), hard: true, soft_penalty: 0, reason_code: "SIEGE".into() });
+    siege.add_constraint(ConstraintDef { id: "example:siege".into(), target_node: None, condition: fact("example:siege"), hard: true, soft_penalty: 0, reason_code: "SIEGE".into(), ..ConstraintDef::default() });
     let mut p = Pair::new(vec![curfew, siege]);
     p.world.set_fact("example:curfew", Value::Bool(true));
     p.world.set_fact("example:siege", Value::Bool(true));
@@ -323,8 +323,8 @@ fn a_world_condition_in_a_constraint_or_in_the_completion_is_read_again_with_no_
 fn an_event_reaches_the_constraints_and_the_completion_that_name_it() {
     let not_before = |event_type: &str| CondExpr::Not(Box::new(occurred(event_type)));
     let mut g = graph("example:g", vec![node("example:walk", NodeKind::Observe, CondExpr::Lit(TriBool::True)), node("example:talk", NodeKind::Observe, CondExpr::Lit(TriBool::True))]);
-    g.add_constraint(ConstraintDef { id: "example:until_dawn".into(), target_node: None, condition: not_before("example:dawn"), hard: true, soft_penalty: 0, reason_code: "NIGHT".into() });
-    g.add_constraint(ConstraintDef { id: "example:until_clear".into(), target_node: Some("example:walk".into()), condition: not_before("example:all_clear"), hard: true, soft_penalty: 0, reason_code: "NOT_CLEAR".into() });
+    g.add_constraint(ConstraintDef { id: "example:until_dawn".into(), target_node: None, condition: not_before("example:dawn"), hard: true, soft_penalty: 0, reason_code: "NIGHT".into(), ..ConstraintDef::default() });
+    g.add_constraint(ConstraintDef { id: "example:until_clear".into(), target_node: Some("example:walk".into()), condition: not_before("example:all_clear"), hard: true, soft_penalty: 0, reason_code: "NOT_CLEAR".into(), ..ConstraintDef::default() });
     g.completion_condition = CondExpr::EventMatched { event_type: "example:curtain".into(), scope: EventScope::Instance, role_id: None, payload_equals: BTreeMap::new(), consume: None };
     let mut p = Pair::new(vec![g]);
     let (a, b) = (p.start("example:g", "person:a"), p.start("example:g", "person:b"));

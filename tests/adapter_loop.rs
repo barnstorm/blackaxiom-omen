@@ -81,7 +81,7 @@ fn at43_a_queued_command_and_its_correlated_final_result_follow_the_adapter_loop
     assert_eq!(o.status, OccurrenceStatus::Active);
     assert_eq!(o.outcome_id, None);
     let request = &dom.outbox[&o.request_ids[0]];
-    assert_eq!(request.status, RequestStatus::Pending, "queued at the world, not finished");
+    assert_eq!(request.status, RequestStatus::Dispatched, "queued at the world, not finished");
     assert_eq!(world.submissions, 1);
     assert_eq!(world.taken.values().map(|(_, a)| a.as_str()).collect::<Vec<_>>(), vec!["t:fetch_water"]);
 

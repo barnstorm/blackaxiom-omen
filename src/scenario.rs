@@ -193,6 +193,7 @@ pub fn inquiry_pack() -> ContentPack {
             ("example:review_deadline".into(), "impossible".into()),
         ],
         resolution_scope: crate::schema::ResolutionScope::Instance,
+        deadline_ticks: None,
         fallback: crate::schema::MilestoneFallback::Record,
     });
 
