@@ -16,10 +16,10 @@ use std::collections::BTreeMap;
 
 pub fn inquiry_pack() -> ContentPack {
     let mut pack = ContentPack::new("example:inquiry_pack", "1.0.0");
-    pack.required_capabilities.insert("state.query".into());
-    pack.required_capabilities.insert("history.read".into());
-    pack.required_capabilities.insert("action.submit".into());
-    pack.required_capabilities.insert("presentation.disclose".into());
+    pack.required_capabilities.insert(nexus::cap::STATE_QUERY.into());
+    pack.required_capabilities.insert(nexus::cap::HISTORY_READ.into());
+    pack.required_capabilities.insert(nexus::cap::ACTION_SUBMIT.into());
+    pack.required_capabilities.insert(nexus::cap::PRESENTATION_DISCLOSE.into());
 
     let mut g = GraphDef::new("example:inquiry", 1);
     g.arcs = vec!["example:investigation".into()];
@@ -77,8 +77,11 @@ pub fn inquiry_pack() -> ContentPack {
         target_node: "example:identify_witness".into(),
         source_outcome: Some("opened".into()),
         kind: EdgeKind::Requires,
+        instance_scope: crate::schema::EdgeScope::Instance,
+        correlation: None,
         token: None,
         urgency_delta: 0,
+        obligation_status: None,
     });
 
     // 3. reveal_report (WorldAction)
@@ -120,8 +123,11 @@ pub fn inquiry_pack() -> ContentPack {
         target_node: "example:reveal_report".into(),
         source_outcome: Some("identified".into()),
         kind: EdgeKind::Requires,
+        instance_scope: crate::schema::EdgeScope::Instance,
+        correlation: None,
         token: None,
         urgency_delta: 0,
+        obligation_status: None,
     });
 
     // 4. publish_findings (Disclose — gated on audience acknowledgment, AT-30)
@@ -186,6 +192,9 @@ pub fn inquiry_pack() -> ContentPack {
             ("example:close_inquiry".into(), "explained".into()),
             ("example:review_deadline".into(), "impossible".into()),
         ],
+        resolution_scope: crate::schema::ResolutionScope::Instance,
+        deadline_ticks: None,
+        fallback: crate::schema::MilestoneFallback::Record,
     });
 
     pack.add_graph(g);
