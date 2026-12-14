@@ -850,4 +850,34 @@ fn at48_an_observational_node_issues_no_world_changing_request() {
     assert_eq!(occs(&dom, &inst, "t:watch")[0].outcome_id.as_deref(), Some("seen"));
     assert!(dom.outbox.is_empty());
     assert!(dom.read_pending_requests(None).is_empty());
+
+    // Spec 13, 21.2 (tw 496): an outcome-effect world request on an observational node is refused at validation.
+    let bad_outcome = pack_of(
+        r#"{"nodes": [{"id": "t:obs_out", "kind": "world_action", "policy": "observational",
+            "outcomes": [{"id": "done", "when": {"op": "lit", "value": "true"},
+                          "effects": [{"type": "request_world_action", "action": "t:act"}]}]}],
+           "completion_condition": {"op": "lit", "value": "false"}}"#,
+    );
+    let rep_out = OmenDomain::validate_content(&bad_outcome);
+    assert!(!rep_out.valid && rep_out.diagnostics.iter().any(|d| d.definition_id == "t:obs_out" && d.code == "POLICY_VIOLATION"), "{:?}", rep_out.diagnostics);
+
+    // Spec 21.2 (tw 496): a domain running in observational_profile issues NO world-changing requests at runtime
+    // even for a valid Rust-built Hybrid pack with a world_action node (and records policy.blocked).
+    let mut g = omen::GraphDef::new("t:obs_prof", 1);
+    let mut act = omen::NodeDef::new("t:act_node", "main", omen::NodeKind::WorldAction);
+    act.policy = omen::ControlPolicy::Hybrid;
+    act.start_effects.push(omen::NarrativeEffect::RequestWorldAction { action_type: "t:mutate".into(), actor_role: None, parameters: Value::map([]) });
+    act.outcomes.push(omen::OutcomeDef { id: "ok".into(), when: omen::CondExpr::Lit(omen::TriBool::True), order: Some(1), effects: vec![] });
+    g.add_node(act);
+    g.completion_condition = omen::CondExpr::Lit(omen::TriBool::False);
+    let mut p_rust = omen::ContentPack::new("t:rust_obs", "1");
+    p_rust.add_graph(g);
+    let mut cfg = DomainConfig::new("d:obs", "w", 1);
+    cfg.observational_profile = true;
+    let mut dom_obs = OmenDomain::create_domain(cfg, p_rust, &w.capabilities()).unwrap();
+    dom_obs.instantiate_graph("t:obs_prof", BTreeMap::new(), "cmd:1").unwrap();
+    dom_obs.process_epoch(&w, 10).unwrap();
+    assert!(dom_obs.outbox.is_empty(), "observational profile must issue ZERO world requests at run time: {:?}", dom_obs.outbox);
+    assert!(dom_obs.journal.iter().any(|e| e.event_type == "policy.blocked"), "runtime policy block must be journaled");
+    dom_obs.check_invariants().unwrap();
 }

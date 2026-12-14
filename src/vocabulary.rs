@@ -213,10 +213,18 @@ pub enum JournalEventType {
     LimitReached,
     /// Retained journal events were compacted (spec 23, 28); written where the events were.
     JournalCompacted,
+    /// Runtime control policy or node kind blocked an external request (spec 8.1, 13, 21.2).
+    PolicyBlocked,
+    /// An informational constraint held and emitted a diagnostic without blocking (spec 14).
+    ConstraintDiagnostic,
+    /// Two or more hard constraints conflicted on an operation (spec 14).
+    ConstraintConflict,
+    /// A scripted node took its authored alternate disposition when an external prerequisite was unsatisfied (spec 13).
+    ScriptedAlternate,
 }
 
 impl JournalEventType {
-    pub const ALL: [JournalEventType; 38] = [
+    pub const ALL: [JournalEventType; 42] = [
         JournalEventType::GraphInstantiated,
         JournalEventType::GraphSuspended,
         JournalEventType::GraphResumed,
@@ -255,6 +263,10 @@ impl JournalEventType {
         JournalEventType::EpochRestarted,
         JournalEventType::LimitReached,
         JournalEventType::JournalCompacted,
+        JournalEventType::PolicyBlocked,
+        JournalEventType::ConstraintDiagnostic,
+        JournalEventType::ConstraintConflict,
+        JournalEventType::ScriptedAlternate,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -297,6 +309,10 @@ impl JournalEventType {
             JournalEventType::EpochRestarted => "epoch.restarted",
             JournalEventType::LimitReached => "diagnostic.limit_reached",
             JournalEventType::JournalCompacted => "diagnostic.journal_compacted",
+            JournalEventType::PolicyBlocked => "policy.blocked",
+            JournalEventType::ConstraintDiagnostic => "constraint.diagnostic",
+            JournalEventType::ConstraintConflict => "constraint.conflict",
+            JournalEventType::ScriptedAlternate => "scripted.alternate",
         }
     }
 
@@ -344,6 +360,10 @@ impl JournalEventType {
             JournalEventType::EpochRestarted => "The work an earlier epoch's limit left was restarted at a newer frontier",
             JournalEventType::LimitReached => "A configured runtime limit was reached and work was left for a later epoch",
             JournalEventType::JournalCompacted => "Retained journal events before this point were compacted into a summary",
+            JournalEventType::PolicyBlocked => "An external request was blocked by control policy, observational profile, or node kind",
+            JournalEventType::ConstraintDiagnostic => "An informational constraint held and recorded a diagnostic without blocking",
+            JournalEventType::ConstraintConflict => "Conflicting hard constraints rejected an operation and applied the configured fallback",
+            JournalEventType::ScriptedAlternate => "A scripted node applied its authored alternate disposition for an unsatisfied prerequisite",
         }
     }
 
@@ -399,6 +419,10 @@ impl JournalEventType {
             ],
             JournalEventType::LimitReached => vec![text("limit"), carried("count", "int"), carried("maximum", "int")],
             JournalEventType::JournalCompacted => vec![carried("events_compacted", "int"), carried("through_sequence", "int")],
+            JournalEventType::PolicyBlocked => vec![text("reason"), text("policy"), text("action_type")],
+            JournalEventType::ConstraintDiagnostic => vec![text("constraint_id"), text("phase"), text("scope"), text("reason_code"), text("target")],
+            JournalEventType::ConstraintConflict => vec![carried("constraints", "list"), carried("reason_codes", "list"), text("phase"), text("target"), text("fallback")],
+            JournalEventType::ScriptedAlternate => vec![text("disposition"), text("reason")],
         }
     }
 }

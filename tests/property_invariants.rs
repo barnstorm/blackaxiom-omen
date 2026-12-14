@@ -206,6 +206,7 @@ fn generate_valid_graph(rng: &mut Rng, graph_idx: usize) -> GraphDef {
             hard: rng.chance(1, 2),
             soft_penalty: 5,
             reason_code: "PROP_BLOCK".into(),
+            ..ConstraintDef::default()
         });
     }
 

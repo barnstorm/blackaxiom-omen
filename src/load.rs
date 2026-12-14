@@ -6,9 +6,9 @@
 
 use crate::logic::{CondExpr, EventScope, TriBool};
 use crate::schema::{
-    AssertionKind, BindingCorrelation, BindingScope, ConstraintDef, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, EscalationStep, FailurePolicy,
+    AssertionKind, BindingCorrelation, BindingScope, ConstraintDef, ConstraintPhase, ConstraintScope, ConstraintSeverity, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, EscalationStep, FailurePolicy,
     GraphDef, GraphTrigger, InvalidationRule, LateResultPolicy, NarrativeEffect, NodeDef, NodeKind, ObligationDef, ObligationResolutionCondition,
-    MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, ResolutionScope, RoleDef, RoleMode, SuspensionPolicy,
+    MilestoneFallback, OutcomeDef, OutcomeGroupDef, RepeatPolicy, RepeatScope, ResolutionScope, RoleDef, RoleMode, ScriptedAlternate, SuspensionPolicy,
 };
 use crate::state::{ObligationStatus, OccurrenceStatus};
 use nexus::{ErrorCode, NexusError, Result, Value};
@@ -193,6 +193,8 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             "obligations",
             "outcome_groups",
             "default_policy",
+            "arc_policies",
+            "constraint_fallback",
             "suspension_policy",
             "late_result_policy",
             "allow_partial_binding_search",
@@ -226,6 +228,18 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     if let Some(dp) = v.get("default_policy").filter(|x| **x != Value::Null) {
         let s = dp.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: default_policy must be a string")))?;
         g.default_policy = parse_control_policy(&where_g, s)?;
+    }
+    if let Some(ap) = v.get("arc_policies").filter(|x| **x != Value::Null) {
+        let Some(m) = ap.as_map() else {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: arc_policies must be a map of arc_id -> policy")));
+        };
+        for (arc_id, pol_val) in m {
+            let s = pol_val.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: arc_policies[{arc_id:?}] must be a string")))?;
+            g.arc_policies.insert(arc_id.clone(), parse_control_policy(&format!("{where_g} arc {arc_id}"), s)?);
+        }
+    }
+    if let Some(cf) = v.get("constraint_fallback").filter(|x| **x != Value::Null) {
+        g.constraint_fallback = parse_milestone_fallback(&format!("{where_g} constraint_fallback"), cf)?;
     }
     if let Some(sp) = v.get("suspension_policy").filter(|x| **x != Value::Null) {
         let s = sp.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: suspension_policy must be a string")))?;
@@ -335,6 +349,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                     "timeout_outcome",
                     "failure_policy",
                     "suspension_policy",
+                    "alternate_disposition",
                     "late_result_policy",
                     "start_effects",
                     "outcomes",
@@ -360,12 +375,19 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_n}: kind must be a string"))),
             };
             let mut nd = NodeDef::new(&nid, arc, kind);
-            // Spec 13: inherit graph.default_policy when the node does not declare an explicit policy.
-            nd.policy = match n.get("policy") {
-                None | Some(Value::Null) => g.default_policy,
-                Some(Value::Str(pol)) => parse_control_policy(&where_n, pol)?,
+            // Spec 13: most specific explicit policy applies (node > arc > graph default).
+            match n.get("policy") {
+                None | Some(Value::Null) => {
+                    nd.explicit_policy = None;
+                    nd.policy = g.arc_policies.get(arc).copied().unwrap_or(g.default_policy);
+                }
+                Some(Value::Str(pol)) => {
+                    let parsed = parse_control_policy(&where_n, pol)?;
+                    nd.explicit_policy = Some(parsed);
+                    nd.policy = parsed;
+                }
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_n}: policy must be a string"))),
-            };
+            }
             if let Some(p) = n.get("priority").filter(|x| **x != Value::Null) {
                 nd.priority = p.as_int().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{where_n}: priority must be an integer")))?;
             }
@@ -469,6 +491,9 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 let s = sp.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{where_n}: suspension_policy must be a string")))?;
                 nd.suspension_policy = Some(parse_suspension_policy(&where_n, s)?);
             }
+            if let Some(ad) = n.get("alternate_disposition").filter(|x| **x != Value::Null) {
+                nd.alternate_disposition = Some(parse_scripted_alternate(&where_n, ad)?);
+            }
             if let Some(lp) = n.get("late_result_policy").filter(|x| **x != Value::Null) {
                 nd.late_result_policy = Some(parse_late_result_policy(&where_n, lp)?);
             }
@@ -551,19 +576,79 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             reject_unknown_keys(
                 &format!("constraint {cid}"),
                 c,
-                &["id", "target_node", "condition", "hard", "soft_penalty", "reason_code"],
-                &["scope", "evaluation_phase", "severity", "expiry"],
+                &[
+                    "id",
+                    "scope",
+                    "evaluation_phase",
+                    "severity",
+                    "target_node",
+                    "target_arc",
+                    "condition",
+                    "hard",
+                    "soft_penalty",
+                    "reason_code",
+                    "expiry",
+                    "expires_at_tick",
+                ],
+                &[],
             )?;
             let target_node = match c.get("target_node") {
                 None | Some(Value::Null) => None,
                 Some(Value::Str(s)) => Some(s.clone()),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: target_node must be a string"))),
             };
-            let hard = match c.get("hard") {
-                None | Some(Value::Null) => true,
-                Some(Value::Bool(b)) => *b,
+            let target_arc = match c.get("target_arc") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(s)) => Some(s.clone()),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: target_arc must be a string"))),
+            };
+            let scope = match c.get("scope") {
+                None | Some(Value::Null) => {
+                    if target_node.is_some() {
+                        ConstraintScope::Node
+                    } else if target_arc.is_some() {
+                        ConstraintScope::Arc
+                    } else {
+                        ConstraintScope::Instance
+                    }
+                }
+                Some(Value::Str(s)) => match s.as_str() {
+                    "node" => ConstraintScope::Node,
+                    "arc" => ConstraintScope::Arc,
+                    "instance" => ConstraintScope::Instance,
+                    "domain" | "shared" => ConstraintScope::Domain,
+                    other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: unknown scope {other:?}"))),
+                },
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: scope must be a string"))),
+            };
+            let evaluation_phase = match c.get("evaluation_phase") {
+                None | Some(Value::Null) => ConstraintPhase::Candidate,
+                Some(Value::Str(s)) => match s.as_str() {
+                    "candidate" => ConstraintPhase::Candidate,
+                    "selection" => ConstraintPhase::Selection,
+                    "request" => ConstraintPhase::Request,
+                    "outcome" => ConstraintPhase::Outcome,
+                    "completion" => ConstraintPhase::Completion,
+                    other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: unknown evaluation_phase {other:?}"))),
+                },
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: evaluation_phase must be a string"))),
+            };
+            let hard_opt = match c.get("hard") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: hard must be a boolean"))),
             };
+            let severity = match c.get("severity") {
+                None | Some(Value::Null) => if hard_opt.unwrap_or(true) { ConstraintSeverity::Hard } else { ConstraintSeverity::Soft },
+                Some(Value::Str(s)) => match s.as_str() {
+                    "hard" => ConstraintSeverity::Hard,
+                    "soft" => ConstraintSeverity::Soft,
+                    "informational" | "info" => ConstraintSeverity::Informational,
+                    other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: unknown severity {other:?}"))),
+                },
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: severity must be a string"))),
+            };
+            let hard = severity == ConstraintSeverity::Hard;
             let soft_penalty = match c.get("soft_penalty") {
                 None | Some(Value::Null) => 0,
                 Some(Value::Int(n)) => *n,
@@ -574,9 +659,18 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 Some(Value::Str(s)) => s.clone(),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: reason_code must be a string"))),
             };
+            let expires_at_tick = match c.get("expires_at_tick").or_else(|| c.get("expiry")) {
+                None | Some(Value::Null) => None,
+                Some(Value::Int(n)) if *n >= 0 => Some(*n),
+                Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: expiry must be a non-negative integer, got {other:?}"))),
+            };
             g.add_constraint(ConstraintDef {
                 id: cid,
+                scope,
+                evaluation_phase,
+                severity,
                 target_node,
+                target_arc,
                 condition: match c.get("condition").filter(|x| **x != Value::Null) {
                     Some(x) => parse_cond(x)?,
                     None => CondExpr::Lit(TriBool::True),
@@ -584,6 +678,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 hard,
                 soft_penalty,
                 reason_code,
+                expires_at_tick,
             });
         }
     }
@@ -718,7 +813,12 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
     if let Some(ogs) = v.get("outcome_groups").and_then(Value::as_list) {
         for og in ogs {
             let ogid = nexus::message::req_str(og, "id")?;
-            reject_unknown_keys(&format!("outcome_group {ogid}"), og, &["id", "min_count", "max_count", "members", "resolution_scope", "fallback"], &[])?;
+            reject_unknown_keys(
+                &format!("outcome_group {ogid}"),
+                og,
+                &["id", "min_count", "max_count", "members", "resolution_scope", "deadline_ticks", "evaluation_boundary", "fallback"],
+                &[],
+            )?;
             let members = match og.get("members") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::List(l)) => l
@@ -747,18 +847,14 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 Some(Value::Str(s)) if s == "graph" => ResolutionScope::Graph,
                 Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome_group {ogid}: resolution_scope must be \"instance\", \"arc\" or \"graph\", not {other:?}"))),
             };
+            let deadline_ticks = match og.get("deadline_ticks").or_else(|| og.get("evaluation_boundary")) {
+                None | Some(Value::Null) => None,
+                Some(Value::Int(n)) if *n >= 0 => Some(*n),
+                Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome_group {ogid}: deadline_ticks must be >= 0, got {other:?}"))),
+            };
             let fallback = match og.get("fallback") {
                 None | Some(Value::Null) => MilestoneFallback::Record,
-                Some(Value::Str(s)) if s == "record" => MilestoneFallback::Record,
-                Some(Value::Str(s)) if s == "fail" => MilestoneFallback::Fail,
-                Some(f @ Value::Map(_)) => {
-                    reject_unknown_keys(&format!("outcome_group {ogid} fallback"), f, &["set_gate"], &[])?;
-                    match f.get("set_gate") {
-                        Some(Value::Str(gate)) => MilestoneFallback::SetGate { gate_id: gate.clone() },
-                        _ => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome_group {ogid}: a fallback map is {{\"set_gate\": <gate id>}}"))),
-                    }
-                }
-                Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("outcome_group {ogid}: fallback must be \"record\", \"fail\" or {{\"set_gate\": id}}, not {other:?}"))),
+                Some(f) => parse_milestone_fallback(&format!("outcome_group {ogid} fallback"), f)?,
             };
             g.outcome_groups.push(OutcomeGroupDef {
                 id: ogid,
@@ -766,11 +862,48 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                 max_count,
                 member_outcomes: members,
                 resolution_scope,
+                deadline_ticks,
                 fallback,
             });
         }
     }
     Ok(g)
+}
+
+fn parse_milestone_fallback(where_at: &str, v: &Value) -> Result<MilestoneFallback> {
+    match v {
+        Value::Str(s) if s == "record" => Ok(MilestoneFallback::Record),
+        Value::Str(s) if s == "fail" => Ok(MilestoneFallback::Fail),
+        f @ Value::Map(_) => {
+            reject_unknown_keys(where_at, f, &["set_gate"], &[])?;
+            match f.get("set_gate") {
+                Some(Value::Str(gate)) if !gate.is_empty() => Ok(MilestoneFallback::SetGate { gate_id: gate.clone() }),
+                _ => Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_at}: fallback map must be {{\"set_gate\": <gate id>}}"))),
+            }
+        }
+        other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_at}: must be \"record\", \"fail\" or {{\"set_gate\": id}}, not {other:?}"))),
+    }
+}
+
+fn parse_scripted_alternate(where_at: &str, v: &Value) -> Result<ScriptedAlternate> {
+    match v {
+        Value::Str(s) if s == "fail" => Ok(ScriptedAlternate::Fail),
+        m @ Value::Map(_) => {
+            reject_unknown_keys(&format!("{where_at} alternate_disposition"), m, &["outcome", "set_gate"], &[])?;
+            match (m.get("outcome"), m.get("set_gate")) {
+                (Some(Value::Str(out)), None) if !out.is_empty() => Ok(ScriptedAlternate::Outcome { outcome: out.clone() }),
+                (None, Some(Value::Str(gate))) if !gate.is_empty() => Ok(ScriptedAlternate::SetGate { gate_id: gate.clone() }),
+                _ => Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("{where_at}: alternate_disposition must be \"fail\", {{\"outcome\": id}}, or {{\"set_gate\": id}}"),
+                )),
+            }
+        }
+        other => Err(NexusError::new(
+            ErrorCode::InvalidSchema,
+            format!("{where_at}: alternate_disposition must be \"fail\", {{\"outcome\": id}}, or {{\"set_gate\": id}}, not {other:?}"),
+        )),
+    }
 }
 
 /// An edge's binding correlation (spec 10): the name of a rule (`"any"`, `"latest"`, `"same_binding_key"`), or a map

@@ -446,6 +446,8 @@ pub struct GraphInstance {
     pub terminal_outcome: Option<String>,
     /// The outcome groups no permitted resolution is left for, recorded once each as `MILESTONE_BLOCKED` (spec 13).
     pub blocked_milestones: BTreeSet<String>,
+    /// Logical tick at which this graph instance was created (for milestone evaluation boundaries, spec 13).
+    pub created_tick: Tick,
     /// Node id -> the tick from which the node has been a candidate without being selected (spec 15.1
     /// `age_adjustment`): set when the scheduler first finds it a candidate, kept while it is deferred, removed when
     /// it is selected or is no longer a candidate. Logical ticks only, so repeated epochs at one tick do not age it
@@ -508,6 +510,7 @@ impl GraphInstance {
             consumed_events: BTreeMap::new(),
             terminal_outcome: None,
             blocked_milestones: BTreeSet::new(),
+            created_tick: 0,
             eligible_since: BTreeMap::new(),
         }
     }
@@ -1024,6 +1027,11 @@ impl GraphInstance {
                 m.insert("blocked_milestones".into(), strs(self.blocked_milestones.iter().cloned()));
             }
         }
+        if self.created_tick != 0 {
+            if let Value::Map(m) = &mut val {
+                m.insert("created_tick".into(), self.created_tick.into());
+            }
+        }
         // Likewise only when an event has been consumed.
         if !self.consumed_events.is_empty() {
             if let Value::Map(m) = &mut val {
@@ -1113,6 +1121,7 @@ impl GraphInstance {
                 None => BTreeSet::new(),
                 Some(x) => str_set(x)?,
             },
+            created_tick: opt_int(v, "created_tick")?.unwrap_or(0),
             eligible_since: match v.get("eligible_since") {
                 None => BTreeMap::new(),
                 Some(x) => ints_back(x)?,

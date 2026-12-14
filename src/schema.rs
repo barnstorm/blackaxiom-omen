@@ -305,6 +305,12 @@ pub struct NodeDef {
     /// What this node's open requests do when its graph instance is suspended (spec 7.2). Inherits
     /// `GraphDef::suspension_policy` when `None`.
     pub suspension_policy: Option<SuspensionPolicy>,
+    /// Explicitly declared node-level control policy (when set, overrides arc and graph default policies per spec 13).
+    pub explicit_policy: Option<ControlPolicy>,
+    /// Authored alternate disposition for a `ControlPolicy::Scripted` node when an external prerequisite cannot be
+    /// satisfied (spec 13: "A scripted policy shall define an alternate disposition when an external prerequisite
+    /// cannot be satisfied").
+    pub alternate_disposition: Option<ScriptedAlternate>,
     pub start_effects: Vec<NarrativeEffect>,
     pub outcomes: Vec<OutcomeDef>,
     pub visibility_policy: String,
@@ -330,6 +336,8 @@ impl NodeDef {
             failure_policy: FailurePolicy::Fail,
             late_result_policy: None,
             suspension_policy: None,
+            explicit_policy: None,
+            alternate_disposition: None,
             start_effects: Vec::new(),
             outcomes: Vec::new(),
             visibility_policy: crate::vocabulary::PUBLIC_POLICY.into(),
@@ -520,15 +528,152 @@ impl EdgeDef {
     }
 }
 
+/// Authored alternate disposition for a `Scripted` node when its external prerequisite is unsatisfied (spec 13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptedAlternate {
+    /// Commit the named alternate outcome of the node (and its effects).
+    Outcome { outcome: String },
+    /// Activate a fallback gate so downstream authored nodes can take over.
+    SetGate { gate_id: String },
+    /// Fail the graph instance cleanly.
+    Fail,
+}
+
+/// Scope of a narrative constraint (spec 14: "Scope may be node, arc, instance, or shared narrative domain").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConstraintScope {
+    Node,
+    Arc,
+    #[default]
+    Instance,
+    Domain,
+}
+
+impl ConstraintScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConstraintScope::Node => "node",
+            ConstraintScope::Arc => "arc",
+            ConstraintScope::Instance => "instance",
+            ConstraintScope::Domain => "domain",
+        }
+    }
+}
+
+/// Lifecycle phase at which a constraint is evaluated (spec 14: "Evaluation phases include candidate, selection,
+/// request, outcome, and completion").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConstraintPhase {
+    #[default]
+    Candidate,
+    Selection,
+    Request,
+    Outcome,
+    Completion,
+}
+
+impl ConstraintPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConstraintPhase::Candidate => "candidate",
+            ConstraintPhase::Selection => "selection",
+            ConstraintPhase::Request => "request",
+            ConstraintPhase::Outcome => "outcome",
+            ConstraintPhase::Completion => "completion",
+        }
+    }
+}
+
+/// Severity of a narrative constraint (spec 14: hard, soft, informational).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConstraintSeverity {
+    #[default]
+    Hard,
+    Soft,
+    Informational,
+}
+
+impl ConstraintSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConstraintSeverity::Hard => "hard",
+            ConstraintSeverity::Soft => "soft",
+            ConstraintSeverity::Informational => "informational",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConstraintDef {
     pub id: String,
+    pub scope: ConstraintScope,
+    pub evaluation_phase: ConstraintPhase,
+    pub severity: ConstraintSeverity,
     pub target_node: Option<String>,
+    pub target_arc: Option<String>,
     pub condition: CondExpr,
-    /// True = hard prohibition (cannot be overridden by score, AT-14); False = soft penalty.
+    /// True = hard prohibition (cannot be overridden by score, AT-14); kept in sync with `severity`.
     pub hard: bool,
     pub soft_penalty: i64,
     pub reason_code: String,
+    /// Optional expiry logical tick: once `tick >= expires_at_tick`, the constraint no longer applies (spec 14).
+    pub expires_at_tick: Option<Tick>,
+}
+
+impl Default for ConstraintDef {
+    fn default() -> Self {
+        ConstraintDef {
+            id: String::new(),
+            scope: ConstraintScope::Instance,
+            evaluation_phase: ConstraintPhase::Candidate,
+            severity: ConstraintSeverity::Hard,
+            target_node: None,
+            target_arc: None,
+            condition: CondExpr::Lit(crate::logic::TriBool::False),
+            hard: true,
+            soft_penalty: 0,
+            reason_code: "CONSTRAINT_BLOCKED".into(),
+            expires_at_tick: None,
+        }
+    }
+}
+
+impl ConstraintDef {
+    pub fn effective_severity(&self) -> ConstraintSeverity {
+        if self.severity == ConstraintSeverity::Informational {
+            ConstraintSeverity::Informational
+        } else if self.hard && self.severity == ConstraintSeverity::Hard {
+            ConstraintSeverity::Hard
+        } else if !self.hard {
+            ConstraintSeverity::Soft
+        } else {
+            self.severity
+        }
+    }
+
+    pub fn is_active_at(&self, tick: Tick) -> bool {
+        self.expires_at_tick.map_or(true, |exp| tick < exp)
+    }
+
+    pub fn applies_to(&self, node_id: Option<&str>, arc_id: Option<&str>) -> bool {
+        match self.scope {
+            ConstraintScope::Node => match (&self.target_node, node_id) {
+                (Some(t), Some(n)) => t == n,
+                (None, _) => true,
+                (Some(_), None) => false,
+            },
+            ConstraintScope::Arc => match (&self.target_arc, arc_id) {
+                (Some(t), Some(a)) => t == a,
+                (None, _) => true,
+                (Some(_), None) => false,
+            },
+            ConstraintScope::Instance | ConstraintScope::Domain => match (&self.target_node, node_id) {
+                (Some(t), Some(n)) => t == n,
+                (Some(_), None) => false,
+                (None, _) => true,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -624,6 +769,9 @@ pub struct OutcomeGroupDef {
     pub max_count: usize,
     pub member_outcomes: Vec<(String, String)>, // (node_id, outcome_id)
     pub resolution_scope: ResolutionScope,
+    /// Optional deadline / evaluation boundary in logical ticks from instance creation (spec 13: "A required
+    /// milestone shall define acceptable resolutions, a deadline or evaluation boundary, and a fallback policy").
+    pub deadline_ticks: Option<Tick>,
     pub fallback: MilestoneFallback,
 }
 
@@ -656,6 +804,10 @@ pub struct GraphDef {
     pub obligations: BTreeMap<String, ObligationDef>,
     pub outcome_groups: Vec<OutcomeGroupDef>,
     pub default_policy: ControlPolicy,
+    /// Arc-level control policies (spec 13: "Apply policy at graph, arc, and node level. The most specific explicit policy applies").
+    pub arc_policies: BTreeMap<String, ControlPolicy>,
+    /// Graph-level fallback when conflicting hard constraints reject an operation (spec 14).
+    pub constraint_fallback: MilestoneFallback,
     /// Graph-level default disposition for open requests when an instance is suspended (spec 7.2).
     pub suspension_policy: SuspensionPolicy,
     /// Graph-level default disposition for late request results (spec 16.2). Overrides domain configuration.
@@ -692,6 +844,8 @@ impl GraphDef {
             obligations: BTreeMap::new(),
             outcome_groups: Vec::new(),
             default_policy: ControlPolicy::Hybrid,
+            arc_policies: BTreeMap::new(),
+            constraint_fallback: MilestoneFallback::Record,
             suspension_policy: SuspensionPolicy::Continue,
             late_result_policy: None,
             allow_partial_binding_search: false,
@@ -722,6 +876,20 @@ impl GraphDef {
 
     pub fn add_constraint(&mut self, c: ConstraintDef) {
         self.constraints.push(c);
+    }
+
+    /// Most specific explicit control policy for `node` (spec 13: node > arc > graph default).
+    pub fn effective_policy(&self, node: &NodeDef) -> ControlPolicy {
+        if let Some(p) = node.explicit_policy {
+            return p;
+        }
+        if node.policy != ControlPolicy::Hybrid {
+            return node.policy;
+        }
+        if let Some(&arc_pol) = self.arc_policies.get(&node.arc_id) {
+            return arc_pol;
+        }
+        self.default_policy
     }
 }
 
