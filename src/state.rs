@@ -591,7 +591,7 @@ fn records<T>(v: &Value, key: &str, read: impl Fn(&Value) -> Result<T>) -> Resul
 }
 
 /// A map of records keyed by id, each read with `read`.
-pub(crate) fn record_map<T>(v: &Value, key: &str, read: impl Fn(&Value) -> Result<T>) -> Result<BTreeMap<String, T>> {
+pub(crate) fn record_map<T, M: FromIterator<(String, T)>>(v: &Value, key: &str, read: impl Fn(&Value) -> Result<T>) -> Result<M> {
     match v.get(key) {
         None => Err(bad(&format!("missing field {key:?}"))),
         Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), read(x)?))).collect(),

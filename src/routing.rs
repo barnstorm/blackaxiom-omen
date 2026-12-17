@@ -42,7 +42,7 @@ use crate::logic::{event_mentions, instance_event_targets, CondExpr, EventScope,
 use crate::provider::WorldView;
 use crate::schema::{ContentPack, GraphDef, RoleMode};
 use crate::state::{GraphInstance, InstanceStatus, MatchedEvent, PagedRun};
-use nexus::{ErrorCode, Event, NexusError, Result, Value};
+use nexus::{ErrorCode, Event, NexusError, Result, SharedMap, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The context a condition on a world event asks for.
@@ -607,7 +607,7 @@ impl EventIndex {
     /// Puts the committed events, in their order, to the instances: through the index, or to every instance (the
     /// full scan). Either way an instance is left as [`deliver`] says. Returns how many times an event was put to an
     /// instance.
-    pub fn route(&mut self, pack: &ContentPack, instances: &mut BTreeMap<String, GraphInstance>, events: &[Event], indexed: bool) -> usize {
+    pub fn route(&mut self, pack: &ContentPack, instances: &mut SharedMap<String, GraphInstance>, events: &[Event], indexed: bool) -> usize {
         let EventIndex { subs, by_type, by_type_entity, known, type_seen_by, kept_event_ids, dirty_all, dirty_nodes, completion_dirty, .. } = self;
         let mut checks = 0usize;
         let mut put = |inst: &mut GraphInstance, ev: &Event| {
@@ -704,7 +704,7 @@ impl EventIndex {
     /// stale candidates and the volatile nodes of the running instances; without, every node of every running
     /// instance. An instance that is not running keeps its marks until it is: a suspension and a resumption change
     /// nothing a candidate depends on, and what arrives in between is waiting when the instance runs again.
-    pub fn take_plan(&mut self, instances: &BTreeMap<String, GraphInstance>, indexed: bool) -> RoundPlan {
+    pub fn take_plan(&mut self, instances: &SharedMap<String, GraphInstance>, indexed: bool) -> RoundPlan {
         let mut plan = Vec::new();
         if !indexed {
             for (iid, inst) in instances {
@@ -741,7 +741,7 @@ impl EventIndex {
     }
 
     /// The running instances whose completion is looked at this epoch, in instance order, taken off the record.
-    pub fn take_completions(&mut self, instances: &BTreeMap<String, GraphInstance>, indexed: bool) -> Vec<String> {
+    pub fn take_completions(&mut self, instances: &SharedMap<String, GraphInstance>, indexed: bool) -> Vec<String> {
         let running = |iid: &String| instances.get(iid).map_or(false, |i| i.status == InstanceStatus::Running);
         let ids: Vec<String> = if indexed {
             let ids: BTreeSet<&String> = self.completion_dirty.iter().chain(self.volatile_completions.iter()).collect();
@@ -797,7 +797,7 @@ impl EventIndex {
 
     /// Why each node of each running instance was left unselected when the scheduler last evaluated it, in instance
     /// and node order.
-    pub fn unselected<'a>(&'a self, instances: &'a BTreeMap<String, GraphInstance>) -> impl Iterator<Item = (&'a String, &'a String, &'a String)> + 'a {
+    pub fn unselected<'a>(&'a self, instances: &'a SharedMap<String, GraphInstance>) -> impl Iterator<Item = (&'a String, &'a String, &'a String)> + 'a {
         self.reasons
             .iter()
             .filter(|(iid, _)| instances.get(*iid).map_or(false, |i| i.status == InstanceStatus::Running))

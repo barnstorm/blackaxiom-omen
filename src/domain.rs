@@ -18,7 +18,7 @@ use crate::state::{
 };
 use crate::vocabulary::{InputType, JournalEventType, DISCLOSE, PLACE_HOLD, PUBLIC_POLICY, RELEASE_HOLD};
 use nexus::message::{req, req_int, req_str};
-use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Status, Tick, Value};
+use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Shared, SharedMap, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The format of the checkpoint envelope [`OmenDomain::export_checkpoint`] writes and [`OmenDomain::restore_checkpoint`]
@@ -713,7 +713,8 @@ enum NodeVerdict {
 /// The Conditional Narrative Graph runtime domain (spec 5, 19, 22).
 pub struct OmenDomain {
     pub cfg: DomainConfig,
-    pub content: ContentPack,
+    /// The content the domain runs, shared by every copy of the domain.
+    pub content: Shared<ContentPack>,
     pub tick: Tick,
     pub revision: u64,
     pub world_cursor: u64,
@@ -721,22 +722,24 @@ pub struct OmenDomain {
     world_revision: Option<String>,
     /// World provider instance id when distinct from `cfg.world_id` (spec 6 external reference).
     world_provider_id: Option<String>,
-    pub instances: BTreeMap<String, GraphInstance>,
-    pub outbox: BTreeMap<String, ExternalRequest>,
+    /// What grows with the story is kept in [`SharedMap`]s: an epoch that may have to be taken back (spec 20) keeps a
+    /// copy of the domain, which costs what the epoch writes and not what the story holds (spec 28).
+    pub instances: SharedMap<String, GraphInstance>,
+    pub outbox: SharedMap<String, ExternalRequest>,
     /// Shared exclusion reservations: exclusion_key -> occurrence_id (AT-09).
-    pub reservations: BTreeMap<String, String>,
+    pub reservations: SharedMap<String, String>,
     /// World holds this domain asked for, by hold id: `(instance, role, entity)`. Released when the instance ends
     /// or the role is rebound.
     pub holds: BTreeMap<String, (String, String, String)>,
     pub journal: Vec<NarrativeEvent>,
-    input_receipts: BTreeMap<String, StoredInputReceipt>,
+    input_receipts: SharedMap<String, StoredInputReceipt>,
     /// Monotonically increasing durable gateway input sequence (spec 19.2).
     gateway_input_seq: u64,
     /// Host inputs and ingested external events queued in gateway sequence for the next frontier merge.
     pending_gateway_inputs: Vec<QueuedGatewayInput>,
-    selection_traces: BTreeMap<String, SelectionExplanation>,
+    selection_traces: SharedMap<String, SelectionExplanation>,
     activation_trace: Vec<ActivationDecision>,
-    trigger_dedup_events: BTreeSet<String>,
+    trigger_dedup_events: SharedMap<String, ()>,
     trigger_counts: BTreeMap<String, u32>,
     trigger_last_tick: BTreeMap<String, Tick>,
     /// `graph|trigger` -> the last decision made for a trigger on a world condition alone. The state change such
@@ -760,6 +763,8 @@ pub struct OmenDomain {
     pub execution_epoch: Option<u64>,
     /// What retention has expired or compacted (reported by `expired_detail_report`, in the checkpoint).
     expired: ExpiredDetail,
+    /// While an epoch may still be taken back: the two logs as they were before its retention shortened them.
+    unshortened: Option<UnshortenedLogs>,
     /// Whoever answers the domain's choices (spec 11; rule 3; D5). With none, every choice takes its fixed-order
     /// default. A host's point is live-side state: a clone (an analysis branch) has none.
     decision_point: Option<Box<dyn DecisionPoint>>,
@@ -799,8 +804,46 @@ impl Clone for OmenDomain {
             analysis_mode: self.analysis_mode,
             execution_epoch: self.execution_epoch,
             expired: self.expired,
+            unshortened: None,
             decision_point: None,
         }
+    }
+}
+
+/// The journal and the activation trace as they were before the retention of an epoch shortened them, when it did.
+#[derive(Default)]
+struct UnshortenedLogs {
+    journal: Option<Vec<NarrativeEvent>>,
+    activation_trace: Option<Vec<ActivationDecision>>,
+}
+
+/// What an epoch goes back to when it is taken back (spec 20: "restart the uncommitted evaluation at a new frontier"):
+/// the domain as the epoch found it. The two logs an epoch only adds to are not copied: their lengths are kept.
+struct EpochBackup {
+    domain: OmenDomain,
+    journal_len: usize,
+    activation_len: usize,
+}
+
+impl OmenDomain {
+    /// Keeps what the coming epoch may have to go back to.
+    fn back_up(&mut self) -> EpochBackup {
+        let (journal, trace) = (std::mem::take(&mut self.journal), std::mem::take(&mut self.activation_trace));
+        let backup = EpochBackup { domain: self.clone(), journal_len: journal.len(), activation_len: trace.len() };
+        (self.journal, self.activation_trace) = (journal, trace);
+        self.unshortened = Some(UnshortenedLogs::default());
+        backup
+    }
+
+    /// Takes the epoch back: the domain is as [`Self::back_up`] found it, with the decision point the host gave it.
+    fn take_back(&mut self, backup: EpochBackup) {
+        let kept = self.unshortened.take().unwrap_or_default();
+        let mut journal = kept.journal.unwrap_or_else(|| std::mem::take(&mut self.journal));
+        let mut trace = kept.activation_trace.unwrap_or_else(|| std::mem::take(&mut self.activation_trace));
+        journal.truncate(backup.journal_len);
+        trace.truncate(backup.activation_len);
+        let decision_point = self.decision_point.take();
+        *self = OmenDomain { journal, activation_trace: trace, decision_point, ..backup.domain };
     }
 }
 
@@ -1674,7 +1717,8 @@ impl OmenDomain {
         }
     }
 
-    pub fn create_domain(cfg: DomainConfig, content: ContentPack, world_caps: &BTreeSet<String>) -> Result<Self> {
+    pub fn create_domain(cfg: DomainConfig, content: impl Into<Shared<ContentPack>>, world_caps: &BTreeSet<String>) -> Result<Self> {
+        let content = content.into();
         cfg.score.check()?;
         let observational_profile = cfg.observational_profile;
         let mut budget_ids = BTreeSet::new();
@@ -1711,17 +1755,17 @@ impl OmenDomain {
             world_cursor: 0,
             world_revision: None,
             world_provider_id: None,
-            instances: BTreeMap::new(),
-            outbox: BTreeMap::new(),
-            reservations: BTreeMap::new(),
+            instances: SharedMap::new(),
+            outbox: SharedMap::new(),
+            reservations: SharedMap::new(),
             holds: BTreeMap::new(),
             journal: Vec::new(),
-            input_receipts: BTreeMap::new(),
+            input_receipts: SharedMap::new(),
             gateway_input_seq: 0,
             pending_gateway_inputs: Vec::new(),
-            selection_traces: BTreeMap::new(),
+            selection_traces: SharedMap::new(),
             activation_trace: Vec::new(),
-            trigger_dedup_events: BTreeSet::new(),
+            trigger_dedup_events: SharedMap::new(),
             trigger_counts: BTreeMap::new(),
             trigger_last_tick: BTreeMap::new(),
             trigger_condition_last: BTreeMap::new(),
@@ -1735,6 +1779,7 @@ impl OmenDomain {
             analysis_mode: observational_profile,
             execution_epoch,
             expired: ExpiredDetail::default(),
+            unshortened: None,
             decision_point: None,
         })
     }
@@ -3634,8 +3679,8 @@ impl OmenDomain {
             const MAX_SNAPSHOT_RESTARTS: usize = 3;
             let mut recorded_restarts: Vec<Value> = Vec::new();
             for _attempt in 0..MAX_SNAPSHOT_RESTARTS {
-                let rollback = self.clone();
                 let pinned = world.snapshot_for_epoch()?;
+                let backup = self.back_up();
                 let view: &dyn WorldView = match pinned.as_deref() {
                     Some(p) => p,
                     None => world,
@@ -3649,7 +3694,7 @@ impl OmenDomain {
                 if let Some(reason) = expired {
                     // Spec 20: "The CNG shall not combine data from different revisions in one evaluation.
                     // If the snapshot expires, restart the uncommitted evaluation at a new frontier and record the restart."
-                    *self = rollback;
+                    self.take_back(backup);
                     world.check_frontier_available()?;
                     let (to_tick, to_rev, to_cursor) = (world.tick(), world.revision(), world.cursor());
                     let token = format!("snapshot:{}:{}:{}:{}", old_frontier.0, old_frontier.1, old_frontier.2, self.revision);
@@ -3668,10 +3713,11 @@ impl OmenDomain {
                 let result = match result {
                     Ok(r) => r,
                     Err(e) => {
-                        *self = rollback;
+                        self.take_back(backup);
                         return Err(e);
                     }
                 };
+                self.unshortened = None;
                 let domain_id = self.cfg.domain_id.clone();
                 for payload in recorded_restarts {
                     self.emit_event(JournalEventType::EpochRestarted, &domain_id, None, None, payload, vec![], PUBLIC_POLICY);
@@ -4184,9 +4230,10 @@ impl OmenDomain {
             // evaluation: `(instance, node, still a candidate)`.
             let mut waiting: Vec<(String, String, bool)> = Vec::new();
             let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>, ScoreTerms)> = Vec::new();
+            let content = self.content.clone();
             for (iid, stale_nodes) in &plan {
-                let inst = self.instances[iid].clone();
-                let Some(graph) = self.content.graphs.get(&inst.graph_id).cloned() else { continue };
+                let inst = self.instances.get_shared(iid).expect("the plan names instances the domain holds");
+                let Some(graph) = content.graphs.get(&inst.graph_id) else { continue };
                 let instances_snapshot = self.instances.clone();
                 let reservations_snapshot = self.reservations.clone();
                 let nodes: Vec<(&String, &NodeDef)> = match stale_nodes {
@@ -4198,7 +4245,7 @@ impl OmenDomain {
                     // A dynamic role is a choice: put to the decision point when the domain has one, else taken in
                     // fixed order (spec 11; rule 3; D5).
                     let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
-                    match Self::evaluate_node(&self.cfg, self.tick, &reservations_snapshot, &instances_snapshot, point, world, &graph, &inst, node, &mut self.last_epoch_work.predicates_evaluated) {
+                    match Self::evaluate_node(&self.cfg, self.tick, &reservations_snapshot, &instances_snapshot, point, world, graph, &inst, node, &mut self.last_epoch_work.predicates_evaluated) {
                         NodeVerdict::Candidate { terms, bindings, roles, keys } => {
                             let domain_refusal = self.content.graphs.values()
                                 .flat_map(|dg| dg.constraints.iter())
@@ -5048,8 +5095,8 @@ impl OmenDomain {
     fn evaluate_node(
         cfg: &DomainConfig,
         tick: Tick,
-        reservations: &BTreeMap<String, String>,
-        instances: &BTreeMap<String, GraphInstance>,
+        reservations: &SharedMap<String, String>,
+        instances: &SharedMap<String, GraphInstance>,
         point: Option<&mut dyn DecisionPoint>,
         world: &dyn WorldView,
         graph: &GraphDef,
@@ -6041,7 +6088,7 @@ impl OmenDomain {
     /// Which occurrences of a source an edge reads is the edge's own instance scope and binding correlation
     /// ([`Self::edge_sources`]); a `same_binding_key` edge is read once the target's roles are bound (`bindings`),
     /// and counts as met until then.
-    fn requires_met(graph: &GraphDef, instances: &BTreeMap<String, GraphInstance>, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> bool {
+    fn requires_met(graph: &GraphDef, instances: &SharedMap<String, GraphInstance>, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> bool {
         let achieved = |e: &EdgeDef, resolved_only: bool| match Self::edge_sources(graph, instances, inst, e, bindings) {
             None => true,
             Some(sources) => sources.iter().any(|o| {
@@ -6061,7 +6108,7 @@ impl OmenDomain {
     /// achieve specified outcomes within the same scope"): one into the node whose source has achieved the outcome
     /// the edge names (any outcome, when it names none). While neither has, the edge's key keeps the two from running
     /// at once (`exclusion_keys_of`). Content that excludes both ways writes an edge each way.
-    fn excluded_by<'g>(graph: &'g GraphDef, instances: &BTreeMap<String, GraphInstance>, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<&'g str> {
+    fn excluded_by<'g>(graph: &'g GraphDef, instances: &SharedMap<String, GraphInstance>, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<&'g str> {
         graph
             .edges
             .iter()
@@ -6076,7 +6123,7 @@ impl OmenDomain {
 
     /// The instances an edge reads or acts on from `inst` (spec 10 "instance scope"; AT-42): the instance itself, or
     /// for a graph-scoped edge every instance of the graph definition.
-    fn scope_instances<'a>(instances: &'a BTreeMap<String, GraphInstance>, inst: &'a GraphInstance, scope: EdgeScope) -> Vec<&'a GraphInstance> {
+    fn scope_instances<'a>(instances: &'a SharedMap<String, GraphInstance>, inst: &'a GraphInstance, scope: EdgeScope) -> Vec<&'a GraphInstance> {
         match scope {
             EdgeScope::Instance => vec![inst],
             EdgeScope::Graph => instances.values().filter(|i| i.graph_id == inst.graph_id).collect(),
@@ -6087,7 +6134,7 @@ impl OmenDomain {
     /// 10: "Use an explicit correlation rule for repeated nodes"), in selection order: all of them (`any`), the
     /// latest one that ended with an outcome (`latest`), those bound as the target is (`same_binding_key`), or the
     /// specified one (`occurrence`). `None` when the rule is the binding key and the target's roles are not bound yet.
-    fn edge_sources<'a>(graph: &GraphDef, instances: &'a BTreeMap<String, GraphInstance>, inst: &'a GraphInstance, e: &EdgeDef, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<Vec<&'a Occurrence>> {
+    fn edge_sources<'a>(graph: &GraphDef, instances: &'a SharedMap<String, GraphInstance>, inst: &'a GraphInstance, e: &EdgeDef, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<Vec<&'a Occurrence>> {
         let mut all: Vec<&Occurrence> = Self::scope_instances(instances, inst, e.instance_scope).into_iter().flat_map(|i| i.occurrences.values()).filter(|o| o.node_id == e.source_node).collect();
         all.sort_by_key(|o| (o.selected_tick, id_number(&o.occurrence_id)));
         Some(match e.effective_correlation() {
@@ -6220,7 +6267,12 @@ impl OmenDomain {
         if l.max_activation_trace > 0 && self.activation_trace.len() > l.max_activation_trace {
             let drop_n = self.activation_trace.len() - l.max_activation_trace;
             self.expired.activation_decisions_expired += drop_n as u64;
-            self.activation_trace.drain(..drop_n);
+            let kept = self.activation_trace.split_off(drop_n);
+            let mut whole = std::mem::replace(&mut self.activation_trace, kept);
+            if let Some(logs) = self.unshortened.as_mut().filter(|logs| logs.activation_trace.is_none()) {
+                whole.extend(self.activation_trace.iter().cloned());
+                logs.activation_trace = Some(whole);
+            }
         }
         self.compact_journal();
         self.compact_consumed_event_records();
@@ -6271,7 +6323,10 @@ impl OmenDomain {
         let mut journal = Vec::with_capacity(max);
         journal.push(summary);
         journal.extend(kept);
-        self.journal = journal;
+        let whole = std::mem::replace(&mut self.journal, journal);
+        if let Some(logs) = &mut self.unshortened {
+            logs.journal.get_or_insert(whole);
+        }
         self.expired.journal_events_compacted += newly_compacted;
     }
 
@@ -6283,7 +6338,10 @@ impl OmenDomain {
         if max == 0 {
             return;
         }
-        for inst in self.instances.values_mut() {
+        // Only an instance that holds more records than that can have records to let go.
+        let full: Vec<String> = self.instances.values().filter(|i| i.matched_events.len() > max).map(|i| i.instance_id.clone()).collect();
+        for iid in full {
+            let Some(inst) = self.instances.get_mut(&iid) else { continue };
             let taken: BTreeSet<String> = inst.consumed_events.values().flatten().cloned().collect();
             let mut by_seq: Vec<(u64, String)> = inst
                 .matched_events
@@ -6708,7 +6766,7 @@ impl OmenDomain {
 
             // 1. Event-id deduplication: an event that started an instance for this trigger starts no other.
             if let Some(eid) = &ev_id {
-                if self.trigger_dedup_events.contains(&format!("{gid}|{tid}|{eid}")) {
+                if self.trigger_dedup_events.contains_key(&format!("{gid}|{tid}|{eid}")) {
                     refusal = Some("DUPLICATE_EVENT".into());
                 }
             }
@@ -6813,15 +6871,18 @@ impl OmenDomain {
                     // Instantiate graph with extracted context.
                     let inst_id = self.start_instance(&gid, context.clone())?;
                     if let Some(eid) = &ev_id {
-                        self.trigger_dedup_events.insert(format!("{gid}|{tid}|{eid}"));
+                        self.trigger_dedup_events.insert(format!("{gid}|{tid}|{eid}"), ());
                     }
                     // An instance receives the batch that starts it. The event of a firing kept from an earlier
                     // epoch was put to the instances of that epoch: the one it starts now is given it here.
                     if refused_before {
                         if let (Some(ev), Some(inst)) = (&ev_opt, self.instances.remove(&inst_id)) {
-                            let mut alone = BTreeMap::from([(inst_id.clone(), inst)]);
+                            let mut alone = SharedMap::new();
+                            alone.insert(inst_id.clone(), inst);
                             self.event_index.route(&self.content, &mut alone, std::slice::from_ref(ev), false);
-                            self.instances.append(&mut alone);
+                            if let Some(inst) = alone.remove(&inst_id) {
+                                self.instances.insert(inst_id.clone(), inst);
+                            }
                         }
                     }
                     *self.trigger_counts.entry(repeat_key.clone()).or_insert(0) += 1;
@@ -6965,7 +7026,7 @@ impl OmenDomain {
             if let Value::Map(m) = &mut state {
                 m.insert(
                     "trigger_dedup_events".into(),
-                    Value::List(self.trigger_dedup_events.iter().map(|s| Value::from(s.as_str())).collect()),
+                    Value::List(self.trigger_dedup_events.keys().map(|s| Value::from(s.as_str())).collect()),
                 );
             }
         }
@@ -7320,7 +7381,7 @@ impl OmenDomain {
             },
             // The traces (spec 23), when the checkpoint carries them; one written before they were carried has none.
             selection_traces: match body.get("traces").and_then(|t| t.get("selection")) {
-                None => BTreeMap::new(),
+                None => SharedMap::new(),
                 Some(Value::Map(m)) => m.iter().map(|(o, t)| Ok((o.clone(), SelectionExplanation::from_value(t)?))).collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"traces.selection\" must be a map".into())),
             },
@@ -7330,11 +7391,11 @@ impl OmenDomain {
                 Some(_) => return Err(bad("field \"traces.activation\" must be a list".into())),
             },
             trigger_dedup_events: match state.get("trigger_dedup_events") {
-                None => BTreeSet::new(),
+                None => SharedMap::new(),
                 Some(Value::List(l)) => l
                     .iter()
-                    .map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad("trigger_dedup_events must be strings".into())))
-                    .collect::<Result<BTreeSet<_>>>()?,
+                    .map(|x| x.as_str().map(|s| (s.to_string(), ())).ok_or_else(|| bad("trigger_dedup_events must be strings".into())))
+                    .collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"trigger_dedup_events\" must be a list".into())),
             },
             trigger_counts: match state.get("trigger_counts") {
@@ -7396,6 +7457,7 @@ impl OmenDomain {
                 Some(Value::Int(n)) if *n >= 0 => Some(*n as u64),
                 Some(_) => return Err(bad("field \"execution_epoch\" must be a non-negative integer".into())),
             },
+            unshortened: None,
             decision_point: None,
             event_index: EventIndex::from_pack(&self.content),
             last_epoch_work: EpochWork::default(),

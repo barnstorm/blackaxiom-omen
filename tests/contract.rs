@@ -1114,6 +1114,7 @@ fn an_epoch_s_reads_are_bound_to_the_frontier_it_read_first() {
     let p1 = MovingProvider::new(1);
     let mut dom1 = OmenDomain::create_domain(DomainConfig::new("d1", "w:move", 1), pack.clone(), &p1.describe().capabilities).unwrap();
     let i1 = dom1.instantiate_graph("t:g", BTreeMap::new(), "cmd:1").unwrap();
+    dom1.set_decision_point(|_: &omen::decision::DecisionRequest| omen::decision::DecisionAnswer::Choose(0));
     NarrativeRunner::run_epoch(&mut dom1, &p1, &obs, 10).unwrap();
     let nodes1: Vec<&str> = dom1.instances[&i1].occurrences.values().map(|o| o.node_id.as_str()).collect();
     assert!(!nodes1.contains(&"t:torn"), "expired snapshot must NEVER combine r1 and r2: {nodes1:?}");
@@ -1124,10 +1125,15 @@ fn an_epoch_s_reads_are_bound_to_the_frontier_it_read_first() {
         dom1.journal
     );
     dom1.check_invariants().unwrap();
+    // What is taken back is the evaluation, not who answers the domain's choices: the host gave that (rule 3; D5).
+    assert!(dom1.has_decision_point(), "the host's decision point outlives a restart");
 
     // Mode 2: Provider returns UNSUPPORTED for query_at(Some) and drifts mid-epoch -> drift detected, rolled back, restarted at r2!
     let p2 = MovingProvider::new(2);
-    let mut dom2 = OmenDomain::create_domain(DomainConfig::new("d2", "w:move", 1), pack, &p2.describe().capabilities).unwrap();
+    // The journal is as short as retention lets it be, so the epoch that is taken back has already shortened it.
+    let mut cfg2 = DomainConfig::new("d2", "w:move", 1);
+    cfg2.limits.max_journal_events = 2;
+    let mut dom2 = OmenDomain::create_domain(cfg2, pack, &p2.describe().capabilities).unwrap();
     let i2 = dom2.instantiate_graph("t:g", BTreeMap::new(), "cmd:2").unwrap();
     NarrativeRunner::run_epoch(&mut dom2, &p2, &obs, 10).unwrap();
     let nodes2: Vec<&str> = dom2.instances[&i2].occurrences.values().map(|o| o.node_id.as_str()).collect();
@@ -1139,6 +1145,11 @@ fn an_epoch_s_reads_are_bound_to_the_frontier_it_read_first() {
         dom2.journal
     );
     dom2.check_invariants().unwrap();
+    // Every event is in the journal or counted as compacted, once: what the epoch that was taken back wrote and
+    // compacted is neither.
+    let compacted = dom2.journal[0].payload.get("events_compacted").and_then(Value::as_int).expect("the journal was compacted");
+    assert_eq!(compacted + dom2.journal.len() as i64 - 1, dom2.journal.last().unwrap().sequence as i64, "{:?}", dom2.journal);
+    assert_eq!(dom2.expired_detail_report().get("journal_events_compacted"), Some(&Value::Int(compacted)));
 }
 
 #[test]
