@@ -1070,37 +1070,26 @@ impl OmenDomain {
                         message: format!("node {nid} has statically contradictory eligibility condition"),
                     });
                 }
-                for effect in node.start_effects.iter().chain(
-                    node.outcomes.iter().flat_map(|o| o.effects.iter())
-                ) {
-                    let mismatch = match node.kind {
-                        crate::schema::NodeKind::Observe => matches!(effect,
-                            NarrativeEffect::RequestWorldAction { .. }
-                                | NarrativeEffect::RequestHostTask { .. }
-                                | NarrativeEffect::RequestDisclosure { .. }
-                                | NarrativeEffect::RequestDisclosureDetailed { .. }),
-                        crate::schema::NodeKind::Narrative => matches!(effect,
-                            NarrativeEffect::RequestWorldAction { .. }
-                                | NarrativeEffect::RequestHostTask { .. }
-                                | NarrativeEffect::RequestDisclosure { .. }
-                                | NarrativeEffect::RequestDisclosureDetailed { .. }),
-                        crate::schema::NodeKind::WorldAction => matches!(effect,
-                            NarrativeEffect::RequestHostTask { .. }
-                                | NarrativeEffect::RequestDisclosure { .. }
-                                | NarrativeEffect::RequestDisclosureDetailed { .. }),
-                        crate::schema::NodeKind::HostTask => false,
-                        crate::schema::NodeKind::Disclose => matches!(effect,
-                            NarrativeEffect::RequestWorldAction { .. }
-                                | NarrativeEffect::RequestHostTask { .. }),
-                    };
-                    if mismatch {
-                        diagnostics.push(ValidationDiagnostic {
-                            definition_id: nid.clone(),
-                            severity: "error".into(),
-                            code: "POLICY_VIOLATION".into(),
-                            message: format!("node {nid} of kind {} cannot carry this external effect", node.kind.as_str()),
-                        });
-                    }
+                // Spec 8.1: what a node asks for when it starts is what its kind says it asks for, and an observe or a
+                // narrative node asks for nothing. An outcome's effects are committed with it and may create an external
+                // request (spec 16), so the outcome of a node that asks for something may ask for what follows from it,
+                // of any kind.
+                let asks = |e: &NarrativeEffect| match e {
+                    NarrativeEffect::RequestWorldAction { .. } => Some(crate::schema::NodeKind::WorldAction),
+                    NarrativeEffect::RequestHostTask { .. } => Some(crate::schema::NodeKind::HostTask),
+                    NarrativeEffect::RequestDisclosure { .. } | NarrativeEffect::RequestDisclosureDetailed { .. } => Some(crate::schema::NodeKind::Disclose),
+                    _ => None,
+                };
+                let asks_nothing = matches!(node.kind, crate::schema::NodeKind::Observe | crate::schema::NodeKind::Narrative);
+                let at_start = node.start_effects.iter().filter_map(asks).filter(|k| *k != node.kind);
+                let at_outcome = node.outcomes.iter().flat_map(|o| o.effects.iter()).filter_map(asks).filter(|_| asks_nothing);
+                for _ in at_start.chain(at_outcome) {
+                    diagnostics.push(ValidationDiagnostic {
+                        definition_id: nid.clone(),
+                        severity: "error".into(),
+                        code: "POLICY_VIOLATION".into(),
+                        message: format!("node {nid} of kind {} cannot carry this external effect", node.kind.as_str()),
+                    });
                 }
                 if let Some(policy) = node.late_result_policy.as_ref().or(g.late_result_policy.as_ref()) {
                     if matches!(policy, LateResultPolicy::Compensate { .. }) &&

@@ -1145,7 +1145,9 @@ fn an_epoch_s_reads_are_bound_to_the_frontier_it_read_first() {
 #[allow(non_snake_case)]
 fn a_failed_world_read_is_PROVIDER_UNAVAILABLE() {
     // Spec 22.2 (tw 523 OMEN half): failed provider frontier or event reads surface ErrorCode::ProviderUnavailable
-    // without mutating narrative state, and recover cleanly once the provider is available again.
+    // without mutating narrative state, and recover cleanly once the provider is available again. Asked directly the
+    // domain answers with the error; through the contract the epoch reports it as its `code`, as it does a gap, since
+    // the narrative has not failed (NEXUS §20: "Continue independent scopes").
     use nexus::provider::{EventPage, ProjectionPage};
     use nexus::{ErrorCode, EventFilter, NexusError};
     use std::collections::BTreeMap;
@@ -1202,16 +1204,22 @@ fn a_failed_world_read_is_PROVIDER_UNAVAILABLE() {
     let before = dom.state_hash();
 
     // 1. Frontier read fails -> PROVIDER_UNAVAILABLE, state unchanged.
-    let err = NarrativeRunner::run_epoch(&mut dom, &fp, &obs, 10).unwrap_err();
-    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
-    assert_eq!(dom.state_hash(), before);
+    let unread = |dom: &mut OmenDomain, fp: &FailingProvider, why: &str| {
+        let err = dom.process_epoch(&ProviderView::new(fp, obs.clone()), 10).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
+        assert_eq!(dom.state_hash(), before);
+        let r = NarrativeRunner::run_epoch(dom, fp, &obs, 10).unwrap();
+        assert_eq!(r.get("code").and_then(Value::as_str), Some("PROVIDER_UNAVAILABLE"), "{r:?}");
+        assert_eq!(r.get("message").and_then(Value::as_str), Some(why), "{r:?}");
+        assert_eq!((r.get("events_processed"), r.get("occurrences_selected")), (Some(&Value::Int(0)), Some(&Value::Int(0))));
+        assert_eq!(dom.state_hash(), before);
+    };
+    unread(&mut dom, &fp, "world offline");
 
     // 2. Event read fails -> PROVIDER_UNAVAILABLE, state unchanged.
     fp.fail_frontier = false;
     fp.fail_events = true;
-    let err = NarrativeRunner::run_epoch(&mut dom, &fp, &obs, 10).unwrap_err();
-    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{err}");
-    assert_eq!(dom.state_hash(), before);
+    unread(&mut dom, &fp, "event store offline");
 
     // 3. Recovers cleanly once provider is back online.
     fp.fail_events = false;

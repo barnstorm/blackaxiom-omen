@@ -612,6 +612,19 @@ fn an_observe_node_that_asks_the_world_or_the_host_is_refused() {
 }
 
 #[test]
+fn the_outcome_of_a_node_that_asks_for_something_may_ask_for_what_follows() {
+    // Spec 8.1 and 16: the kind says what the node asks for when it starts; "creating an external request" is an effect,
+    // and an outcome commits its effects, so once the answer is in, the outcome may ask for something of another kind.
+    for kind in ["world_action", "host_task", "disclose"] {
+        for effect in [r#"{"type": "request_world_action", "action": "t:act"}"#, r#"{"type": "request_host_task", "task": "t:ask"}"#, r#"{"type": "request_disclosure", "audience": "a:1", "content": "t:c"}"#] {
+            let case = format!(r#"{{"pack_id": "t:p", "graphs": {{"t:g": {{"nodes": [{{"id": "t:n", "kind": "{kind}", "outcomes": [{{"id": "ok", "when": {{"op": "lit", "value": "true"}}, "effects": [{effect}]}}]}}]}}}}}}"#);
+            let rep = OmenDomain::validate_content(&load::content_pack(&json::parse(&case).unwrap()).unwrap());
+            assert!(!rep.diagnostics.iter().any(|d| d.code == "POLICY_VIOLATION"), "{case} -> {:?}", rep.diagnostics);
+        }
+    }
+}
+
+#[test]
 fn a_narrative_node_that_changes_more_than_narrative_state_is_refused() {
     // Spec 8.1 (tw 539): Narrative nodes change only narrative state; Disclose/HostTask/WorldAction match their effect kinds.
     for case in [

@@ -274,9 +274,28 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
     /// `WORK_LIMIT_REACHED` (spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED` and preserve pending
     /// work"); the candidates are in `deferred` and a later epoch selects them. An epoch stopped by a gap selects
     /// nothing, so the two never meet.
+    ///
+    /// A world that cannot be read now (`PROVIDER_UNAVAILABLE`) is reported in the same way, as the epoch's `code`: the
+    /// narrative is sound and has evaluated nothing, its state and its place in the world's stream are as they were,
+    /// and the next epoch processes what this one could not read. It is the world's failure and not the narrative's,
+    /// so it is not this call's error: the parts that do not depend on the read complete their tick (NEXUS §20:
+    /// "Suspend dependent scopes when providers fail. Continue independent scopes").
     fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
         let view = ProviderView::with_page_size(world, observer.clone(), self.event_page_size());
-        let r = self.process_epoch(&view, budget)?;
+        let r = match self.process_epoch(&view, budget) {
+            Err(e) if e.code == ErrorCode::ProviderUnavailable => {
+                return Ok(Value::map([
+                    ("events_processed", 0.into()),
+                    ("occurrences_selected", 0.into()),
+                    ("requests_created", 0.into()),
+                    ("work_limit_reached", false.into()),
+                    ("history_gap", false.into()),
+                    ("code", ErrorCode::ProviderUnavailable.as_str().into()),
+                    ("message", e.message.as_str().into()),
+                ]))
+            }
+            r => r?,
+        };
         Ok(Value::map([
             ("tick", r.tick.into()),
             ("revision", (r.revision as i64).into()),
