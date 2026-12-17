@@ -452,7 +452,7 @@ pub struct ActivationDecision {
     pub trigger_id: String,
     pub event_id: Option<String>,
     pub dedup_key: String,
-    pub context: BTreeMap<String, Value>,
+    pub context: BTreeMap<nexus::Text, Value>,
     pub activated: bool,
     pub instance_id: Option<String>,
     pub reason: String,
@@ -541,7 +541,7 @@ impl SelectionExplanation {
             deferred_reasons: trace_list(v, "deferred_reasons", pair)?,
             roles: trace_list(v, "roles", RoleChoice::from_value)?,
             budgets: trace_list(v, "budgets", |x| match x.as_list() {
-                Some([Value::Str(a), Value::Int(u), Value::Int(c)]) => Ok((a.clone(), *u, *c)),
+                Some([Value::Str(a), Value::Int(u), Value::Int(c)]) => Ok((a.to_string(), *u, *c)),
                 _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a budget use is [account, used, capacity]")),
             })?,
         })
@@ -556,7 +556,7 @@ impl ActivationDecision {
             ("trigger_id", self.trigger_id.as_str().into()),
             ("event_id", self.event_id.as_deref().map_or(Value::Null, Value::from)),
             ("dedup_key", self.dedup_key.as_str().into()),
-            ("context", Value::Map(self.context.clone())),
+            ("context", Value::Map(self.context.clone().into())),
             ("activated", self.activated.into()),
             ("instance_id", self.instance_id.as_deref().map_or(Value::Null, Value::from)),
             ("reason", self.reason.as_str().into()),
@@ -567,7 +567,7 @@ impl ActivationDecision {
         let opt = |key: &str| -> Result<Option<String>> {
             match v.get(key) {
                 None | Some(Value::Null) => Ok(None),
-                Some(Value::Str(s)) => Ok(Some(s.clone())),
+                Some(Value::Str(s)) => Ok(Some(s.to_string())),
                 Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("activation field {key:?} must be a string or null"))),
             }
         };
@@ -578,7 +578,7 @@ impl ActivationDecision {
             event_id: opt("event_id")?,
             dedup_key: req_str(v, "dedup_key")?,
             context: match req(v, "context")? {
-                Value::Map(m) => m.clone(),
+                Value::Map(m) => m.clone().into_inner(),
                 _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "activation field \"context\" must be a map")),
             },
             activated: req(v, "activated")?.as_bool().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "activation field \"activated\" must be a boolean"))?,
@@ -678,7 +678,7 @@ impl QueuedGatewayInput {
             .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "queued input gateway_sequence out of range"))?;
         let issuer_id = match v.get("issuer_id") {
             None | Some(Value::Null) => None,
-            Some(Value::Str(s)) => Some(s.clone()),
+            Some(Value::Str(s)) => Some(s.to_string()),
             Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "queued input issuer_id must be a string or null")),
         };
         Ok(QueuedGatewayInput {
@@ -1850,16 +1850,16 @@ impl OmenDomain {
     pub fn instantiate_graph(
         &mut self,
         graph_id: &str,
-        context: BTreeMap<String, Value>,
+        context: BTreeMap<nexus::Text, Value>,
         command_id: &str,
     ) -> Result<String> {
-        let payload = Value::map([("graph_id", graph_id.into()), ("context", Value::Map(context))]);
+        let payload = Value::map([("graph_id", graph_id.into()), ("context", Value::Map(context.into()))]);
         Ok(self.submit_input(command_id, crate::vocabulary::InputType::InstantiateGraph.as_str(), None, payload)?.message)
     }
 
     /// Creates the instance; the caller holds the command's receipt. The context is the instance's (spec 7.2:
     /// "context parameters"), where a context role reads it.
-    fn start_instance(&mut self, graph_id: &str, context: BTreeMap<String, Value>) -> Result<String> {
+    fn start_instance(&mut self, graph_id: &str, context: BTreeMap<nexus::Text, Value>) -> Result<String> {
         if !self.content.graphs.contains_key(graph_id) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown graph {graph_id}")));
         }
@@ -2308,7 +2308,7 @@ impl OmenDomain {
                 };
                 let context = match payload.get("context") {
                     None | Some(Value::Null) => BTreeMap::new(),
-                    Some(Value::Map(m)) => m.clone(),
+                    Some(Value::Map(m)) => m.clone().into_inner(),
                     Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "context must be a map of context values")),
                 };
                 made = self.start_instance(graph_id, context)?;
@@ -3006,7 +3006,7 @@ impl OmenDomain {
             inst_id,
             node_id,
             occ_id,
-            Value::Map(late_payload),
+            Value::Map(late_payload.into()),
             vec![],
             PUBLIC_POLICY,
         );
@@ -3503,15 +3503,15 @@ impl OmenDomain {
             causes.extend(target_event.clone());
         }
         let mut payload = BTreeMap::from([
-            ("edge_id".to_string(), Value::from(e.id.as_str())),
-            ("kind".to_string(), Value::from(e.kind.as_str())),
-            ("source_occurrence_id".to_string(), Value::from(occ_id)),
-            ("target_node".to_string(), Value::from(e.target_node.as_str())),
+            ("edge_id".into(), Value::from(e.id.as_str())),
+            ("kind".into(), Value::from(e.kind.as_str())),
+            ("source_occurrence_id".into(), Value::from(occ_id)),
+            ("target_node".into(), Value::from(e.target_node.as_str())),
         ]);
         if tid != iid {
             payload.insert("source_instance_id".into(), iid.into());
         }
-        let processed = self.emit_event(JournalEventType::EdgeProcessed, tid, Some(&e.target_node), None, Value::Map(payload), causes, PUBLIC_POLICY);
+        let processed = self.emit_event(JournalEventType::EdgeProcessed, tid, Some(&e.target_node), None, Value::Map(payload.into()), causes, PUBLIC_POLICY);
         match e.kind {
             EdgeKind::Escalates => {
                 *self.instances.get_mut(tid).unwrap().urgency_adjustments.entry(e.target_node.clone()).or_insert(0) += e.urgency_delta;
@@ -4988,7 +4988,7 @@ impl OmenDomain {
                                 Some(&occ_id),
                                 Value::map([
                                     ("occurrence_id", occ_id.as_str().into()),
-                                    ("bindings", Value::Map(BTreeMap::new())),
+                                    ("bindings", Value::Map(BTreeMap::new().into())),
                                 ]),
                                 vec![],
                                 &node.visibility_policy,
@@ -5631,7 +5631,7 @@ impl OmenDomain {
                     if let Some(schema) = ack_schema {
                         pmap.insert("ack_schema".into(), schema.clone());
                     }
-                    let params = Value::Map(pmap);
+                    let params = Value::Map(pmap.into());
                     let payload_hash = json::hash(&params);
                     let binding_references = self.build_binding_references(iid, bindings);
                     self.outbox.insert(
@@ -5814,7 +5814,7 @@ impl OmenDomain {
                     }
                     let ent = inst
                         .context
-                        .get(key)
+                        .get(key.as_str())
                         .and_then(Value::as_str)
                         .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("missing context key {key}")))?;
                     if rdef.require_available && world.entity_available(ent) != Some(true) {
@@ -6220,7 +6220,7 @@ impl OmenDomain {
         }
     }
 
-    fn filter_context(graph: &GraphDef, ctx: &BTreeMap<String, Value>, observer: &Observer) -> BTreeMap<String, Value> {
+    fn filter_context(graph: &GraphDef, ctx: &BTreeMap<nexus::Text, Value>, observer: &Observer) -> BTreeMap<nexus::Text, Value> {
         if observer.unrestricted || graph.nodes.values().all(|n| observer.may_read(&n.visibility_policy)) {
             return ctx.clone();
         }
@@ -6426,7 +6426,7 @@ impl OmenDomain {
                 .bindings
                 .iter()
                 .filter(|(r, _)| graph.map_or(true, |g| Self::role_visible_to(g, r, observer)) && (!hidden_roles.contains(r) || shown_roles.contains(r)))
-                .map(|(r, b)| (r.clone(), b.to_value()))
+                .map(|(r, b)| (r.into(), b.to_value()))
                 .collect();
             let context = graph.map(|g| Self::filter_context(g, &inst.context, observer)).unwrap_or_default();
             let shown = |o: &str| occurrences.iter().any(|x| x.occurrence_id == o);
@@ -6439,12 +6439,12 @@ impl OmenDomain {
                 .collect();
             let disclosures = inst.disclosures.iter().filter(|d| self.outbox.get(&d.request_id).map_or(false, |r| shown(&r.occurrence_id))).map(|d| d.to_value()).collect();
             instances.insert(
-                iid.clone(),
+                iid.into(),
                 Value::map([
                     ("id", iid.as_str().into()),
                     ("graph_id", inst.graph_id.as_str().into()),
                     ("status", inst.status.as_str().into()),
-                    ("context", Value::Map(context)),
+                    ("context", Value::Map(context.into())),
                     ("bindings", Value::Map(bindings)),
                     ("occurrences", Value::List(occurrences.iter().map(|o| o.to_value()).collect())),
                     ("obligations", Value::List(obligations)),
@@ -6453,15 +6453,15 @@ impl OmenDomain {
                 ]),
             );
         }
-        let outbox = self.outbox.iter().filter(|(_, r)| visible_occurrences.contains(&r.occurrence_id)).map(|(id, r)| (id.clone(), r.to_value())).collect();
-        let reservations = self.reservations.iter().filter(|(_, o)| visible_occurrences.contains(*o)).map(|(k, o)| (k.clone(), o.as_str().into())).collect();
+        let outbox = self.outbox.iter().filter(|(_, r)| visible_occurrences.contains(&r.occurrence_id)).map(|(id, r)| (id.into(), r.to_value())).collect();
+        let reservations = self.reservations.iter().filter(|(_, o)| visible_occurrences.contains(*o)).map(|(k, o)| (k.into(), o.as_str().into())).collect();
         Value::map([
             ("domain_id", self.cfg.domain_id.as_str().into()),
             ("world_id", self.cfg.world_id.as_str().into()),
             ("tick", self.tick.into()),
             ("revision", (self.revision as i64).into()),
             ("observer", observer.id.as_str().into()),
-            ("instances", Value::Map(instances)),
+            ("instances", Value::Map(instances.into())),
             ("outbox", Value::Map(outbox)),
             ("reservations", Value::Map(reservations)),
         ])
@@ -6647,7 +6647,7 @@ impl OmenDomain {
             if filtered_ctx.len() != copy.context.len() {
                 // Redact dedup_key if any context key was hidden.
                 if let Some(trig) = g.activation_triggers.iter().find(|t| t.id == copy.trigger_id) {
-                    if trig.dedup_key.iter().any(|k| !filtered_ctx.contains_key(k)) {
+                    if trig.dedup_key.iter().any(|k| !filtered_ctx.contains_key(k.as_str())) {
                         copy.dedup_key = "<redacted>".into();
                     }
                 }
@@ -6732,7 +6732,7 @@ impl OmenDomain {
             let condition_key = ev_opt.is_none().then(|| format!("{gid}|{tid}"));
 
             // Extract context bindings from the triggering event.
-            let mut context: BTreeMap<String, Value> = BTreeMap::new();
+            let mut context: BTreeMap<nexus::Text, Value> = BTreeMap::new();
             if let Some(ev) = &ev_opt {
                 for (ctx_key, src) in &trig.context_map {
                     let val = match src.as_str() {
@@ -6742,7 +6742,7 @@ impl OmenDomain {
                         field => ev.payload.get(field).cloned(),
                     };
                     if let Some(v) = val {
-                        context.insert(ctx_key.clone(), v);
+                        context.insert(ctx_key.into(), v);
                     }
                 }
             }
@@ -6751,8 +6751,8 @@ impl OmenDomain {
                 .dedup_key
                 .iter()
                 .map(|k| {
-                    let v = context.get(k).map(|v| match v {
-                        Value::Str(s) => s.clone(),
+                    let v = context.get(k.as_str()).map(|v| match v {
+                        Value::Str(s) => s.to_string(),
                         other => json::hash(other),
                     }).unwrap_or_default();
                     format!("{k}={v}")
@@ -6778,7 +6778,7 @@ impl OmenDomain {
                     let mut provisional_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
                     for (rid, rdef) in &graph.roles {
                         if let RoleMode::Context(ckey) = &rdef.mode {
-                            if let Some(ent) = context.get(ckey).and_then(Value::as_str) {
+                            if let Some(ent) = context.get(ckey.as_str()).and_then(Value::as_str) {
                                 provisional_bindings.insert(rid.clone(), vec![ent.to_string()]);
                             }
                         }
@@ -6803,7 +6803,7 @@ impl OmenDomain {
                 let mut ctx_bound: BTreeMap<String, String> = BTreeMap::new();
                 for (rid, rdef) in &graph.roles {
                     if let RoleMode::Context(ckey) = &rdef.mode {
-                        let Some(ent) = context.get(ckey).and_then(Value::as_str) else {
+                        let Some(ent) = context.get(ckey.as_str()).and_then(Value::as_str) else {
                             refusal = Some(format!("ROLE_CONSTRAINT: missing context key {ckey} for role {rid}"));
                             break;
                         };
@@ -7008,16 +7008,16 @@ impl OmenDomain {
             ("tick", self.tick.into()),
             ("revision", (self.revision as i64).into()),
             ("world_cursor", (self.world_cursor as i64).into()),
-            ("instances", Value::Map(self.instances.iter().map(|(id, i)| (id.clone(), i.to_value())).collect())),
-            ("outbox", Value::Map(self.outbox.iter().map(|(id, r)| (id.clone(), r.to_value())).collect())),
-            ("reservations", Value::Map(self.reservations.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
-            ("input_receipts", Value::Map(self.input_receipts.iter().map(|(id, r)| (id.clone(), r.to_value())).collect())),
+            ("instances", Value::Map(self.instances.iter().map(|(id, i)| (id.into(), i.to_value())).collect())),
+            ("outbox", Value::Map(self.outbox.iter().map(|(id, r)| (id.into(), r.to_value())).collect())),
+            ("reservations", Value::Map(self.reservations.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
+            ("input_receipts", Value::Map(self.input_receipts.iter().map(|(id, r)| (id.into(), r.to_value())).collect())),
             ("next_id", (self.next_id as i64).into()),
             ("next_event_seq", (self.next_event_seq as i64).into()),
         ]);
         // World holds asked for on behalf of roles; written only when there are any.
         if !self.holds.is_empty() {
-            let holds = self.holds.iter().map(|(id, (i, r, e))| (id.clone(), Value::map([("instance", i.as_str().into()), ("role", r.as_str().into()), ("entity", e.as_str().into())]))).collect();
+            let holds = self.holds.iter().map(|(id, (i, r, e))| (id.into(), Value::map([("instance", i.as_str().into()), ("role", r.as_str().into()), ("entity", e.as_str().into())]))).collect();
             if let Value::Map(m) = &mut state {
                 m.insert("holds".into(), Value::Map(holds));
             }
@@ -7034,7 +7034,7 @@ impl OmenDomain {
             if let Value::Map(m) = &mut state {
                 m.insert(
                     "trigger_counts".into(),
-                    Value::Map(self.trigger_counts.iter().map(|(k, v)| (k.clone(), (*v as i64).into())).collect()),
+                    Value::Map(self.trigger_counts.iter().map(|(k, v)| (k.into(), (*v as i64).into())).collect()),
                 );
             }
         }
@@ -7042,18 +7042,18 @@ impl OmenDomain {
             if let Value::Map(m) = &mut state {
                 m.insert(
                     "trigger_last_tick".into(),
-                    Value::Map(self.trigger_last_tick.iter().map(|(k, v)| (k.clone(), (*v).into())).collect()),
+                    Value::Map(self.trigger_last_tick.iter().map(|(k, v)| (k.into(), (*v).into())).collect()),
                 );
             }
         }
         if !self.trigger_condition_last.is_empty() {
             if let Value::Map(m) = &mut state {
-                m.insert("trigger_condition_last".into(), Value::Map(self.trigger_condition_last.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()));
+                m.insert("trigger_condition_last".into(), Value::Map(self.trigger_condition_last.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect()));
             }
         }
         if !self.budget_use.is_empty() {
             if let Value::Map(m) = &mut state {
-                let accounts = self.budget_use.iter().map(|(a, (period, used))| (a.clone(), Value::map([("period", (*period).into()), ("used", (*used).into())])));
+                let accounts = self.budget_use.iter().map(|(a, (period, used))| (a.into(), Value::map([("period", (*period).into()), ("used", (*used).into())])));
                 m.insert("budget_use".into(), Value::Map(accounts.collect()));
             }
         }
@@ -7068,7 +7068,7 @@ impl OmenDomain {
                 if c.world_provider_revision != format!("r{}", c.world_revision) {
                     cm.insert("world_provider_revision".into(), Value::from(c.world_provider_revision.as_str()));
                 }
-                m.insert("continuation".into(), Value::Map(cm));
+                m.insert("continuation".into(), Value::Map(cm.into()));
             }
         }
         if !self.trigger_backlog.is_empty() {
@@ -7141,7 +7141,7 @@ impl OmenDomain {
             (
                 "traces",
                 Value::map([
-                    ("selection", Value::Map(self.selection_traces.iter().map(|(o, t)| (o.clone(), t.to_value())).collect())),
+                    ("selection", Value::Map(self.selection_traces.iter().map(|(o, t)| (o.into(), t.to_value())).collect())),
                     ("activation", Value::List(self.activation_trace.iter().map(ActivationDecision::to_value).collect())),
                 ]),
             ),
@@ -7346,12 +7346,12 @@ impl OmenDomain {
             world_cursor: u64::try_from(req_int(state, "world_cursor")?).map_err(|_| bad("world_cursor out of range".into()))?,
             world_revision: match state.get("world_revision") {
                 None | Some(Value::Null) => None,
-                Some(Value::Str(s)) => Some(s.clone()),
+                Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(bad("field \"world_revision\" must be a string".into())),
             },
             world_provider_id: match state.get("world_provider_id") {
                 None | Some(Value::Null) => None,
-                Some(Value::Str(s)) => Some(s.clone()),
+                Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(bad("field \"world_provider_id\" must be a string".into())),
             },
             instances: crate::state::record_map(state, "instances", GraphInstance::from_value)?,
@@ -7359,7 +7359,7 @@ impl OmenDomain {
             reservations: crate::state::record_map(state, "reservations", |x| x.as_str().map(str::to_string).ok_or_else(|| bad("a reservation must name its occurrence".into())))?,
             holds: match state.get("holds") {
                 None => BTreeMap::new(),
-                Some(Value::Map(m)) => m.iter().map(|(id, h)| Ok((id.clone(), (req_str(h, "instance")?, req_str(h, "role")?, req_str(h, "entity")?)))).collect::<Result<BTreeMap<_, _>>>()?,
+                Some(Value::Map(m)) => m.iter().map(|(id, h)| Ok((id.into(), (req_str(h, "instance")?, req_str(h, "role")?, req_str(h, "entity")?)))).collect::<Result<BTreeMap<_, _>>>()?,
                 Some(_) => return Err(bad("field \"holds\" must be a map".into())),
             },
             journal: req(body, "journal")?
@@ -7382,7 +7382,7 @@ impl OmenDomain {
             // The traces (spec 23), when the checkpoint carries them; one written before they were carried has none.
             selection_traces: match body.get("traces").and_then(|t| t.get("selection")) {
                 None => SharedMap::new(),
-                Some(Value::Map(m)) => m.iter().map(|(o, t)| Ok((o.clone(), SelectionExplanation::from_value(t)?))).collect::<Result<_>>()?,
+                Some(Value::Map(m)) => m.iter().map(|(o, t)| Ok((o.into(), SelectionExplanation::from_value(t)?))).collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"traces.selection\" must be a map".into())),
             },
             activation_trace: match body.get("traces").and_then(|t| t.get("activation")) {
@@ -7404,7 +7404,7 @@ impl OmenDomain {
                     .iter()
                     .map(|(k, v)| {
                         let n = v.as_int().and_then(|i| u32::try_from(i).ok()).ok_or_else(|| bad("trigger_counts must be non-negative ints".into()))?;
-                        Ok((k.clone(), n))
+                        Ok((k.into(), n))
                     })
                     .collect::<Result<BTreeMap<_, _>>>()?,
                 Some(_) => return Err(bad("field \"trigger_counts\" must be a map".into())),
@@ -7415,7 +7415,7 @@ impl OmenDomain {
                     .iter()
                     .map(|(k, v)| {
                         let t = v.as_int().ok_or_else(|| bad("trigger_last_tick must be ints".into()))?;
-                        Ok((k.clone(), t))
+                        Ok((k.into(), t))
                     })
                     .collect::<Result<BTreeMap<_, _>>>()?,
                 Some(_) => return Err(bad("field \"trigger_last_tick\" must be a map".into())),
@@ -7424,7 +7424,7 @@ impl OmenDomain {
                 None => BTreeMap::new(),
                 Some(Value::Map(m)) => m
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), v.as_str().ok_or_else(|| bad("trigger_condition_last must be strings".into()))?.to_string())))
+                    .map(|(k, v)| Ok((k.into(), v.as_str().ok_or_else(|| bad("trigger_condition_last must be strings".into()))?.to_string())))
                     .collect::<Result<BTreeMap<_, _>>>()?,
                 Some(_) => return Err(bad("field \"trigger_condition_last\" must be a map".into())),
             },
@@ -7463,7 +7463,7 @@ impl OmenDomain {
             last_epoch_work: EpochWork::default(),
             budget_use: match state.get("budget_use") {
                 None => BTreeMap::new(),
-                Some(Value::Map(m)) => m.iter().map(|(a, x)| Ok((a.clone(), (req_int(x, "period")?, req_int(x, "used")?)))).collect::<Result<_>>()?,
+                Some(Value::Map(m)) => m.iter().map(|(a, x)| Ok((a.into(), (req_int(x, "period")?, req_int(x, "used")?)))).collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"budget_use\" must be a map".into())),
             },
             continuation: match state.get("continuation") {
@@ -8222,6 +8222,7 @@ impl nexus::Provider for OmenDomain {
                 schema_version: 1,
             })
             .filter(|e| filter.matches(e))
+            .map(Into::into)
             .collect();
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("omen")? })
     }

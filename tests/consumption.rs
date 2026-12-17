@@ -119,7 +119,7 @@ fn an_instance_keeps_one_record_for_events_its_conditions_cannot_tell_apart_and_
         let mut cfg = DomainConfig::new("d", "w", 1);
         cfg.indexed_routing = indexed;
         let mut dom = OmenDomain::create_domain(cfg, pack, &w.capabilities()).unwrap();
-        let inst = dom.instantiate_graph("t:g", BTreeMap::from([("subject".to_string(), Value::from("ent:1"))]), "cmd:1").unwrap();
+        let inst = dom.instantiate_graph("t:g", BTreeMap::from([("subject".into(), Value::from("ent:1"))]), "cmd:1").unwrap();
         let records = |dom: &OmenDomain, t: &str| dom.instances[&inst].matched_events.iter().filter(|m| m.event_type == t).count();
         // Forty signals about the subject, each with a sequence number no condition reads, all pending: one record.
         for seq in 0..40 {
@@ -172,7 +172,7 @@ fn held_back(indexed: bool) -> (OmenDomain, ReferenceNarrativeWorld, String) {
     let mut cfg = DomainConfig::new("d", "w", 1);
     cfg.indexed_routing = indexed;
     let mut dom = OmenDomain::create_domain(cfg, pack, &w.capabilities()).unwrap();
-    let inst = dom.instantiate_graph("t:g", BTreeMap::from([("subject".to_string(), Value::from("ent:1"))]), "cmd:1").unwrap();
+    let inst = dom.instantiate_graph("t:g", BTreeMap::from([("subject".into(), Value::from("ent:1"))]), "cmd:1").unwrap();
     (dom, w, inst)
 }
 

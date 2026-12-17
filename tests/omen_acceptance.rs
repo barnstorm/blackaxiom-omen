@@ -438,7 +438,7 @@ fn at22_a_different_payload_under_the_same_id_is_rejected() {
     result(&mut dom, "cmd:r", &req, "completed").unwrap();
     let before = dom.state_hash();
     assert_eq!(result(&mut dom, "cmd:r", &req, "failed").unwrap_err().code, ErrorCode::DuplicateConflict);
-    assert_eq!(dom.instantiate_graph("t:g", BTreeMap::from([("x".to_string(), Value::from(1))]), "cmd:start").unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(dom.instantiate_graph("t:g", BTreeMap::from([("x".into(), Value::from(1))]), "cmd:start").unwrap_err().code, ErrorCode::DuplicateConflict);
     assert_eq!(dom.state_hash(), before, "rejected without a change");
 }
 

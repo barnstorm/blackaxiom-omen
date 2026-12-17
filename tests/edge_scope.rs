@@ -70,7 +70,7 @@ impl Rig {
         let insts = contexts
             .iter()
             .enumerate()
-            .map(|(i, ctx)| dom.instantiate_graph("t:g", ctx.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect::<BTreeMap<_, _>>(), &format!("cmd:start{i}")).unwrap())
+            .map(|(i, ctx)| dom.instantiate_graph("t:g", ctx.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect::<BTreeMap<_, _>>(), &format!("cmd:start{i}")).unwrap())
             .collect();
         Rig { w, dom, insts }
     }

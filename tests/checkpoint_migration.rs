@@ -21,7 +21,7 @@ fn body<'a>(cp: &'a Value) -> &'a Value {
     cp.get("body").unwrap()
 }
 
-fn map(v: &mut Value) -> &mut BTreeMap<String, Value> {
+fn map(v: &mut Value) -> &mut BTreeMap<nexus::Text, Value> {
     match v {
         Value::Map(m) => m,
         _ => unreachable!("a checkpoint is a map"),
@@ -189,7 +189,7 @@ fn pack(schema: u8) -> ContentPack {
         ("pack_id".into(), "t:pack".into()),
         ("version".into(), "1".into()),
         ("required_capabilities".into(), Value::List(vec!["state.query".into(), "history.read".into(), "action.submit".into(), "presentation.disclose".into()])),
-        ("graphs".into(), Value::Map(BTreeMap::from([("t:g".into(), graph)]))),
+        ("graphs".into(), Value::Map(BTreeMap::from([("t:g".into(), graph)]).into())),
     ]);
     if schema == 2 {
         map(&mut v).insert("schema_version".into(), 2.into());
@@ -443,7 +443,7 @@ fn the_checkpoints_the_format_1_engine_wrote_restore_through_the_declared_migrat
         for key in ["domain_id", "world_id", "content_hash"] {
             assert_eq!(body(&migrated).get(key), b.get(key), "{path} {key}");
         }
-        let ids = |v: &Value| -> Vec<String> { v.get("instances").and_then(Value::as_map).map(|m| m.keys().cloned().collect()).unwrap_or_default() };
+        let ids = |v: &Value| -> Vec<String> { v.get("instances").and_then(Value::as_map).map(|m| m.keys().map(|k| k.to_string()).collect()).unwrap_or_default() };
         assert_eq!(ids(body(&migrated).get("state").unwrap()), ids(b.get("state").unwrap()));
         let statuses = |v: &Value| -> Vec<String> {
             v.get("instances").and_then(Value::as_map).map(|m| m.values().map(|i| i.get("status").and_then(Value::as_str).unwrap().to_string()).collect()).unwrap_or_default()

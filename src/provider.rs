@@ -148,7 +148,7 @@ pub struct RefEntity {
     pub id: String,
     pub etype: String,
     pub available: bool,
-    pub attrs: BTreeMap<String, Value>,
+    pub attrs: BTreeMap<nexus::Text, Value>,
 }
 
 /// Standalone deterministic variable/entity world provider (spec 3, 29, AT-44).
@@ -162,7 +162,7 @@ pub struct ReferenceNarrativeWorld {
     pub entities: BTreeMap<String, RefEntity>,
     pub relationships: BTreeMap<(String, String, String), i64>,
     pub beliefs: BTreeMap<(String, String), bool>,
-    pub facts: BTreeMap<String, Value>,
+    pub facts: BTreeMap<nexus::Text, Value>,
     pub events: Vec<Event>,
     next_seq: u64,
     /// Optional fault injection: skip this sequence to test AT-33 history gap detection.

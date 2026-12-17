@@ -235,7 +235,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
         };
         for (arc_id, pol_val) in m {
             let s = pol_val.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("graph {graph_id}: arc_policies[{arc_id:?}] must be a string")))?;
-            g.arc_policies.insert(arc_id.clone(), parse_control_policy(&format!("{where_g} arc {arc_id}"), s)?);
+            g.arc_policies.insert(arc_id.to_string(), parse_control_policy(&format!("{where_g} arc {arc_id}"), s)?);
         }
     }
     if let Some(cf) = v.get("constraint_fallback").filter(|x| **x != Value::Null) {
@@ -267,12 +267,12 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             )?;
             let id = match t.get("id") {
                 None | Some(Value::Null) => format!("{graph_id}:trigger:{idx}"),
-                Some(Value::Str(s)) => s.clone(),
+                Some(Value::Str(s)) => s.to_string(),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_t}: id must be a string"))),
             };
             let event_type = match t.get("event_type") {
                 None | Some(Value::Null) => None,
-                Some(Value::Str(s)) => Some(s.clone()),
+                Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("trigger {id}: event_type must be a string"))),
             };
             let condition = match t.get("condition").filter(|c| **c != Value::Null) {
@@ -285,7 +285,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                     .iter()
                     .map(|(k, val)| {
                         val.as_str()
-                            .map(|s| (k.clone(), s.to_string()))
+                            .map(|s| (k.to_string(), s.to_string()))
                             .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("trigger {id}: context_map[{k:?}] must be a string")))
                     })
                     .collect::<Result<_>>()?,
@@ -536,12 +536,12 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             };
             let source_outcome = match e.get("source_outcome") {
                 None | Some(Value::Null) => None,
-                Some(Value::Str(s)) => Some(s.clone()),
+                Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("edge {eid}: source_outcome must be a string"))),
             };
             let token = match e.get("token") {
                 None | Some(Value::Null) => None,
-                Some(Value::Str(s)) => Some(s.clone()),
+                Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("edge {eid}: token must be a string"))),
             };
             let urgency_delta = match e.get("urgency_delta") {
@@ -594,12 +594,12 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             )?;
             let target_node = match c.get("target_node") {
                 None | Some(Value::Null) => None,
-                Some(Value::Str(s)) => Some(s.clone()),
+                Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: target_node must be a string"))),
             };
             let target_arc = match c.get("target_arc") {
                 None | Some(Value::Null) => None,
-                Some(Value::Str(s)) => Some(s.clone()),
+                Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: target_arc must be a string"))),
             };
             let scope = match c.get("scope") {
@@ -656,7 +656,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
             };
             let reason_code = match c.get("reason_code") {
                 None | Some(Value::Null) => "CONSTRAINT_BLOCKED".into(),
-                Some(Value::Str(s)) => s.clone(),
+                Some(Value::Str(s)) => s.to_string(),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("constraint {cid}: reason_code must be a string"))),
             };
             let expires_at_tick = match c.get("expires_at_tick").or_else(|| c.get("expiry")) {
@@ -724,12 +724,12 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                         },
                         target_node: match step.get("target_node") {
                             None | Some(Value::Null) => None,
-                            Some(Value::Str(s)) => Some(s.clone()),
+                            Some(Value::Str(s)) => Some(s.to_string()),
                             Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: escalation target_node must be a string"))),
                         },
                         activate_gate: match step.get("activate_gate") {
                             None | Some(Value::Null) => None,
-                            Some(Value::Str(s)) => Some(s.clone()),
+                            Some(Value::Str(s)) => Some(s.to_string()),
                             Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: escalation activate_gate must be a string"))),
                         },
                     });
@@ -776,7 +776,7 @@ pub fn parse_graph_def(graph_id: &str, v: &Value) -> Result<GraphDef> {
                     let st = ObligationStatus::parse(st_str).filter(|s| s.is_terminal()).ok_or_else(|| {
                         NexusError::new(ErrorCode::InvalidSchema, format!("obligation {oid}: disposition_states[{disp:?}] must be a terminal obligation status, not {st_str:?}"))
                     })?;
-                    map.insert(disp.clone(), st);
+                    map.insert(disp.to_string(), st);
                 }
                 g.obligation_disposition_states.insert(oid.clone(), map);
             }
@@ -877,7 +877,7 @@ fn parse_milestone_fallback(where_at: &str, v: &Value) -> Result<MilestoneFallba
         f @ Value::Map(_) => {
             reject_unknown_keys(where_at, f, &["set_gate"], &[])?;
             match f.get("set_gate") {
-                Some(Value::Str(gate)) if !gate.is_empty() => Ok(MilestoneFallback::SetGate { gate_id: gate.clone() }),
+                Some(Value::Str(gate)) if !gate.is_empty() => Ok(MilestoneFallback::SetGate { gate_id: gate.to_string() }),
                 _ => Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_at}: fallback map must be {{\"set_gate\": <gate id>}}"))),
             }
         }
@@ -891,8 +891,8 @@ fn parse_scripted_alternate(where_at: &str, v: &Value) -> Result<ScriptedAlterna
         m @ Value::Map(_) => {
             reject_unknown_keys(&format!("{where_at} alternate_disposition"), m, &["outcome", "set_gate"], &[])?;
             match (m.get("outcome"), m.get("set_gate")) {
-                (Some(Value::Str(out)), None) if !out.is_empty() => Ok(ScriptedAlternate::Outcome { outcome: out.clone() }),
-                (None, Some(Value::Str(gate))) if !gate.is_empty() => Ok(ScriptedAlternate::SetGate { gate_id: gate.clone() }),
+                (Some(Value::Str(out)), None) if !out.is_empty() => Ok(ScriptedAlternate::Outcome { outcome: out.to_string() }),
+                (None, Some(Value::Str(gate))) if !gate.is_empty() => Ok(ScriptedAlternate::SetGate { gate_id: gate.to_string() }),
                 _ => Err(NexusError::new(
                     ErrorCode::InvalidSchema,
                     format!("{where_at}: alternate_disposition must be \"fail\", {{\"outcome\": id}}, or {{\"set_gate\": id}}"),
@@ -947,7 +947,7 @@ fn parse_timeout(nd: &mut NodeDef, n: &Value) -> Result<()> {
     let text = |key: &str| -> Result<Option<String>> {
         match n.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::Str(s)) => Ok(Some(s.clone())),
+            Some(Value::Str(s)) => Ok(Some(s.to_string())),
             Some(_) => Err(bad(&format!("{key} must be a string"))),
         }
     };
@@ -1065,7 +1065,7 @@ fn parse_role(r: &Value) -> Result<RoleDef> {
     rd.distinct_from = str_list(&format!("role {rid}"), r, "distinct_from")?;
     rd.required_fact = match r.get("required_fact") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(fact)) => Some(fact.clone()),
+        Some(Value::Str(fact)) => Some(fact.to_string()),
         Some(_) => return Err(bad("required_fact must be a string".into())),
     };
     if let Some(h) = r.get("hold").filter(|h| **h != Value::Null) {
@@ -1076,7 +1076,7 @@ fn parse_role(r: &Value) -> Result<RoleDef> {
         }
         let reason = match h.get("reason") {
             None | Some(Value::Null) => String::new(),
-            Some(Value::Str(s)) => s.clone(),
+            Some(Value::Str(s)) => s.to_string(),
             Some(_) => return Err(bad("hold.reason must be a string".into())),
         };
         rd.hold = Some(crate::schema::RoleHold { refuses, reason });
@@ -1195,7 +1195,7 @@ fn parse_event_matched(v: &Value, event_type: String) -> Result<CondExpr> {
     reject_unknown_keys(&format!("cond event_matched({event_type})"), v, &["op", "event_type", "scope", "role", "payload_equals", "consume"], &[])?;
     let role_id = match v.get("role") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(role)) => Some(role.clone()),
+        Some(Value::Str(role)) => Some(role.to_string()),
         Some(_) => return Err(bad("role must be a role id".into())),
     };
     let scope = match v.get("scope") {
@@ -1213,12 +1213,12 @@ fn parse_event_matched(v: &Value, event_type: String) -> Result<CondExpr> {
     }
     let payload_equals = match v.get("payload_equals") {
         None | Some(Value::Null) => BTreeMap::new(),
-        Some(Value::Map(m)) => m.clone(),
+        Some(Value::Map(m)) => m.clone().into_inner(),
         Some(_) => return Err(bad("payload_equals must be an object of field and value".into())),
     };
     let consume = match v.get("consume") {
         None | Some(Value::Null) => None,
-        Some(Value::Str(c)) => Some(c.clone()),
+        Some(Value::Str(c)) => Some(c.to_string()),
         Some(_) => return Err(bad("consume names the consumption scope, a string".into())),
     };
     Ok(CondExpr::EventMatched { event_type, scope, role_id, payload_equals, consume })
@@ -1241,7 +1241,7 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
             let proposition = nexus::message::req_str(v, "proposition")?;
             let perspective = match v.get("perspective") {
                 None | Some(Value::Null) => "narrator".into(),
-                Some(Value::Str(s)) => s.clone(),
+                Some(Value::Str(s)) => s.to_string(),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "establish_assertion perspective must be a string")),
             };
             let kind = match v.get("kind") {
@@ -1297,10 +1297,10 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
                 action_type: nexus::message::req_str(v, "action")?,
                 actor_role: match v.get("actor") {
                     None | Some(Value::Null) => None,
-                    Some(Value::Str(s)) => Some(s.clone()),
+                    Some(Value::Str(s)) => Some(s.to_string()),
                     Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "request_world_action actor must be a string")),
                 },
-                parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+                parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new().into())),
             })
         }
         "request_disclosure" => {
@@ -1312,11 +1312,11 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
             )?;
             let audience_id = nexus::message::req_str(v, "audience")?;
             let content_ref = nexus::message::req_str(v, "content")?;
-            let parameters = v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new()));
+            let parameters = v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new().into()));
             let permitted_facts = str_list("effect request_disclosure", v, "permitted_facts")?;
             let perspective = match v.get("perspective") {
                 None | Some(Value::Null) => None,
-                Some(Value::Str(s)) => Some(s.clone()),
+                Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "request_disclosure perspective must be a string")),
             };
             let ack_schema = match v.get("ack_schema") {
@@ -1351,7 +1351,7 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
             let new_proposition = nexus::message::req_str(v, "new")?;
             let perspective = match v.get("perspective") {
                 None | Some(Value::Null) => "narrator".into(),
-                Some(Value::Str(s)) => s.clone(),
+                Some(Value::Str(s)) => s.to_string(),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "supersede_assertion perspective must be a string")),
             };
             let kind = match v.get("kind") {
@@ -1378,7 +1378,7 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
             reject_unknown_keys("effect request_host_task", v, &["type", "task", "parameters"], &[])?;
             Ok(NarrativeEffect::RequestHostTask {
                 task_type: nexus::message::req_str(v, "task")?,
-                parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+                parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new().into())),
             })
         }
         "adjust_urgency" => {
@@ -1392,7 +1392,7 @@ fn parse_effect(v: &Value) -> Result<NarrativeEffect> {
 fn parse_failure_policy(nid: &str, v: &Value) -> Result<FailurePolicy> {
     let bad = |what: String| Err(NexusError::new(ErrorCode::InvalidSchema, format!("node {nid}: failure_policy {what}")));
     let kind = match v {
-        Value::Str(k) => k.clone(),
+        Value::Str(k) => k.to_string(),
         Value::Map(_) => match v.get("kind").and_then(Value::as_str) {
             Some(k) => k.to_string(),
             None => return bad("needs a kind".into()),
@@ -1423,7 +1423,7 @@ fn parse_failure_policy(nid: &str, v: &Value) -> Result<FailurePolicy> {
         "substitute" => {
             let role = match v.get("role") {
                 None | Some(Value::Null) => String::new(),
-                Some(Value::Str(s)) => s.clone(),
+                Some(Value::Str(s)) => s.to_string(),
                 Some(_) => return bad("substitute role must be a string".into()),
             };
             let max_substitutions = match v.get("max_substitutions") {
@@ -1440,7 +1440,7 @@ fn parse_failure_policy(nid: &str, v: &Value) -> Result<FailurePolicy> {
 fn parse_late_result_policy(where_at: &str, v: &Value) -> Result<LateResultPolicy> {
     let bad = |what: String| Err(NexusError::new(ErrorCode::InvalidSchema, format!("{where_at}: late_result_policy {what}")));
     let kind = match v {
-        Value::Str(k) => k.clone(),
+        Value::Str(k) => k.to_string(),
         Value::Map(_) => match v.get("kind").and_then(Value::as_str) {
             Some(k) => k.to_string(),
             None => return bad("needs a kind".into()),
@@ -1467,7 +1467,7 @@ fn parse_late_result_policy(where_at: &str, v: &Value) -> Result<LateResultPolic
                 proposition: prop.into(),
                 perspective: match v.get("perspective") {
                     None | Some(Value::Null) => "narrator".into(),
-                    Some(Value::Str(s)) => s.clone(),
+                    Some(Value::Str(s)) => s.to_string(),
                     Some(_) => return bad("establish_assertion perspective must be a string".into()),
                 },
             }),
@@ -1486,7 +1486,7 @@ fn parse_late_result_policy(where_at: &str, v: &Value) -> Result<LateResultPolic
                 Some(a) if !a.is_empty() => a.to_string(),
                 _ => return bad("compensate needs a non-empty \"action\"".into()),
             };
-            let parameters = v.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new()));
+            let parameters = v.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new().into()));
             Ok(LateResultPolicy::Compensate { target_adapter: target_adapter.into(), action_type, parameters })
         }
         other => bad(format!("{other:?} is not journal_only, set_gate, establish_assertion, or compensate")),

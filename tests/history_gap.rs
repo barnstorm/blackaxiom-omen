@@ -83,7 +83,7 @@ impl nexus::Provider for JournalWorld {
         }
         // `limit` bounds the range examined, in sequence order.
         let end = through.unwrap_or(self.head).min(after.saturating_add(limit as u64));
-        let events = self.journal.range((after + 1)..).take_while(|(s, _)| **s <= end).map(|(_, e)| e).filter(|e| event_readable(e, observer) && filter.matches(e)).cloned().collect();
+        let events = self.journal.range((after + 1)..).take_while(|(s, _)| **s <= end).map(|(_, e)| e).filter(|e| event_readable(e, observer) && filter.matches(e)).cloned().map(Into::into).collect();
         // What the observer may not read is left out; the page's cursor is still the end of the range (I-16).
         Ok(EventPage { events, next_cursor: end, frontier: self.frontier() })
     }

@@ -406,7 +406,7 @@ pub struct GraphInstance {
     pub instance_id: String,
     pub graph_id: String,
     pub status: InstanceStatus,
-    pub context: BTreeMap<String, Value>,
+    pub context: BTreeMap<nexus::Text, Value>,
     /// Instance-scoped role bindings (spec 11: `BindingScope::Instance`).
     pub bindings: BTreeMap<String, BindingRecord>,
     /// Arc-scoped role bindings: `arc_id -> (role_id -> BindingRecord)` (spec 11: `BindingScope::Arc`).
@@ -468,20 +468,20 @@ impl GraphInstance {
         let disclosures: BTreeSet<(&str, &str)> = self.disclosures.iter().map(|d| (d.audience_id.as_str(), d.content_ref.as_str())).collect();
         Value::map([
             ("status", self.status.as_str().into()),
-            ("bindings", Value::Map(self.bindings.iter().map(|(r, b)| (r.clone(), strs(b.entities.iter().cloned()))).collect())),
+            ("bindings", Value::Map(self.bindings.iter().map(|(r, b)| (r.into(), strs(b.entities.iter().cloned()))).collect())),
             ("blocked_milestones", strs(self.blocked_milestones.iter().cloned())),
             ("gates", strs(self.active_gates.iter().cloned())),
             ("assertions", Value::List(assertions.into_iter().map(|(p, v)| Value::List(vec![p.into(), v.into()])).collect())),
             ("obligations", Value::List(obligations)),
-            ("suspensions", Value::Map(self.node_suspensions.iter().map(|(n, t)| (n.clone(), strs(t.iter().cloned()))).collect())),
-            ("consumed", Value::Map(self.consumed_events.iter().map(|(c, ids)| (c.clone(), strs(ids.iter().cloned()))).collect())),
+            ("suspensions", Value::Map(self.node_suspensions.iter().map(|(n, t)| (n.into(), strs(t.iter().cloned()))).collect())),
+            ("consumed", Value::Map(self.consumed_events.iter().map(|(c, ids)| (c.into(), strs(ids.iter().cloned()))).collect())),
             ("disclosures", Value::List(disclosures.into_iter().map(|(a, c)| Value::List(vec![a.into(), c.into()])).collect())),
             ("repeat_keys", strs(self.repeat_selected_counts.keys().cloned())),
             ("in_flight", strs(in_flight.into_iter().map(str::to_string))),
         ])
     }
 
-    pub fn new(instance_id: &str, graph_id: &str, context: BTreeMap<String, Value>) -> Self {
+    pub fn new(instance_id: &str, graph_id: &str, context: BTreeMap<nexus::Text, Value>) -> Self {
         GraphInstance {
             instance_id: instance_id.into(),
             graph_id: graph_id.into(),
@@ -539,14 +539,14 @@ fn str_set(v: &Value) -> Result<BTreeSet<String>> {
 
 fn str_lists(v: &Value) -> Result<BTreeMap<String, Vec<String>>> {
     match v {
-        Value::Map(m) => m.iter().map(|(k, x)| Ok((k.clone(), str_list(x)?))).collect(),
+        Value::Map(m) => m.iter().map(|(k, x)| Ok((k.into(), str_list(x)?))).collect(),
         _ => Err(bad("expected a map of lists of strings")),
     }
 }
 
 /// A map of integers, each widened to `i64` on the way out and checked for range on the way back.
 fn ints<T: Into<i64> + Copy>(m: &BTreeMap<String, T>) -> Value {
-    Value::Map(m.iter().map(|(k, v)| (k.clone(), (*v).into().into())).collect())
+    Value::Map(m.iter().map(|(k, v)| (k.into(), (*v).into().into())).collect())
 }
 
 fn ints_back<T: TryFrom<i64>>(v: &Value) -> Result<BTreeMap<String, T>> {
@@ -554,7 +554,7 @@ fn ints_back<T: TryFrom<i64>>(v: &Value) -> Result<BTreeMap<String, T>> {
         Value::Map(m) => m.iter().map(|(k, x)| {
             let i = x.as_int().ok_or_else(|| bad("expected a map of integers"))?;
             let t = T::try_from(i).map_err(|_| bad("integer out of range"))?;
-            Ok((k.clone(), t))
+            Ok((k.into(), t))
         }).collect(),
         _ => Err(bad("expected a map of integers")),
     }
@@ -572,7 +572,7 @@ fn req_bool(v: &Value, key: &str) -> Result<bool> {
 fn opt_str(v: &Value, key: &str) -> Result<Option<String>> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Str(s)) => Ok(Some(s.clone())),
+        Some(Value::Str(s)) => Ok(Some(s.to_string())),
         Some(_) => Err(bad(&format!("field {key:?} must be a string or null"))),
     }
 }
@@ -594,7 +594,7 @@ fn records<T>(v: &Value, key: &str, read: impl Fn(&Value) -> Result<T>) -> Resul
 pub(crate) fn record_map<T, M: FromIterator<(String, T)>>(v: &Value, key: &str, read: impl Fn(&Value) -> Result<T>) -> Result<M> {
     match v.get(key) {
         None => Err(bad(&format!("missing field {key:?}"))),
-        Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), read(x)?))).collect(),
+        Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.into(), read(x)?))).collect(),
         Some(_) => Err(bad(&format!("field {key:?} must be a map"))),
     }
 }
@@ -634,7 +634,7 @@ impl Occurrence {
             ("node_id", self.node_id.as_str().into()),
             ("status", self.status.as_str().into()),
             ("outcome", self.outcome_id.as_deref().map_or(Value::Null, Value::from)),
-            ("bindings", Value::Map(self.bindings.iter().map(|(r, e)| (r.clone(), strs(e.iter().cloned()))).collect())),
+            ("bindings", Value::Map(self.bindings.iter().map(|(r, e)| (r.into(), strs(e.iter().cloned()))).collect())),
             ("selected_tick", self.selected_tick.into()),
             ("deadline_tick", self.deadline_tick.map_or(Value::Null, |t| t.into())),
             ("exclusion_keys", strs(self.exclusion_keys.iter().cloned())),
@@ -793,7 +793,7 @@ impl ObligationRecord {
             if !self.relevant_bindings.is_empty() {
                 m.insert(
                     "relevant_bindings".into(),
-                    Value::Map(self.relevant_bindings.iter().map(|(r, ents)| (r.clone(), strs(ents.iter().cloned()))).collect()),
+                    Value::Map(self.relevant_bindings.iter().map(|(r, ents)| (r.into(), strs(ents.iter().cloned()))).collect()),
                 );
             }
         }
@@ -803,7 +803,7 @@ impl ObligationRecord {
     pub fn from_value(v: &Value) -> Result<Self> {
         let relevant_bindings = match v.get("relevant_bindings") {
             None | Some(Value::Null) => BTreeMap::new(),
-            Some(Value::Map(m)) => m.iter().map(|(r, xs)| Ok((r.clone(), str_list(xs)?))).collect::<Result<_>>()?,
+            Some(Value::Map(m)) => m.iter().map(|(r, xs)| Ok((r.to_string(), str_list(xs)?))).collect::<Result<_>>()?,
             Some(_) => return Err(bad("field \"relevant_bindings\" must be a map")),
         };
         Ok(ObligationRecord {
@@ -985,8 +985,8 @@ impl GraphInstance {
             ("id", self.instance_id.as_str().into()),
             ("graph_id", self.graph_id.as_str().into()),
             ("status", self.status.as_str().into()),
-            ("context", Value::Map(self.context.clone())),
-            ("bindings", Value::Map(self.bindings.iter().map(|(r, b)| (r.clone(), b.to_value())).collect())),
+            ("context", Value::Map(self.context.clone().into())),
+            ("bindings", Value::Map(self.bindings.iter().map(|(r, b)| (r.into(), b.to_value())).collect())),
             ("occurrences", Value::List(self.occurrences.values().map(Occurrence::to_value).collect())),
             ("obligations", Value::List(self.obligations.values().map(ObligationRecord::to_value).collect())),
             ("assertions", Value::List(self.assertions.values().map(AssertionRecord::to_value).collect())),
@@ -1010,10 +1010,10 @@ impl GraphInstance {
             }
         }
         // Written only when a node holds a token, so an instance with none has the form it always had.
-        let suspended: BTreeMap<String, Value> = self.node_suspensions.iter().filter(|(_, t)| !t.is_empty()).map(|(n, t)| (n.clone(), strs(t.iter().cloned()))).collect();
+        let suspended: BTreeMap<nexus::Text, Value> = self.node_suspensions.iter().filter(|(_, t)| !t.is_empty()).map(|(n, t)| (n.into(), strs(t.iter().cloned()))).collect();
         if !suspended.is_empty() {
             if let Value::Map(m) = &mut val {
-                m.insert("node_suspensions".into(), Value::Map(suspended));
+                m.insert("node_suspensions".into(), Value::Map(suspended.into()));
             }
         }
         if !self.eligible_since.is_empty() {
@@ -1035,7 +1035,7 @@ impl GraphInstance {
         // Likewise only when an event has been consumed.
         if !self.consumed_events.is_empty() {
             if let Value::Map(m) = &mut val {
-                m.insert("consumed_events".into(), Value::Map(self.consumed_events.iter().map(|(c, ids)| (c.clone(), strs(ids.iter().cloned()))).collect()));
+                m.insert("consumed_events".into(), Value::Map(self.consumed_events.iter().map(|(c, ids)| (c.into(), strs(ids.iter().cloned()))).collect()));
             }
         }
         if !self.arc_bindings.is_empty() {
@@ -1045,7 +1045,7 @@ impl GraphInstance {
                     Value::Map(
                         self.arc_bindings
                             .iter()
-                            .map(|(arc, roles)| (arc.clone(), Value::Map(roles.iter().map(|(r, b)| (r.clone(), b.to_value())).collect())))
+                            .map(|(arc, roles)| (arc.into(), Value::Map(roles.iter().map(|(r, b)| (r.into(), b.to_value())).collect())))
                             .collect(),
                     ),
                 );
@@ -1054,7 +1054,7 @@ impl GraphInstance {
         // Likewise only when events are left in the world's journal.
         if !self.paged_events.is_empty() {
             if let Value::Map(m) = &mut val {
-                m.insert("paged_events".into(), Value::Map(self.paged_events.iter().map(|(k, r)| (k.clone(), r.to_value())).collect()));
+                m.insert("paged_events".into(), Value::Map(self.paged_events.iter().map(|(k, r)| (k.into(), r.to_value())).collect()));
             }
         }
         val
@@ -1072,13 +1072,13 @@ impl GraphInstance {
             instance_id: req_str(v, "id")?,
             graph_id: req_str(v, "graph_id")?,
             status: status(v, "status", InstanceStatus::parse, "instance status")?,
-            context,
+            context: context.into_inner(),
             bindings: record_map(v, "bindings", BindingRecord::from_value)?,
             arc_bindings: match v.get("arc_bindings") {
                 None => BTreeMap::new(),
                 Some(Value::Map(m)) => m
                     .iter()
-                    .map(|(arc, rm)| Ok((arc.clone(), record_map(&Value::map([("r", rm.clone())]), "r", BindingRecord::from_value)?)))
+                    .map(|(arc, rm)| Ok((arc.into(), record_map(&Value::map([("r", rm.clone())]), "r", BindingRecord::from_value)?)))
                     .collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"arc_bindings\" must be a map")),
             },
@@ -1102,18 +1102,18 @@ impl GraphInstance {
             },
             paged_events: match v.get("paged_events") {
                 None => BTreeMap::new(),
-                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), PagedRun::from_value(x)?))).collect::<Result<_>>()?,
+                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.into(), PagedRun::from_value(x)?))).collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"paged_events\" must be a map")),
             },
             processed_edge_keys: str_set(req(v, "processed_edge_keys")?)?,
             node_suspensions: match v.get("node_suspensions") {
                 None => BTreeMap::new(),
-                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), str_set(x)?))).collect::<Result<_>>()?,
+                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.into(), str_set(x)?))).collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"node_suspensions\" must be a map")),
             },
             consumed_events: match v.get("consumed_events") {
                 None => BTreeMap::new(),
-                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.clone(), str_set(x)?))).collect::<Result<_>>()?,
+                Some(Value::Map(m)) => m.iter().map(|(k, x)| Ok((k.into(), str_set(x)?))).collect::<Result<_>>()?,
                 Some(_) => return Err(bad("field \"consumed_events\" must be a map")),
             },
             terminal_outcome: opt_str(v, "terminal_outcome")?,

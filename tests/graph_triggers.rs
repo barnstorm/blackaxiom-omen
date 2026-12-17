@@ -402,10 +402,10 @@ fn a_template_loaded_from_data_is_started_by_the_event_it_declares_with_its_cont
     assert_eq!((dom.instances.len(), r.occurrences_selected), (1, 1));
     let inst = dom.instances.values().next().unwrap();
     let expected_context = BTreeMap::from([
-        ("accuser".to_string(), Value::from("person:guard")),
-        ("place".to_string(), Value::from("loc:market")),
-        ("report".to_string(), Value::from(theft.as_str())),
-        ("suspect".to_string(), Value::from("person:alice")),
+        ("accuser".into(), Value::from("person:guard")),
+        ("place".into(), Value::from("loc:market")),
+        ("report".into(), Value::from(theft.as_str())),
+        ("suspect".into(), Value::from("person:alice")),
     ]);
     assert_eq!((inst.graph_id.as_str(), &inst.context), ("example:theft_inquiry", &expected_context));
     assert_eq!((inst.bindings["example:suspect"].entities.clone(), inst.bindings["example:accuser"].entities.clone()), (vec!["person:alice".to_string()], vec!["person:guard".to_string()]));
@@ -669,7 +669,7 @@ fn a_context_entity_of_the_wrong_type_is_not_bound_and_starts_nothing() {
     assert_eq!(decision.reason, "ROLE_CONSTRAINT: context role example:suspect entity loc:docks is of the wrong entity type; the role takes person");
 
     // Started by a host, with the same context: the role is not bound and the node is not selected.
-    let ctx = BTreeMap::from([("suspect".to_string(), Value::from("loc:docks")), ("place".to_string(), Value::from("loc:market"))]);
+    let ctx = BTreeMap::from([("suspect".into(), Value::from("loc:docks")), ("place".into(), Value::from("loc:market"))]);
     let inst = dom.instantiate_graph("example:triggered_inquiry", ctx, "cmd:start").unwrap();
     let r = dom.process_epoch(&world, 16).unwrap();
     assert_eq!(r.occurrences_selected, 0);
@@ -678,7 +678,7 @@ fn a_context_entity_of_the_wrong_type_is_not_bound_and_starts_nothing() {
     let why = r.deferred.iter().find(|(i, n, _)| *i == inst && n == "example:open_case").map(|(_, _, w)| w.clone()).unwrap();
     assert_eq!(why, "BINDING_UNAVAILABLE: context role example:suspect entity loc:docks is of the wrong entity type; the role takes person");
     // The right type binds.
-    let ctx = BTreeMap::from([("suspect".to_string(), Value::from("person:alice")), ("place".to_string(), Value::from("loc:market"))]);
+    let ctx = BTreeMap::from([("suspect".into(), Value::from("person:alice")), ("place".into(), Value::from("loc:market"))]);
     let good = dom.instantiate_graph("example:triggered_inquiry", ctx, "cmd:good").unwrap();
     dom.process_epoch(&world, 16).unwrap();
     assert_eq!(dom.instances[&good].bindings["example:suspect"].entities, vec!["person:alice".to_string()]);

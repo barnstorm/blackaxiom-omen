@@ -67,7 +67,7 @@ fn a_restored_domain_is_the_saved_one_and_its_next_epoch_is_the_originals() {
     assert_eq!(b.instances[&inst].bindings["example:witness"].entities, vec!["person:w1".to_string()]);
     assert_eq!(b.read_pending_requests(None), a.read_pending_requests(None));
     assert_eq!(Provider::status(&b, "cmd:inst").unwrap(), Provider::status(&a, "cmd:inst").unwrap());
-    let again = Value::map([("graph_id", "example:inquiry".into()), ("context", Value::Map(BTreeMap::from([("reviewer_id".into(), "person:reviewer".into())])))]);
+    let again = Value::map([("graph_id", "example:inquiry".into()), ("context", Value::Map(BTreeMap::from([("reviewer_id".into(), "person:reviewer".into())]).into()))]);
     assert_eq!(b.submit_input("cmd:inst", "core:instantiate_graph", None, again).unwrap().message, inst, "the saved receipt answers the same command again");
     assert_eq!(Provider::get_frontier(&b, "omen").unwrap(), Provider::get_frontier(&a, "omen").unwrap());
     let host = Observer::unrestricted("host");

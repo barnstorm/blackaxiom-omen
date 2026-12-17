@@ -100,8 +100,8 @@ impl Case {
         let mut cfg = DomainConfig::new("dom:court", "world:court", 1);
         cfg.indexed_routing = indexed;
         let mut dom = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
-        let petty = dom.instantiate_graph("example:petty", BTreeMap::from([("subject".to_string(), Value::from("person:p"))]), "start:petty").unwrap();
-        let grave = dom.instantiate_graph("example:grave", BTreeMap::from([("subject".to_string(), Value::from("person:g"))]), "start:grave").unwrap();
+        let petty = dom.instantiate_graph("example:petty", BTreeMap::from([("subject".into(), Value::from("person:p"))]), "start:petty").unwrap();
+        let grave = dom.instantiate_graph("example:grave", BTreeMap::from([("subject".into(), Value::from("person:g"))]), "start:grave").unwrap();
         assert!(petty < grave, "the petty suit is first in instance order");
         Case { world, dom, petty, grave, command: 0 }
     }

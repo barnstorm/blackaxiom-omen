@@ -54,7 +54,7 @@ impl Pair {
     /// Starts an instance of `graph` about `subject` in both domains.
     fn start(&mut self, graph: &str, subject: &str) -> String {
         let command = self.next_command();
-        let ids: Vec<String> = self.doms.iter_mut().map(|d| d.instantiate_graph(graph, BTreeMap::from([("subject".to_string(), Value::from(subject))]), &command).unwrap()).collect();
+        let ids: Vec<String> = self.doms.iter_mut().map(|d| d.instantiate_graph(graph, BTreeMap::from([("subject".into(), Value::from(subject))]), &command).unwrap()).collect();
         assert_eq!(ids[INDEXED], ids[FULL]);
         ids[FULL].clone()
     }

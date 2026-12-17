@@ -234,7 +234,7 @@ impl WorldView for ProviderView<'_> {
         // The world's events as the observer may read them, unchanged: one event type (rule 2).
         // The world's journal through the contract (NEXUS §8): bounded by any pinned historical frontier cursor.
         let through = self.frontier.as_ref().map(|f| f.cursor);
-        self.provider.read_events(nexus::journal::WORLD, after_cursor, through, &nexus::EventFilter::any(), &self.observer, self.page_size).map(|page| page.events).unwrap_or_default()
+        self.provider.read_events(nexus::journal::WORLD, after_cursor, through, &nexus::EventFilter::any(), &self.observer, self.page_size).map(|page| page.events.into_iter().map(nexus::Shared::into_inner).collect()).unwrap_or_default()
     }
 
     fn events_page_since(&self, after_cursor: u64) -> Result<(Vec<nexus::Event>, u64)> {
@@ -243,7 +243,7 @@ impl WorldView for ProviderView<'_> {
         // read (NEXUS §10, I-16). ProviderUnavailable, HistoryGap, and StaleCursor surface directly (spec 20, 22.2).
         let through = self.frontier.as_ref().map(|f| f.cursor);
         let (events, next_cursor) = match self.provider.read_events(nexus::journal::WORLD, after_cursor, through, &nexus::EventFilter::any(), &self.observer, self.page_size) {
-            Ok(page) => (page.events, page.next_cursor),
+            Ok(page) => (page.events.into_iter().map(nexus::Shared::into_inner).collect(), page.next_cursor),
             Err(e) if e.code == ErrorCode::StaleCursor => {
                 let mut slot = self.expired_reason.borrow_mut();
                 if slot.is_none() {
@@ -379,7 +379,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
         let issuer = payload.get("issuer_id").and_then(Value::as_str).map(str::to_string);
         let expected_rev = match payload.get("expected_revision") {
             Some(Value::Int(n)) if *n >= 0 => Some(format!("r{n}")),
-            Some(Value::Str(s)) => Some(s.clone()),
+            Some(Value::Str(s)) => Some(s.to_string()),
             _ => None,
         };
         self.submit_input_internal(

@@ -119,7 +119,7 @@ impl Provider for FaultyWorldProvider {
         let mut evs: Vec<Event> = self.events.iter().filter(|e| e.sequence > after && through.map_or(true, |t| e.sequence <= t)).cloned().collect();
         evs.truncate(limit);
         let next_cursor = evs.last().map_or(after, |e| e.sequence);
-        Ok(nexus::provider::EventPage { events: evs, next_cursor, frontier: self.frontier() })
+        Ok(nexus::provider::EventPage { events: evs.into_iter().map(Into::into).collect(), next_cursor, frontier: self.frontier() })
     }
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
         self.submit_count += 1;

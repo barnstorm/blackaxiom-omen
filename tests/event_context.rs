@@ -244,7 +244,7 @@ fn an_event_about_whoever_holds_a_role_now_satisfies_it_whenever_it_arrived() {
     pack.add_graph(graph("example:open_role", true));
     pack.add_graph(graph("example:pinned_role", false));
     let mut dom = OmenDomain::create_domain(DomainConfig::new("dom:rebind", "world:rebind", 1), pack, &world.capabilities).unwrap();
-    let context = || BTreeMap::from([("witness".to_string(), Value::from("person:a"))]);
+    let context = || BTreeMap::from([("witness".into(), Value::from("person:a"))]);
     let open = dom.instantiate_graph("example:open_role", context(), "start:open").unwrap();
     let pinned = dom.instantiate_graph("example:pinned_role", context(), "start:pinned").unwrap();
     let heard_by = |dom: &OmenDomain, inst: &str| dom.instances[inst].occurrences.values().map(|o| o.bindings["example:witness"][0].clone()).collect::<Vec<_>>();
@@ -359,7 +359,7 @@ fn globally_scoped_conditions_still_receive_global_events_and_survive_restore() 
         .instantiate_graph("example:global_watch", BTreeMap::new(), "cmd:g1")
         .expect("inst");
     let other = dom
-        .instantiate_graph("example:global_watch", BTreeMap::from([("subject".to_string(), Value::from("person:elsewhere"))]), "cmd:g2")
+        .instantiate_graph("example:global_watch", BTreeMap::from([("subject".into(), Value::from("person:elsewhere"))]), "cmd:g2")
         .expect("another instance, about someone the event does not name");
 
     world.advance_tick(1);
@@ -413,8 +413,8 @@ fn a_contextual_event_condition_is_loaded_from_data_under_one_name() {
     let by_instance = r#"{"op": "event_matched", "event_type": "example:report_found", "scope": "instance"}"#;
     let anywhere = r#"{"op": "event_matched", "event_type": "example:report_found", "payload_equals": {"severity": "high"}}"#;
     let node = |g: &GraphDef| g.nodes["example:hears"].eligibility.clone();
-    let high = BTreeMap::from([("severity".to_string(), Value::from("high"))]);
-    let matched = |scope, role_id: Option<&str>, payload_equals: &BTreeMap<String, Value>| CondExpr::EventMatched {
+    let high = BTreeMap::from([("severity".into(), Value::from("high"))]);
+    let matched = |scope, role_id: Option<&str>, payload_equals: &BTreeMap<nexus::Text, Value>| CondExpr::EventMatched {
         event_type: "example:report_found".into(),
         scope,
         role_id: role_id.map(str::to_string),

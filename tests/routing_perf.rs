@@ -37,7 +37,7 @@ fn matched(event_type: &str, scope: EventScope, role: Option<&str>, payload: &[(
         event_type: event_type.into(),
         scope,
         role_id: role.map(str::to_string),
-        payload_equals: payload.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect(),
+        payload_equals: payload.iter().map(|(k, v)| (k.into(), Value::from(*v))).collect(),
         consume: None,
     }
 }
@@ -217,7 +217,7 @@ fn volatile() -> GraphDef {
         event_type: "example:ping".into(),
         scope: EventScope::Instance,
         role_id: None,
-        payload_equals: BTreeMap::from([("tag".to_string(), Value::from("match"))]),
+        payload_equals: BTreeMap::from([("tag".into(), Value::from("match"))]),
         consume: Some("example:tallied".into()),
     };
     tally.outcomes = vec![outcome("ok", CondExpr::Lit(TriBool::True), 1, vec![])];
@@ -590,7 +590,7 @@ fn run_pack_sampled(pack: ContentPack, indexed: bool, ticks: usize, samples: &[u
     set_path(&mut cfg, indexed);
     let mut dom = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
     for i in 0..INSTANCES {
-        dom.instantiate_graph(&format!("example:watch_{}", i % 10), BTreeMap::from([("subject".to_string(), Value::from(format!("ent:{i}")))]), &format!("start:{i}")).unwrap();
+        dom.instantiate_graph(&format!("example:watch_{}", i % 10), BTreeMap::from([("subject".into(), Value::from(format!("ent:{i}")))]), &format!("start:{i}")).unwrap();
     }
     let mut rng = Lcg(28);
     let mut run = Run { latencies_us: Vec::with_capacity(ticks), state_bytes: Vec::new(), selected: 0, work: Work::default(), journal_len: 0, state_hash: String::new(), total_ms: 0.0 };

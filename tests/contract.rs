@@ -91,7 +91,7 @@ impl Provider for TinyWorld {
     }
     fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, o: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
         assert_eq!(scope, nexus::journal::WORLD, "the mock keeps the world journal");
-        let events = self.events.iter().filter(|e| e.sequence > after && through.map_or(true, |t| e.sequence <= t)).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e)).cloned().collect();
+        let events = self.events.iter().filter(|e| e.sequence > after && through.map_or(true, |t| e.sequence <= t)).take(limit).filter(|e| o.may_read(&e.visibility) && filter.matches(e)).cloned().map(Into::into).collect();
         Ok(nexus::provider::EventPage { events, next_cursor: self.events.len() as u64, frontier: self.frontier() })
     }
 }
@@ -658,7 +658,7 @@ fn om_r03_t2_indexed_and_reference_processing_match_through_provider_view_and_na
             let mut evs: Vec<Event> = self.w.events_since(after).into_iter().filter(|e| through.map_or(true, |t| e.sequence <= t)).collect();
             evs.truncate(limit);
             let next_cursor = evs.last().map_or(after, |e| e.sequence);
-            Ok(nexus::provider::EventPage { events: evs, next_cursor, frontier: self.get_frontier("world")? })
+            Ok(nexus::provider::EventPage { events: evs.into_iter().map(Into::into).collect(), next_cursor, frontier: self.get_frontier("world")? })
         }
         fn submit(&mut self, _i: &Intent) -> Result<nexus::Receipt> {
             Err(nexus::NexusError::new(nexus::ErrorCode::Unsupported, "read-only"))
@@ -756,8 +756,8 @@ fn om_r03_t1_provider_view_resumes_unfinished_epoch_at_old_frontier_and_falls_ba
         tick: Tick,
         rev: u64,
         events: Vec<Event>,
-        facts: BTreeMap<String, Value>,
-        snapshots: BTreeMap<String, (Tick, u64, BTreeMap<String, Value>)>,
+        facts: BTreeMap<nexus::Text, Value>,
+        snapshots: BTreeMap<String, (Tick, u64, BTreeMap<nexus::Text, Value>)>,
         retain_history: bool,
         historical_queries_seen: std::cell::Cell<usize>,
     }
@@ -831,7 +831,7 @@ fn om_r03_t1_provider_view_resumes_unfinished_epoch_at_old_frontier_and_falls_ba
             };
             let items = match SharedQuery::try_from_value(q)? {
                 Some(SharedQuery::WorldFact { predicate, .. }) => {
-                    facts.get(&predicate).map(|v| Value::map([("value", v.clone())])).into_iter().collect()
+                    facts.get(predicate.as_str()).map(|v| Value::map([("value", v.clone())])).into_iter().collect()
                 }
                 _ => vec![],
             };
@@ -841,7 +841,7 @@ fn om_r03_t1_provider_view_resumes_unfinished_epoch_at_old_frontier_and_falls_ba
             let mut evs: Vec<Event> = self.events.iter().filter(|e| e.sequence > after && through.map_or(true, |t| e.sequence <= t)).cloned().collect();
             evs.truncate(limit);
             let next_cursor = evs.last().map_or(after, |e| e.sequence);
-            Ok(nexus::provider::EventPage { events: evs, next_cursor, frontier: self.frontier() })
+            Ok(nexus::provider::EventPage { events: evs.into_iter().map(Into::into).collect(), next_cursor, frontier: self.frontier() })
         }
         fn submit(&mut self, _i: &Intent) -> Result<nexus::Receipt> {
             Err(nexus::NexusError::new(nexus::ErrorCode::Unsupported, "read-only"))
@@ -1060,7 +1060,7 @@ fn an_epoch_s_reads_are_bound_to_the_frontier_it_read_first() {
                     schema_version: 1,
                 });
             }
-            Ok(EventPage { events, next_cursor: cur.max(after), frontier: self.cur_frontier() })
+            Ok(EventPage { events: events.into_iter().map(Into::into).collect(), next_cursor: cur.max(after), frontier: self.cur_frontier() })
         }
     }
 
@@ -1194,7 +1194,7 @@ fn a_failed_world_read_is_PROVIDER_UNAVAILABLE() {
             let mut evs: Vec<Event> = self.w.events_since(after).into_iter().filter(|e| through.map_or(true, |t| e.sequence <= t)).collect();
             evs.truncate(limit);
             let next_cursor = evs.last().map_or(after, |e| e.sequence);
-            Ok(EventPage { events: evs, next_cursor, frontier: self.get_frontier("world")? })
+            Ok(EventPage { events: evs.into_iter().map(Into::into).collect(), next_cursor, frontier: self.get_frontier("world")? })
         }
     }
 

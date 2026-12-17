@@ -114,7 +114,7 @@ fn om_r03_t3_all_six_surfaces_filter_and_redact_restricted_facts() {
             let mut evs: Vec<nexus::Event> = self.w.events_since(after).into_iter().filter(|e| through.map_or(true, |t| e.sequence <= t)).collect();
             evs.truncate(limit);
             let next_cursor = evs.last().map_or(after, |e| e.sequence);
-            Ok(nexus::provider::EventPage { events: evs, next_cursor, frontier: self.get_frontier("world")? })
+            Ok(nexus::provider::EventPage { events: evs.into_iter().map(Into::into).collect(), next_cursor, frontier: self.get_frontier("world")? })
         }
         fn submit(&mut self, _intent: &nexus::Intent) -> nexus::Result<nexus::Receipt> {
             Err(nexus::NexusError::new(ErrorCode::Unsupported, "read-only"))

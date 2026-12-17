@@ -20,9 +20,9 @@ fn domain() -> OmenDomain {
 #[test]
 fn a_graph_instance_is_started_through_the_input_envelope_with_its_context() {
     let mut dom = domain();
-    let context = BTreeMap::from([("reviewer_id".to_string(), Value::from("person:reviewer"))]);
+    let context = BTreeMap::from([("reviewer_id".into(), Value::from("person:reviewer"))]);
     let r: Receipt = dom
-        .submit_input("cmd:inst", INSTANTIATE, None, Value::map([("graph_id", "example:inquiry".into()), ("context", Value::Map(context.clone()))]))
+        .submit_input("cmd:inst", INSTANTIATE, None, Value::map([("graph_id", "example:inquiry".into()), ("context", Value::Map(context.clone().into()))]))
         .unwrap();
     assert_eq!(r.status, Status::Completed);
     assert_eq!(r.operation_id, "cmd:inst");

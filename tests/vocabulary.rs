@@ -28,7 +28,7 @@ fn kind(name: &str) -> SymbolKind {
 fn declared(kind: SymbolKind, id: &str) -> Symbol {
     let definition = match kind {
         SymbolKind::Attribute => Value::map([("of", "individual".into())]),
-        _ => Value::Map(BTreeMap::new()),
+        _ => Value::Map(BTreeMap::new().into()),
     };
     Symbol::new(kind, id, "example:world", "1", definition).unwrap()
 }
@@ -259,7 +259,7 @@ fn done(d: &mut OmenDomain, input: &str, request: &str) {
 /// Runs the reference scenario two ways and a graph with a held role, and returns the domains as they ended.
 fn domains_after_running() -> Vec<(ContentPack, OmenDomain)> {
     let mut out = Vec::new();
-    let reviewer = || BTreeMap::from([("reviewer_id".to_string(), Value::from("person:reviewer"))]);
+    let reviewer = || BTreeMap::from([("reviewer_id".into(), Value::from("person:reviewer"))]);
 
     // Cooperation succeeds.
     let world = inquiry_world();
@@ -335,7 +335,7 @@ fn every_event_the_domain_records_is_a_built_in_event_with_the_fields_it_declare
         for e in &dom.journal {
             let symbol = v.get(SymbolKind::Event, &e.event_type).unwrap_or_else(|| panic!("{} is not a built-in event", e.event_type));
             let declared: BTreeSet<&str> = symbol.definition.get("fields").and_then(Value::as_list).unwrap().iter().map(|f| f.get("name").and_then(Value::as_str).unwrap()).collect();
-            let carried: BTreeSet<&str> = e.payload.as_map().unwrap().keys().map(String::as_str).collect();
+            let carried: BTreeSet<&str> = e.payload.as_map().unwrap().keys().map(|k| k.as_str()).collect();
             assert_eq!(carried, declared, "{}", e.event_type);
             seen.insert(e.event_type.clone());
         }

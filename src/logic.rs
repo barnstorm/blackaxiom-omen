@@ -88,7 +88,7 @@ pub enum CondExpr {
         event_type: String,
         scope: EventScope,
         role_id: Option<String>,
-        payload_equals: BTreeMap<String, Value>,
+        payload_equals: BTreeMap<nexus::Text, Value>,
         /// The consumption scope, when the condition is a historical trigger (spec 9.3: "store the event ID and
         /// consumption scope"): an event that authorized a selection is recorded under this name in the instance and
         /// does not satisfy the condition again. With none, the condition reads whether a matching event was seen.
@@ -159,7 +159,7 @@ fn matching_events<'a>(
     event_type: &'a str,
     scope: EventScope,
     role_id: Option<&'a str>,
-    payload_equals: &'a BTreeMap<String, Value>,
+    payload_equals: &'a BTreeMap<nexus::Text, Value>,
     consume: Option<&'a str>,
     inst: &'a GraphInstance,
     bindings: &'a BTreeMap<String, Vec<String>>,

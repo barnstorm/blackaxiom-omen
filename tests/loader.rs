@@ -189,8 +189,8 @@ fn a_fixed_role_and_a_context_role_that_must_be_distinct_are_not_bound_to_one_en
     .unwrap();
     let w = world(&[("p:1", true), ("p:2", true)]);
     let mut dom = domain(p, &w);
-    let same = dom.instantiate_graph("t:g", BTreeMap::from([("accused".to_string(), s("p:1"))]), "cmd:1").unwrap();
-    let other = dom.instantiate_graph("t:g", BTreeMap::from([("accused".to_string(), s("p:2"))]), "cmd:2").unwrap();
+    let same = dom.instantiate_graph("t:g", BTreeMap::from([("accused".into(), s("p:1"))]), "cmd:1").unwrap();
+    let other = dom.instantiate_graph("t:g", BTreeMap::from([("accused".into(), s("p:2"))]), "cmd:2").unwrap();
     let r = dom.process_epoch(&w, 10).unwrap();
     assert!(dom.instances[&same].occurrences.is_empty());
     assert!(r.deferred.iter().any(|(i, n, why)| *i == same && n == "t:trial" && why.contains("DISTINCT_FROM")), "{r:?}");

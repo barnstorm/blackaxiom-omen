@@ -951,7 +951,7 @@ impl ContentPack {
             // or a condition is other content (AT-01, AT-40). The derived form of the definition is deterministic
             // (ordered maps throughout); a canonical serialisation of content would be the better input.
             gm.insert("definition".into(), json::sha256_hex(format!("{g:?}").as_bytes()).as_str().into());
-            g_list.push(Value::Map(gm));
+            g_list.push(Value::Map(gm.into()));
         }
         let v = Value::map([
             ("pack_id", self.pack_id.as_str().into()),

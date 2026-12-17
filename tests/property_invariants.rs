@@ -492,7 +492,7 @@ fn om_r03_t5_provider_boundary_fault_injection_preserves_invariants_and_recovers
             let mut evs: Vec<Event> = self.w.events_since(after).into_iter().filter(|e| through.map_or(true, |t| e.sequence <= t)).collect();
             evs.truncate(limit);
             let next_cursor = evs.last().map_or(after, |e| e.sequence);
-            Ok(nexus::provider::EventPage { events: evs, next_cursor, frontier: self.get_frontier("world")? })
+            Ok(nexus::provider::EventPage { events: evs.into_iter().map(Into::into).collect(), next_cursor, frontier: self.get_frontier("world")? })
         }
         fn submit(&mut self, _i: &Intent) -> Result<Receipt> {
             Err(NexusError::new(ErrorCode::Unsupported, "read-only"))

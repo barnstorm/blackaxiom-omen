@@ -74,7 +74,7 @@ pub(crate) struct EventLeaf {
     pub keeps_record: bool,
     /// For a consuming `event_matched`, the payload it asks for: an event with that payload is kept as its own
     /// record. `None` for a leaf that consumes nothing.
-    pub consume_filter: Option<BTreeMap<String, Value>>,
+    pub consume_filter: Option<BTreeMap<nexus::Text, Value>>,
     pub target: LeafTarget,
 }
 
@@ -191,7 +191,7 @@ impl GraphSubscriptions {
     /// Records the event leaves of a condition for `target`. Returns whether the condition reads the world or the
     /// clock.
     fn scan(&mut self, c: &CondExpr, target: &LeafTarget) -> bool {
-        let leaf = |s: &mut Self, event_type: &String, scope: LeafScope, keeps_record: bool, consume_filter: Option<BTreeMap<String, Value>>| {
+        let leaf = |s: &mut Self, event_type: &String, scope: LeafScope, keeps_record: bool, consume_filter: Option<BTreeMap<nexus::Text, Value>>| {
             s.leaves.entry(event_type.clone()).or_default().push(EventLeaf { scope, keeps_record, consume_filter, target: target.clone() });
         };
         match c {
@@ -211,7 +211,7 @@ impl GraphSubscriptions {
                     EventScope::Instance => LeafScope::Instance,
                     EventScope::Role => LeafScope::Role(role_id.clone().unwrap_or_default()),
                 };
-                self.payload_keys.entry(event_type.clone()).or_default().extend(payload_equals.keys().cloned());
+                self.payload_keys.entry(event_type.clone()).or_default().extend(payload_equals.keys().map(|k| k.to_string()));
                 leaf(self, event_type, scope, true, consume.as_ref().map(|_| payload_equals.clone()));
                 false
             }
@@ -250,7 +250,7 @@ fn role_reach<'a>(graph: &'a GraphDef, inst: &'a GraphInstance, role_id: &str) -
     match graph.roles.get(role_id) {
         Some(r) if !r.replacement_allowed => match &r.mode {
             RoleMode::Fixed(entity) => RoleReach::Pinned(Some(entity.as_str())),
-            RoleMode::Context(key) => RoleReach::Pinned(inst.context.get(key).and_then(Value::as_str)),
+            RoleMode::Context(key) => RoleReach::Pinned(inst.context.get(key.as_str()).and_then(Value::as_str)),
             RoleMode::Dynamic | RoleMode::Inherited { .. } | RoleMode::Collective => RoleReach::Open,
         },
         _ => RoleReach::Open,
@@ -300,17 +300,17 @@ impl KeptRecords {
 /// signature satisfy the same non-consuming conditions.
 fn signature(subs: &GraphSubscriptions, event_type: &str, actor: Option<&str>, subjects: &[String], payload: &Value) -> String {
     let read = subs.payload_keys.get(event_type);
-    let fields: BTreeMap<String, Value> = MENTION_PAYLOAD_KEYS
+    let fields: BTreeMap<nexus::Text, Value> = MENTION_PAYLOAD_KEYS
         .iter()
-        .map(|k| k.to_string())
-        .chain(read.into_iter().flatten().cloned())
-        .filter_map(|k| payload.get(&k).map(|v| (k, v.clone())))
+        .copied()
+        .chain(read.into_iter().flatten().map(String::as_str))
+        .filter_map(|k| payload.get(k).map(|v| (k.into(), v.clone())))
         .collect();
     nexus::json::encode(&Value::List(vec![
         event_type.into(),
         actor.map_or(Value::Null, Value::from),
         Value::List(subjects.iter().map(|s| s.as_str().into()).collect()),
-        Value::Map(fields),
+        Value::Map(fields.into()),
     ]))
 }
 

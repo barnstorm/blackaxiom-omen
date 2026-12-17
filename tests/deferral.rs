@@ -107,7 +107,7 @@ fn domain(indexed: bool, world: &ReferenceNarrativeWorld) -> OmenDomain {
 }
 
 fn start(dom: &mut OmenDomain, graph: &str, subject: &str, command: &str) -> String {
-    dom.instantiate_graph(graph, BTreeMap::from([("subject".to_string(), Value::from(subject))]), command).unwrap()
+    dom.instantiate_graph(graph, BTreeMap::from([("subject".into(), Value::from(subject))]), command).unwrap()
 }
 
 fn reasons(r: &EpochResult, instance: &str) -> Vec<(String, String)> {
