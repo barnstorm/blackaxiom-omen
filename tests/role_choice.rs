@@ -1,4 +1,4 @@
-//! Who fills a narrative role is a decision message (spec 11, 11.1; AGENTS.md rule 3; the owner's decision D5).
+//! Who fills a narrative role is a decision message (spec 11, 11.1).
 //!
 //! The domain enumerates the eligible entities in stable id order and puts them to a decision point: a host
 //! callback, a decision provider, or nobody. With nobody, the first is taken (the fixed-order default: what the

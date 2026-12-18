@@ -7,7 +7,7 @@
 //! knows (`knows`, `ObserverKnows`). A world that publishes a membership as an attribute and a count as a fact answers
 //! a condition on them; nothing in OMEN computes either. What would be an expression operator (an ordered comparison
 //! on a quantity or count, a count computed by the narrative, a condition on the event that matched a trigger) is
-//! not built: rule 3, and the owner's decision.
+//! specified (9.1, 9.2) and not built.
 
 use nexus::provider::ProjectionPage;
 use nexus::{cap, Frontier, Observer, Provider, Reference, Revision, ServiceDescriptor, SharedQuery, SymbolKind, Tick, Value};

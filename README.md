@@ -35,7 +35,9 @@ Built in BA-CAR-002 fix round 2: edge `instance_scope` (instance, graph) and `bi
 
 Still specified and not built:
 
-- `Directed` and `Scripted` control policies carry no planner (Rule 3, D5): they are refused `UNSUPPORTED`.
+- `Directed` and `Scripted` control policies carry no planner: they are refused `UNSUPPORTED`. (Held back under the old
+  rule 3 and D5 until 2026-12-17; decision D11 withdrew that. Spec 13 asks for authored preparatory nodes or a
+  registered planner.)
 
 ## Pending request records
 
@@ -99,8 +101,9 @@ world's facts and attributes (rule 1), published under the world's own names and
 `ProviderView` maps each to the shared query, so any world answers; `ReferenceNarrativeWorld` answers the same
 questions in memory. OMEN compares for equality (and a relationship for "at least") and adds no operator: an ordered
 comparison on a quantity or count, a count the narrative computes itself, a fact about the entity bound to a role,
-or a condition on the event that matched a trigger would each be a new condition leaf. Rule 3 and the owner's D4
-(the condition operators are frozen) leave those for the owner's decision. Tests: `tests/world_predicates.rs`.
+or a condition on the event that matched a trigger would each be a new condition leaf. Spec 9.1 and 9.2 ask for them.
+They are specified and not built: the freeze that held them back (the old rule 3, D4) was withdrawn on 2026-12-17 by
+decision D11 in `blackaxiom-nexus/ARCHITECTURE.md`. Tests: `tests/world_predicates.rs`.
 
 ## Repeat limits per binding
 
@@ -148,7 +151,7 @@ expression, binding scope, distinctness constraints, availability requirements, 
   binding's history with the cause `BINDING_NO_LONGER_HELD` (`omen::REBOUND_UNAVAILABLE`); a role that forbids it
   is left unbound and its nodes are deferred. `core:replace_binding` on such a role is `NOT_AUTHORISED`.
 
-The selection predicate and ranking expression are a decision message (below), not content (rule 3; D5). Tests:
+The selection predicate and ranking expression are a decision message (below) and not yet content. Tests:
 `tests/loader.rs`.
 
 ## A node's timeout and invalidation
@@ -201,8 +204,10 @@ cause. Tests: `tests/edges.rs`.
 
 ## Who fills a role is a decision message
 
-Spec 11 asks a role for a selection predicate and a ranking expression. Rule 3 and the owner's decision D5 govern
-where they differ: the run-time does not rank. `omen::decision` is the point where the choice is made:
+Spec 11 asks a role for a selection predicate and a ranking expression. Neither is built as content yet: the run-time
+does not rank. Until 2026-12-17 that was by the old rule 3 and decision D5; decision D11 withdrew the prohibition and
+kept the decision point, so the predicate and the ranking can be built as the reference answer behind it.
+`omen::decision` is the point where the choice is made:
 
 - `DecisionRequest::FillRole { instance_id, node_id, role_id, tick, candidates, rejected }`: the eligible entities
   in stable id order (`candidates`; the first is the fixed-order default) and the other entities of the role's type,

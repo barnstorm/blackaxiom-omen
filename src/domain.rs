@@ -1000,7 +1000,7 @@ impl OmenDomain {
                     definition_id: gid.clone(),
                     severity: "error".into(),
                     code: "UNSUPPORTED".into(),
-                    message: format!("graph {gid}: control policy {:?} is not supported by this runtime (Rule 3 / D5)", g.default_policy),
+                    message: format!("graph {gid}: control policy {:?} is not supported by this runtime (specified in section 13; not built)", g.default_policy),
                 });
             }
             for (nid, node) in &g.nodes {
@@ -1018,7 +1018,7 @@ impl OmenDomain {
                         definition_id: nid.clone(),
                         severity: "error".into(),
                         code: "UNSUPPORTED".into(),
-                        message: format!("node {nid}: control policy {:?} is not supported by this runtime (Rule 3 / D5)", node.policy),
+                        message: format!("node {nid}: control policy {:?} is not supported by this runtime (specified in section 13; not built)", node.policy),
                     });
                 }
                 for r in &node.roles {

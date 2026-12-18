@@ -549,7 +549,7 @@ fn om_r04_t2_and_t3_strict_loader_and_validator_reject_unknown_keys_coercions_an
     assert!(rep.diagnostics.iter().any(|d| d.definition_id == "t:obs" && d.code == "POLICY_VIOLATION"), "{:?}", rep.diagnostics);
     assert!(rep.diagnostics.iter().any(|d| d.definition_id == "t:bad_arc" && d.code == "UNKNOWN_REFERENCE"), "{:?}", rep.diagnostics);
 
-    // 3. Directed policy stays UNSUPPORTED (Rule 3 / D5); Scripted requires an alternate_disposition (spec 13).
+    // 3. Directed policy stays UNSUPPORTED (specified in 13, not built); Scripted requires an alternate_disposition (spec 13).
     let j_dir = json::parse(r#"{"pack_id": "t:p", "graphs": {"t:g": {"default_policy": "directed", "nodes": [{"id": "t:n"}]}}}"#).unwrap();
     let rep_dir = OmenDomain::validate_content(&load::content_pack(&j_dir).unwrap());
     assert!(!rep_dir.valid && rep_dir.diagnostics.iter().any(|d| d.code == "UNSUPPORTED"), "directed must be diagnosed UNSUPPORTED: {:?}", rep_dir.diagnostics);

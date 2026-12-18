@@ -1,7 +1,8 @@
-//! The decision point for who fills a narrative role (spec 11, 11.1; AGENTS.md rule 3; the owner's decision D5).
+//! The decision point for who fills a narrative role (spec 11, 11.1).
 //!
-//! Spec 11 asks a role for a "selection predicate" and a "ranking expression". Rule 3 governs where they differ:
-//! the run-time does not rank. It enumerates the eligible entities in stable id order and puts them as a message to
+//! Spec 11 asks a role for a "selection predicate" and a "ranking expression". Neither is built as content yet, so
+//! the run-time does not rank (they were held back by a ruling until 2026-12-17; ARCHITECTURE.md decision D11
+//! withdrew it and kept this decision point). It enumerates the eligible entities in stable id order and puts them as a message to
 //! whoever holds decision authority: a host callback, a decision provider, or nobody. With nobody, the first is taken
 //! (the fixed-order default). The message carries the alternatives and the reason each other entity was rejected, so
 //! an author and a host can see what was on offer; the selection trace records who was taken and on whose word.

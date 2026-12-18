@@ -1,7 +1,7 @@
 //! Spec 13 (tw 548): Narrative control policies — graph/arc/node hierarchy (most specific explicit policy),
 //! parent hard constraints holding over descendants, node policy unable to override provider/profile denial,
 //! milestone evaluation boundary recording MILESTONE_BLOCKED + fallback, and scripted alternate disposition on
-//! unsatisfied external prerequisites. (Directed planner remains UNSUPPORTED under Rule 3 / D5.)
+//! unsatisfied external prerequisites. (Directed planner remains UNSUPPORTED: specified in 13, not built.)
 
 use nexus::{json, Value};
 use omen::provider::{ReferenceNarrativeWorld, WorldView};

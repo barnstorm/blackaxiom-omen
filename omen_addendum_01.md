@@ -255,8 +255,9 @@ owner ratification (`OWNER OM-R04.T1`):
      (spec §10 activation gates; spec §17 `activate_gate`).
    - `has_assertion { proposition }`: tests whether an active narrative assertion with `proposition` holds in the
      instance (spec §18 narrative assertion layer).
-   The §9.1 general expression operators (`ordered comparison`, `set membership`, `existence`, `bounded count`) remain
-   frozen under Rule 3 and owner ruling D4 (a).
+   The §9.1 general expression operators (`ordered comparison`, `set membership`, `existence`, `bounded count`) are
+   specified and not built. They were held back under the old rule 3 and owner ruling D4 (a) until 2026-12-17, when
+   decision D11 (`blackaxiom-nexus/ARCHITECTURE.md`) withdrew both.
 2. **Gate effects (`src/schema.rs`, `src/load.rs`):**
    - `set_gate { gate }` and `clear_gate { gate }`: activate or deactivate a named instance gate (spec §10, §16, §17).
 3. **Role world holds (`RoleHold`, `role.hold` in `src/schema.rs`, `src/load.rs`):**

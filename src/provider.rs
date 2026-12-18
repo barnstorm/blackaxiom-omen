@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// (`Relationship`), what an observer knows (`ObserverKnows`) and a world fact (`WorldFact`: a quantity, a count,
 /// a threshold, anything the world states under its own name). OMEN compares an answer for equality, or a
 /// relationship for "at least", and adds no operator of its own: a comparison, a count or a condition on the event
-/// that matched a trigger is the world's predicate or the owner's decision (rule 3; D4).
+/// that matched a trigger is the world's predicate for now. The operators of spec 9.1 are specified and not built.
 pub trait WorldView {
     fn world_id(&self) -> &str;
     /// The world provider's instance identifier for external entity references (spec 6: "Every external reference
