@@ -617,6 +617,23 @@ struct Entry {
     written: bool,
 }
 
+/// The entry in row `at`, to be written: its own, whatever copy of the table shared it.
+fn slot(entries: &mut Arc<Vec<Arc<Entry>>>, at: u32) -> &mut Entry {
+    Arc::make_mut(&mut Arc::make_mut(entries)[at as usize])
+}
+
+/// The entry in row `at` with no text record, for its row to be written: the record, if one was made, would no
+/// longer say what the row does.
+fn fresh(entries: &mut Arc<Vec<Arc<Entry>>>, at: u32) -> &mut Entry {
+    let entry = &mut Arc::make_mut(entries)[at as usize];
+    if Arc::get_mut(entry).is_none() {
+        *entry = Arc::new(Entry { row: entry.row.clone(), text: OnceLock::new(), written: false });
+    }
+    let entry = Arc::get_mut(entry).expect("the entry is the table's own");
+    entry.text = OnceLock::new();
+    entry
+}
+
 /// The table of graph instances. Rows are numbered in the order the instances were made; a row is never removed or
 /// renumbered while the domain lives.
 #[derive(Clone, Debug, Default)]
@@ -625,18 +642,20 @@ pub struct InstanceTable {
     pub(crate) compiled: Arc<Compiled>,
     /// A copy of the table shares every row with it until one of them writes the row (an epoch that may be taken
     /// back, spec 20, keeps a copy: it costs what the epoch writes).
-    entries: Vec<Arc<Entry>>,
-    by_label: KeyMap<Label, u32>,
+    entries: Arc<Vec<Arc<Entry>>>,
+    by_label: Arc<KeyMap<Label, u32>>,
     /// The instances by the text of their ids: canonical order (spec 6), and the way in for an id given as text.
-    by_text: BTreeMap<String, u32>,
+    by_text: Arc<BTreeMap<String, u32>>,
     /// The rows whose record was handed out to be written.
     written: Vec<u32>,
     /// Graph row -> the rows of the graph's instances, in row order.
-    members: Vec<Vec<u32>>,
+    members: Arc<Vec<Vec<u32>>>,
     /// The rows written since they were last taken ([`Self::take_changed`]): what a watcher of an instance's own
     /// state is woken by.
     changed: Vec<u32>,
     changed_marks: Vec<bool>,
+    /// Counts the writes to the table: what was derived from the rows stands while this does.
+    writes: u64,
 }
 
 /// A row as it was when it was asked for.
@@ -671,7 +690,7 @@ impl<'a> Rows<'a> {
 
 impl InstanceTable {
     pub(crate) fn new(names: Names, compiled: Arc<Compiled>) -> InstanceTable {
-        InstanceTable { names, compiled, entries: Vec::new(), by_label: KeyMap::default(), by_text: BTreeMap::new(), written: Vec::new(), members: Vec::new(), changed: Vec::new(), changed_marks: Vec::new() }
+        InstanceTable { names, compiled, entries: Arc::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Vec::new(), changed_marks: Vec::new(), writes: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -710,7 +729,7 @@ impl InstanceTable {
     pub(crate) fn record_mut(&mut self, row: u32) -> &mut GraphInstance {
         self.record(row);
         self.mark_changed(row);
-        let entry = Arc::make_mut(&mut self.entries[row as usize]);
+        let entry = slot(&mut self.entries, row);
         if !entry.written {
             entry.written = true;
             self.written.push(row);
@@ -733,8 +752,7 @@ impl InstanceTable {
         for row in &rows {
             self.record_mut(*row);
         }
-        let mut by_row: BTreeMap<u32, &mut GraphInstance> = self
-            .entries
+        let mut by_row: BTreeMap<u32, &mut GraphInstance> = Arc::make_mut(&mut self.entries)
             .iter_mut()
             .enumerate()
             .filter_map(|(row, entry)| Arc::get_mut(entry).and_then(|e| e.text.get_mut()).map(|text| (row as u32, &mut **text)))
@@ -755,28 +773,29 @@ impl InstanceTable {
                 let at = *at;
                 let old = &self.entries[at as usize].row;
                 let (old_id, old_graph) = (old.id, old.graph_row);
-                self.by_label.remove(&old_id);
-                if let Some(rows) = self.members.get_mut(old_graph as usize) {
+                Arc::make_mut(&mut self.by_label).remove(&old_id);
+                if let Some(rows) = Arc::make_mut(&mut self.members).get_mut(old_graph as usize) {
                     rows.retain(|r| *r != at);
                 }
-                self.by_label.insert(entry.row.id, at);
-                self.entries[at as usize] = entry;
+                Arc::make_mut(&mut self.by_label).insert(entry.row.id, at);
+                Arc::make_mut(&mut self.entries)[at as usize] = entry;
                 at
             }
             None => {
                 let at = self.entries.len() as u32;
-                self.by_label.insert(entry.row.id, at);
-                self.by_text.insert(id, at);
-                self.entries.push(entry);
+                Arc::make_mut(&mut self.by_label).insert(entry.row.id, at);
+                Arc::make_mut(&mut self.by_text).insert(id, at);
+                Arc::make_mut(&mut self.entries).push(entry);
                 at
             }
         };
         let graph_row = self.entries[at as usize].row.graph_row;
         if graph_row != NO_GRAPH {
-            if self.members.len() <= graph_row as usize {
-                self.members.resize(graph_row as usize + 1, Vec::new());
+            let members = Arc::make_mut(&mut self.members);
+            if members.len() <= graph_row as usize {
+                members.resize(graph_row as usize + 1, Vec::new());
             }
-            let rows = &mut self.members[graph_row as usize];
+            let rows = &mut members[graph_row as usize];
             if let Err(i) = rows.binary_search(&at) {
                 rows.insert(i, at);
             }
@@ -785,7 +804,13 @@ impl InstanceTable {
         at
     }
 
+    /// How many times the table has been written.
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes
+    }
+
     fn mark_changed(&mut self, at: u32) {
+        self.writes += 1;
         if self.changed_marks.len() <= at as usize {
             self.changed_marks.resize(at as usize + 1, false);
         }
@@ -834,9 +859,7 @@ impl InstanceTable {
             self.sync();
         }
         self.mark_changed(at);
-        let entry = Arc::make_mut(&mut self.entries[at as usize]);
-        entry.text = OnceLock::new();
-        (&mut entry.row, &self.names)
+        (&mut fresh(&mut self.entries, at).row, &self.names)
     }
 
     /// Makes each row whose record was written again from its record. After it, rows may be read.
@@ -845,14 +868,15 @@ impl InstanceTable {
             return;
         }
         for at in std::mem::take(&mut self.written) {
-            let entry = Arc::make_mut(&mut self.entries[at as usize]);
+            let entry = slot(&mut self.entries, at);
             entry.written = false;
             if let Some(text) = entry.text.get() {
                 let old = entry.row.id;
                 entry.row = InstanceRow::from_text(text, &mut self.names, &self.compiled);
                 if entry.row.id != old {
-                    self.by_label.remove(&old);
-                    self.by_label.insert(entry.row.id, at);
+                    let by_label = Arc::make_mut(&mut self.by_label);
+                    by_label.remove(&old);
+                    by_label.insert(entry.row.id, at);
                 }
             }
         }
@@ -880,9 +904,7 @@ impl InstanceTable {
             self.sync();
         }
         self.mark_changed(at);
-        let entry = Arc::make_mut(&mut self.entries[at as usize]);
-        entry.text = OnceLock::new();
-        &mut entry.row
+        &mut fresh(&mut self.entries, at).row
     }
 
     /// Every row, in the order the instances were made.
@@ -920,7 +942,7 @@ impl InstanceTable {
 
     /// Drops the records made from rows that nothing is writing: they are made again when asked for.
     pub(crate) fn drop_records(&mut self) {
-        for entry in &mut self.entries {
+        for entry in Arc::make_mut(&mut self.entries) {
             if entry.text.get().is_some() && !entry.written {
                 if let Some(e) = Arc::get_mut(entry) {
                     e.text = OnceLock::new();

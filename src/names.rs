@@ -16,9 +16,13 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct Names {
     labels: Labels,
-    /// The text of every label up to the last one this domain was given, by label.
-    local: Vec<Arc<str>>,
+    /// The text of every label up to the last one this domain was given, by label, in blocks: a copy of the names
+    /// shares every block, and a new name copies only the last.
+    local: Vec<Arc<Vec<Arc<str>>>>,
+    len: usize,
 }
+
+const BLOCK: usize = 1024;
 
 impl Default for Names {
     fn default() -> Self {
@@ -28,7 +32,7 @@ impl Default for Names {
 
 impl Names {
     pub fn new(labels: Labels) -> Names {
-        let mut names = Names { labels, local: Vec::new() };
+        let mut names = Names { labels, local: Vec::new(), len: 0 };
         names.sync();
         names
     }
@@ -40,18 +44,20 @@ impl Names {
     /// Copies the texts of the labels given since the last copy. Labels are only ever added.
     pub fn sync(&mut self) {
         let space = self.labels.read();
-        for i in self.local.len()..space.len() {
-            match space.get(Label::from_index(i)) {
-                Some(name) => self.local.push(name.clone()),
-                None => break,
+        for i in self.len..space.len() {
+            let Some(name) = space.get(Label::from_index(i)) else { break };
+            if i % BLOCK == 0 {
+                self.local.push(Arc::new(Vec::with_capacity(BLOCK)));
             }
+            Arc::make_mut(self.local.last_mut().expect("a block was just made")).push(name.clone());
+            self.len += 1;
         }
     }
 
     /// The label of `name`, given now if it had none.
     pub fn intern(&mut self, name: &str) -> Label {
         let label = self.labels.intern(name);
-        if label.index() >= self.local.len() {
+        if label.index() >= self.len {
             self.sync();
         }
         label
@@ -60,12 +66,12 @@ impl Names {
     /// The label of `name` when this domain holds its text. Adds nothing: a name no row was ever written with is in
     /// no row.
     pub fn find(&self, name: &str) -> Option<Label> {
-        self.labels.find(name).filter(|l| l.index() < self.local.len())
+        self.labels.find(name).filter(|l| l.index() < self.len)
     }
 
     /// The text of `label`; empty for [`Label::NONE`].
     pub fn name(&self, label: Label) -> &str {
-        self.local.get(label.index()).map_or("", |n| n)
+        self.local.get(label.index() / BLOCK).and_then(|block| block.get(label.index() % BLOCK)).map_or("", |n| n)
     }
 
     pub fn text(&self, label: Label) -> String {

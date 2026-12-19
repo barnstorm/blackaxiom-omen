@@ -442,7 +442,7 @@ pub struct SelectionExplanation {
     /// How many occurrences the epoch had selected before this one (spec 24.2: "budget use").
     pub budget_used: usize,
     /// The nodes the round did not make candidates, as `(node, reason)`.
-    pub deferred_reasons: Vec<(String, String)>,
+    pub deferred_reasons: Shared<Vec<(String, String)>>,
     /// What was put for the occurrence's roles: the eligible alternatives in the order offered, the rejected
     /// entities and their reasons, who was taken and on whose word (spec 11.1 steps 7 and 8, 23).
     pub roles: Vec<RoleChoice>,
@@ -545,7 +545,7 @@ impl SelectionExplanation {
             })?,
             reserved: trace_list(v, "reserved", |k| k.as_str().map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a reserved key is a string")))?,
             budget_used: trace_usize(v, "budget_used")?,
-            deferred_reasons: trace_list(v, "deferred_reasons", pair)?,
+            deferred_reasons: Shared::new(trace_list(v, "deferred_reasons", pair)?),
             roles: trace_list(v, "roles", RoleChoice::from_value)?,
             budgets: trace_list(v, "budgets", |x| match x.as_list() {
                 Some([Value::Str(a), Value::Int(u), Value::Int(c)]) => Ok((a.to_string(), *u, *c)),
@@ -613,6 +613,75 @@ pub struct ReachabilityReport {
     pub states_explored: usize,
 }
 
+/// What an epoch left unselected (spec 15.2 step 8): `(instance, node, reason)` for each node of each running
+/// instance the scheduler has evaluated and not selected, in instance and node order. Read as a list: `iter`,
+/// `len`, an index, a comparison with a `Vec`. An instance's part is shared with the domain until one of its
+/// reasons changes, so an epoch does not write the whole list again.
+#[derive(Clone, Default)]
+pub struct Deferred {
+    parts: std::sync::Arc<Vec<crate::routing::Listed>>,
+    len: usize,
+}
+
+impl Deferred {
+    fn new(parts: Vec<crate::routing::Listed>) -> Deferred {
+        Deferred { len: parts.iter().map(|p| p.len()).sum(), parts: std::sync::Arc::new(parts) }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(String, String, String)> + '_ {
+        self.parts.iter().flat_map(|part| part.iter())
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn to_vec(&self) -> Vec<(String, String, String)> {
+        self.iter().cloned().collect()
+    }
+}
+
+impl std::ops::Index<usize> for Deferred {
+    type Output = (String, String, String);
+
+    fn index(&self, at: usize) -> &Self::Output {
+        self.iter().nth(at).expect("an entry of the list")
+    }
+}
+
+impl<'a> IntoIterator for &'a Deferred {
+    type Item = &'a (String, String, String);
+    type IntoIter = Box<dyn Iterator<Item = &'a (String, String, String)> + 'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
+impl std::fmt::Debug for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq for Deferred {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Deferred {}
+
+impl PartialEq<Vec<(String, String, String)>> for Deferred {
+    fn eq(&self, other: &Vec<(String, String, String)>) -> bool {
+        self.len == other.len() && self.iter().eq(other.iter())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochResult {
     pub tick: Tick,
@@ -630,7 +699,7 @@ pub struct EpochResult {
     /// (a role nobody would fill), `ELIGIBILITY_FALSE`, `ELIGIBILITY_UNKNOWN`, the reason code of a hard
     /// constraint, `EXCLUSION_RESERVED` (another occurrence holds one of its exclusion keys) or
     /// `WORK_LIMIT_REACHED` (it could have been selected and the epoch's limit was reached).
-    pub deferred: Vec<(String, String, String)>,
+    pub deferred: Deferred,
     /// The continuation token when the epoch's limit left work (spec 19.1), `None` when it left none.
     pub continuation: Option<String>,
     /// The declared §19.2 frontier merge rule applied during this epoch.
@@ -808,6 +877,8 @@ pub struct OmenDomain {
     event_index: EventIndex,
     /// Derived from the instances: which of them the epoch's housekeeping looks at.
     attention: Attention,
+    /// The list of what was left unselected as it was last made, with the counts of changes it was made at.
+    deferred_list: Option<((u64, u64), Deferred)>,
     last_epoch_work: EpochWork,
     /// Narrative budget account -> (the first tick of its period, what it has spent in it).
     budget_use: BTreeMap<String, (Tick, i64)>,
@@ -855,6 +926,7 @@ impl Clone for OmenDomain {
             trigger_backlog: self.trigger_backlog.clone(),
             event_index: self.event_index.clone(),
             attention: self.attention.clone(),
+            deferred_list: None,
             last_epoch_work: self.last_epoch_work,
             budget_use: self.budget_use.clone(),
             continuation: self.continuation.clone(),
@@ -888,7 +960,10 @@ impl OmenDomain {
     /// Keeps what the coming epoch may have to go back to.
     fn back_up(&mut self) -> EpochBackup {
         let (journal, trace) = (std::mem::take(&mut self.journal), std::mem::take(&mut self.activation_trace));
+        // What is derived from the instances is not kept: an epoch taken back builds it again.
+        let (index, attention) = (std::mem::take(&mut self.event_index), std::mem::take(&mut self.attention));
         let backup = EpochBackup { domain: self.clone(), journal_len: journal.len(), activation_len: trace.len() };
+        (self.event_index, self.attention) = (index, attention);
         (self.journal, self.activation_trace) = (journal, trace);
         self.unshortened = Some(UnshortenedLogs::default());
         backup
@@ -903,6 +978,8 @@ impl OmenDomain {
         trace.truncate(backup.activation_len);
         let decision_point = self.decision_point.take();
         *self = OmenDomain { journal, activation_trace: trace, decision_point, ..backup.domain };
+        // Every candidate is stale and every instance is looked at: what the epoch taken back had found is not kept.
+        self.rebuild_index();
     }
 }
 
@@ -1834,6 +1911,7 @@ impl OmenDomain {
             trigger_backlog: Vec::new(),
             event_index,
             attention: Attention::default(),
+            deferred_list: None,
             last_epoch_work: EpochWork::default(),
             budget_use: BTreeMap::new(),
             continuation: None,
@@ -1905,6 +1983,7 @@ impl OmenDomain {
         self.instances.sync();
         self.event_index = EventIndex::default();
         self.attention = Attention::default();
+        self.deferred_list = None;
         self.instances.wake_all();
         let compiled = self.instances.compiled.clone();
         for at in 0..self.instances.row_count() {
@@ -1946,18 +2025,18 @@ impl OmenDomain {
     }
 
     /// Why each node of each running instance was left unselected when the scheduler last evaluated it, in instance
-    /// and node order: `(instance, node, reason)`.
-    fn unselected(&self) -> Vec<(String, String, String)> {
-        let names = &self.instances.names;
-        self.event_index
-            .unselected(&self.instances)
-            .into_iter()
-            .filter_map(|(at, node, reason)| {
-                let row = self.instances.row(at);
-                let graph = self.instances.compiled.graph(row.graph_row)?;
-                Some((names.text(row.id), names.text(graph.nodes[node as usize].label), reason.to_string()))
-            })
-            .collect()
+    /// and node order. The list made last stands while no reason and no row has changed.
+    fn unselected(&mut self) -> Deferred {
+        self.instances.sync();
+        let now = (self.event_index.reasons_version, self.instances.writes());
+        if let Some((at, list)) = &self.deferred_list {
+            if *at == now {
+                return list.clone();
+            }
+        }
+        let list = Deferred::new(self.event_index.unselected(&self.instances));
+        self.deferred_list = Some((now, list.clone()));
+        list
     }
 
     fn emit_event(
@@ -3953,7 +4032,7 @@ impl OmenDomain {
                         requests_created: 0,
                         work_limit_reached: false,
                         history_gap: true,
-                        deferred: Vec::new(),
+                        deferred: Deferred::default(),
                         continuation: self.continuation().map(str::to_string),
                         merge_rule: INPUT_MERGE_RULE.into(),
                         merged_gateway_sequences: Vec::new(),
@@ -4481,7 +4560,7 @@ impl OmenDomain {
                     match verdict {
                         Verdict::Candidate { terms, bindings, roles, keys } => {
                             if let Some(reason) = refusal {
-                                self.event_index.set_reason(&self.instances.names, at, node_row, Reason::Text(reason));
+                                self.event_index.set_reason(&self.instances, at, node_row, Reason::Text(reason));
                                 waiting.push((at, node.label, false));
                                 continue;
                             }
@@ -4504,7 +4583,7 @@ impl OmenDomain {
                         // Another occurrence holds the key: the node is eligible, and is looked at again whenever
                         // a round is, since nothing in its own instance changes when the key is released.
                         Verdict::Left(reason) if reason.is(EXCLUSION_RESERVED) => {
-                            self.event_index.leave_eligible(&self.instances.names, at, node_row, reason);
+                            self.event_index.leave_eligible(&self.instances, at, node_row, reason);
                             waiting.push((at, node.label, true));
                         }
                         Verdict::Left(reason) => {
@@ -4519,7 +4598,7 @@ impl OmenDomain {
                                     .collect();
                                 self.constraint_conflict(&iid, &nid, &held, world);
                             }
-                            self.event_index.set_reason(&self.instances.names, at, node_row, reason);
+                            self.event_index.set_reason(&self.instances, at, node_row, reason);
                             waiting.push((at, node.label, false));
                         }
                     }
@@ -4544,7 +4623,10 @@ impl OmenDomain {
                     RankedCandidate { instance_id, node_id, score: c.score, terms: c.terms }
                 })
                 .collect();
-            let deferred_reasons: Vec<(String, String)> = self.unselected().into_iter().map(|(_, nid, reason)| (nid, reason)).collect();
+            // What the round left unselected before it selected, for the trace of each selection it makes: written
+            // out for the first of them.
+            let left_before = self.unselected();
+            let mut deferred_reasons: Option<Shared<Vec<(String, String)>>> = None;
 
             let mut selected_any_this_round = false;
             let mut ranked = candidates.into_iter();
@@ -4800,7 +4882,7 @@ impl OmenDomain {
                         ranking: ranking.clone(),
                         reserved: excl_keys.clone(),
                         budget_used: selected_count,
-                        deferred_reasons: deferred_reasons.clone(),
+                        deferred_reasons: deferred_reasons.get_or_insert_with(|| left_before.iter().map(|(_, nid, reason)| (nid.clone(), reason.clone())).collect()).clone(),
                         roles,
                         budgets,
                     },
@@ -4918,7 +5000,7 @@ impl OmenDomain {
                             waiting.push((at, node.label, true));
                         }
                         Verdict::Left(reason) => {
-                            self.event_index.set_reason(&self.instances.names, at, node_row, reason);
+                            self.event_index.set_reason(&self.instances, at, node_row, reason);
                             waiting.push((at, node.label, false));
                         }
                     }
@@ -5383,7 +5465,7 @@ impl OmenDomain {
 
     /// The node passed every check of its own and is left unselected for `reason`: evaluated again in the next round.
     fn leave(&mut self, at: u32, node: u16, reason: Reason) {
-        self.event_index.leave_eligible(&self.instances.names, at, node, reason);
+        self.event_index.leave_eligible(&self.instances, at, node, reason);
     }
 
     /// Two or more hard candidate constraints hold for a node at once (spec 14): the conflict is recorded, once for
@@ -7872,6 +7954,7 @@ impl OmenDomain {
             decision_point: None,
             event_index: EventIndex::default(),
             attention: Attention::default(),
+            deferred_list: None,
             last_epoch_work: EpochWork::default(),
             budget_use: match state.get("budget_use") {
                 None => BTreeMap::new(),

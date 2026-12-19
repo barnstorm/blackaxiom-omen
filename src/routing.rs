@@ -337,9 +337,24 @@ pub(crate) struct EventIndex {
     completion_dirty: RowSet,
     volatile_instances: Vec<u32>,
     volatile_completions: Vec<u32>,
-    /// Instance -> node row -> why the node was not selected when the scheduler last evaluated it, and that reason
-    /// as text. A node that was selected, or has not been evaluated, has no entry.
-    reasons: KeyMap<u32, Vec<(u16, Reason, String)>>,
+    /// Instance -> why each of its nodes was not selected when the scheduler last evaluated it. A node that was
+    /// selected, or has not been evaluated, has no entry.
+    reasons: KeyMap<u32, RowReasons>,
+    /// The instances with an entry in `reasons`, in the order of their ids.
+    reason_order: Vec<u32>,
+    /// Counts the changes to `reasons`: what was listed from them stands while this does.
+    pub reasons_version: u64,
+}
+
+/// One instance's part of the list of what an epoch left unselected: `(instance, node, reason)` for each node.
+pub(crate) type Listed = Arc<Vec<(String, String, String)>>;
+
+#[derive(Clone, Debug, Default)]
+struct RowReasons {
+    /// Node row -> the reason, and the reason as text; in node order.
+    nodes: Vec<(u16, Reason, String)>,
+    /// The nodes as they are listed for a host, made when asked for and kept until one of them changes.
+    listed: Option<Listed>,
 }
 
 impl EventIndex {
@@ -416,7 +431,10 @@ impl EventIndex {
         self.dirty_all.remove(at);
         self.dirty_nodes.remove(&at);
         self.completion_dirty.remove(at);
-        self.reasons.remove(&at);
+        if self.reasons.remove(&at).is_some() {
+            self.reason_order.retain(|row| *row != at);
+            self.reasons_version += 1;
+        }
     }
 
     /// The run of `inst`'s paged events whose next event is `event_id`: its position.
@@ -665,44 +683,63 @@ impl EventIndex {
     }
 
     /// The scheduler evaluated the node and did not make it a candidate: why.
-    pub fn set_reason(&mut self, names: &Names, at: u32, node: u16, reason: Reason) {
-        let nodes = self.reasons.entry(at).or_default();
-        match nodes.binary_search_by_key(&node, |entry| entry.0) {
+    pub fn set_reason(&mut self, instances: &InstanceTable, at: u32, node: u16, reason: Reason) {
+        let names = &instances.names;
+        if !self.reasons.contains_key(&at) {
+            let before = self.reason_order.partition_point(|row| instances.id_text(*row) < instances.id_text(at));
+            self.reason_order.insert(before, at);
+        }
+        let row = self.reasons.entry(at).or_default();
+        match row.nodes.binary_search_by_key(&node, |entry| entry.0) {
             Ok(i) => {
-                if nodes[i].1 != reason {
-                    nodes[i].2 = reason.text(names);
-                    nodes[i].1 = reason;
+                if row.nodes[i].1 == reason {
+                    return;
                 }
+                row.nodes[i].2 = reason.text(names);
+                row.nodes[i].1 = reason;
             }
             Err(i) => {
                 let text = reason.text(names);
-                nodes.insert(i, (node, reason, text));
+                row.nodes.insert(i, (node, reason, text));
             }
         }
+        row.listed = None;
+        self.reasons_version += 1;
     }
 
     /// The node is a candidate, or was selected: it has no reason for being left.
     pub fn clear_reason(&mut self, at: u32, node: u16) {
-        if let Some(nodes) = self.reasons.get_mut(&at) {
-            if let Ok(i) = nodes.binary_search_by_key(&node, |entry| entry.0) {
-                nodes.remove(i);
+        if let Some(row) = self.reasons.get_mut(&at) {
+            if let Ok(i) = row.nodes.binary_search_by_key(&node, |entry| entry.0) {
+                row.nodes.remove(i);
+                row.listed = None;
+                self.reasons_version += 1;
             }
         }
     }
 
     /// The node passed every check of its own and was left unselected for `reason`, which another instance's
     /// outcome or a later budget can lift: it is evaluated again in the next round, whatever else changes.
-    pub fn leave_eligible(&mut self, names: &Names, at: u32, node: u16, reason: Reason) {
-        self.set_reason(names, at, node, reason);
+    pub fn leave_eligible(&mut self, instances: &InstanceTable, at: u32, node: u16, reason: Reason) {
+        self.set_reason(instances, at, node, reason);
         insert_sorted(self.dirty_nodes.entry(at).or_default(), node);
     }
 
     /// Why each node of each running instance was left unselected when the scheduler last evaluated it, in instance
-    /// and node order: `(instance row, node row, reason)`.
-    pub fn unselected<'a>(&'a self, instances: &'a InstanceTable) -> Vec<(u32, u16, &'a str)> {
-        let mut rows: Vec<u32> = self.reasons.iter().filter(|(at, nodes)| !nodes.is_empty() && instances.row(**at).status == InstanceStatus::Running).map(|(at, _)| *at).collect();
+    /// and node order: each instance's part, made again only when one of its reasons has changed.
+    pub fn unselected(&mut self, instances: &InstanceTable) -> Vec<Listed> {
         let names = &instances.names;
-        rows.sort_by(|a, b| names.cmp(instances.row(*a).id, instances.row(*b).id));
-        rows.into_iter().flat_map(|at| self.reasons[&at].iter().map(move |(node, _, text)| (at, *node, text.as_str()))).collect()
+        let mut parts = Vec::new();
+        for at in &self.reason_order {
+            let inst = instances.row(*at);
+            let Some(row) = self.reasons.get_mut(at) else { continue };
+            if row.nodes.is_empty() || inst.status != InstanceStatus::Running {
+                continue;
+            }
+            let Some(graph) = instances.compiled.graph(inst.graph_row) else { continue };
+            let listed = row.listed.get_or_insert_with(|| Arc::new(row.nodes.iter().map(|(node, _, text)| (names.text(inst.id), names.text(graph.nodes[*node as usize].label), text.clone())).collect()));
+            parts.push(listed.clone());
+        }
+        parts
     }
 }
