@@ -7,7 +7,7 @@
 use crate::provider::{EntityTypeAnswer, WorldView};
 use nexus::{json, ErrorCode, Observer, Provider, Receipt, Result, SharedQuery, Tick, Value};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A `nexus::Provider` as the domain reads it. The domain's `world_id` must be the provider's instance id.
 pub struct ProviderView<'a> {
@@ -25,6 +25,9 @@ pub struct ProviderView<'a> {
     use_frontier_in_query: bool,
     /// Set when a pinned snapshot expires (`STALE_CURSOR`) or drifts (`FRONTIER_DRIFT`) mid-epoch (spec 20).
     expired_reason: RefCell<Option<String>>,
+    /// At a pinned frontier, the types whose list was read and who is on it: for a world that does not answer
+    /// [`Provider::entity_is`], each list is read once and not once for each entity asked about.
+    listed: RefCell<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl<'a> ProviderView<'a> {
@@ -38,6 +41,7 @@ impl<'a> ProviderView<'a> {
             frontier: None,
             use_frontier_in_query: false,
             expired_reason: RefCell::new(None),
+            listed: RefCell::default(),
         }
     }
 
@@ -52,6 +56,7 @@ impl<'a> ProviderView<'a> {
             frontier: None,
             use_frontier_in_query: false,
             expired_reason: RefCell::new(None),
+            listed: RefCell::default(),
         }
     }
 }
@@ -156,18 +161,27 @@ impl WorldView for ProviderView<'_> {
             .unwrap_or_default()
     }
 
-    /// The shared `entities_of_type` query answers the type: the entity is listed, or it is not (the world holds no
+    /// The world says it of the one entity where it can ([`Provider::entity_is`]). Otherwise the shared
+    /// `entities_of_type` query answers the type: the entity is listed, or it is not (the world holds no
     /// entity of the type, or holds it as another). A provider that answers the query `UNSUPPORTED` (NEXUS's code for
     /// an operation it does not offer) declares that it does not answer for types (spec 20; rule 1); any other failed
     /// read cannot say, and binds nothing (spec 9.1).
     fn entity_type_answer(&self, entity_id: &str, entity_type: &str) -> EntityTypeAnswer {
+        let answer = |listed: bool| if listed { EntityTypeAnswer::Of } else { EntityTypeAnswer::NotOf };
+        if let Some(is) = self.provider.entity_is(entity_id, entity_type, self.frontier.as_ref(), &self.observer) {
+            return answer(is);
+        }
+        if let Some(ids) = self.listed.borrow().get(entity_type) {
+            return answer(ids.contains(entity_id));
+        }
         match self.query_provider(&SharedQuery::EntitiesOfType { entity_type: entity_type.into() }.to_value()) {
             Ok(page) => {
-                if page.items.iter().any(|i| i.get("id").and_then(Value::as_str) == Some(entity_id)) {
-                    EntityTypeAnswer::Of
-                } else {
-                    EntityTypeAnswer::NotOf
+                let ids: BTreeSet<String> = page.items.iter().filter_map(|i| i.get("id").and_then(Value::as_str)).map(str::to_string).collect();
+                let is = ids.contains(entity_id);
+                if self.frontier.is_some() {
+                    self.listed.borrow_mut().insert(entity_type.into(), ids);
                 }
+                answer(is)
             }
             Err(e) if e.code == ErrorCode::Unsupported => EntityTypeAnswer::NotAnswered,
             Err(_) => EntityTypeAnswer::CannotSay,
@@ -219,6 +233,7 @@ impl WorldView for ProviderView<'_> {
             frontier: Some(f),
             use_frontier_in_query,
             expired_reason: RefCell::new(None),
+            listed: RefCell::default(),
         })))
     }
 
@@ -235,6 +250,7 @@ impl WorldView for ProviderView<'_> {
             frontier: Some(frontier.clone()),
             use_frontier_in_query: true,
             expired_reason: RefCell::new(None),
+            listed: RefCell::default(),
         }))
     }
 
@@ -334,13 +350,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
             ),
             (
                 "deferred",
-                Value::List(
-                    r.deferred
-                        .iter()
-                        .filter(|(i, n, _)| observer.may_read(self.node_visibility(i, n)))
-                        .map(|(i, n, why)| Value::map([("instance_id", i.as_str().into()), ("node_id", n.as_str().into()), ("reason", why.as_str().into())]))
-                        .collect(),
-                ),
+                Value::List(r.deferred.values(|i, n| observer.unrestricted || observer.may_read(self.node_visibility(i, n)))),
             ),
         ]))
     }

@@ -714,6 +714,12 @@ impl Deferred {
     pub fn to_vec(&self) -> Vec<(String, String, String)> {
         self.iter().cloned().collect()
     }
+
+    /// The entries `keep` passes by instance and node, as `{instance_id, node_id, reason}`. An entry is written out
+    /// once, however many epochs report it.
+    pub(crate) fn values(&self, keep: impl Fn(&str, &str) -> bool) -> Vec<Value> {
+        self.parts.iter().flat_map(|part| part.entries()).filter(|((i, n, _), _)| keep(i, n)).map(|(_, v)| v.clone()).collect()
+    }
 }
 
 impl std::ops::Index<usize> for Deferred {

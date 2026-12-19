@@ -351,6 +351,8 @@ pub(crate) struct EventIndex {
     /// The instances whose reasons have changed since the list was last brought up to date.
     relist: Vec<u32>,
     listed: Listing,
+    /// The list as it was last given out, kept until a part of it changes.
+    given: Option<Arc<Listed>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -369,14 +371,16 @@ type Explanation = (String, String, String);
 struct Part {
     instance: Label,
     nodes: Vec<(Label, Reason)>,
-    display: std::sync::OnceLock<Vec<Explanation>>,
+    display: std::sync::OnceLock<Vec<(Explanation, Value)>>,
 }
 
 impl Part {
-    fn display(&self, names: &Names) -> &[Explanation] {
+    fn display(&self, names: &Names) -> &[(Explanation, Value)] {
         self.display.get_or_init(|| {
             self.nodes.iter().map(|(node, why)| {
-                (names.text(self.instance), names.text(*node), why.text(names))
+                let (i, n, why) = (names.text(self.instance), names.text(*node), why.text(names));
+                let value = Value::map([("instance_id", i.as_str().into()), ("node_id", n.as_str().into()), ("reason", why.as_str().into())]);
+                ((i, n, why), value)
             }).collect()
         })
     }
@@ -386,16 +390,23 @@ impl Part {
 struct Listing {
     pages: Arc<Vec<Option<Arc<Page>>>>,
     len: usize,
+    /// The listed rows in the order of their instances' ids, once read. Another part for a listed row leaves it; a
+    /// row that joins the list or leaves it starts another.
+    order: Arc<std::sync::OnceLock<Vec<u32>>>,
 }
 
 impl Listing {
-    fn replace(&mut self, at: u32, part: Option<Arc<Part>>) {
+    /// Whether the list is another list for it.
+    fn replace(&mut self, at: u32, part: Option<Arc<Part>>) -> bool {
         let (page, slot) = (at as usize / LIST_PAGE, at as usize % LIST_PAGE);
         let old = self.pages.get(page).and_then(Option::as_ref).and_then(|p| p[slot].as_ref());
         match (old, &part) {
-            (None, None) => return,
-            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return,
+            (None, None) => return false,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return false,
             _ => {}
+        }
+        if old.is_some() != part.is_some() {
+            self.order = Default::default();
         }
         self.len -= old.map_or(0, |p| p.nodes.len());
         self.len += part.as_ref().map_or(0, |p| p.nodes.len());
@@ -405,24 +416,33 @@ impl Listing {
         }
         let entries = pages[page].get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
         Arc::make_mut(entries)[slot] = part;
+        true
+    }
+
+    fn part(&self, at: u32) -> Option<&Arc<Part>> {
+        self.pages.get(at as usize / LIST_PAGE)?.as_ref()?[at as usize % LIST_PAGE].as_ref()
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Listed {
     listing: Listing,
     names: Names,
-    order: std::sync::OnceLock<Vec<Arc<Part>>>,
 }
 
 impl Listed {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Explanation> {
-        let order = self.order.get_or_init(|| {
-            let mut parts: Vec<_> = self.listing.pages.iter().flatten()
-                .flat_map(|p| p.iter().flatten().cloned()).collect();
-            parts.sort_unstable_by(|a, b| self.names.cmp(a.instance, b.instance));
-            parts
+        self.entries().map(|(said, _)| said)
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &(Explanation, Value)> {
+        let order = self.listing.order.get_or_init(|| {
+            let mut parts: Vec<_> = (0..(self.listing.pages.len() * LIST_PAGE) as u32)
+                .filter_map(|at| Some((self.listing.part(at)?.instance, at))).collect();
+            parts.sort_unstable_by(|a, b| self.names.cmp(a.0, b.0));
+            parts.into_iter().map(|(_, at)| at).collect()
         });
-        order.iter().flat_map(|p| p.display(&self.names))
+        order.iter().filter_map(|at| self.listing.part(*at)).flat_map(|p| p.display(&self.names))
     }
 }
 
@@ -945,14 +965,17 @@ impl EventIndex {
                 }
                 _ => None,
             };
-            self.listed.replace(at, part);
+            if self.listed.replace(at, part) {
+                self.given = None;
+            }
         }
-        let snapshot = (self.listed.len != 0).then(|| Arc::new(Listed {
-            listing: self.listed.clone(),
-            names: instances.names.clone(),
-            order: Default::default(),
-        }));
-        (snapshot, self.listed.len)
+        if self.given.is_none() && self.listed.len != 0 {
+            self.given = Some(Arc::new(Listed {
+                listing: self.listed.clone(),
+                names: instances.names.clone(),
+            }));
+        }
+        (self.given.clone(), self.listed.len)
     }
 }
 
@@ -972,12 +995,12 @@ mod listing_tests {
         let mut listing = Listing::default();
         listing.replace(0, part(a, "held"));
         listing.replace(32, part(b, "waiting"));
-        let first = Listed { names: names.clone(), listing: listing.clone(), order: Default::default() };
+        let first = Listed { names: names.clone(), listing: listing.clone() };
         listing.replace(32, part(b, "blocked"));
         assert!(Arc::ptr_eq(first.listing.pages[0].as_ref().unwrap(), listing.pages[0].as_ref().unwrap()));
         listing.replace(0, None);
         assert_eq!(listing.len, 1);
-        let next = Listed { names, listing, order: Default::default() };
+        let next = Listed { names, listing };
         assert_eq!(first.iter().map(|p| p.2.as_str()).collect::<Vec<_>>(), ["waiting", "held"]);
         assert_eq!(next.iter().map(|p| p.2.as_str()).collect::<Vec<_>>(), ["blocked"]);
     }
