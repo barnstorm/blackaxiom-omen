@@ -23,7 +23,8 @@ use crate::schema::AssertionKind;
 use crate::state::{
     AssertionRecord, BindingRecord, DisclosureRecord, GraphInstance, InstanceStatus, MatchedEvent, ObligationRecord, ObligationStatus, Occurrence, OccurrenceStatus, PagedRun,
 };
-use nexus::{Cell, KeyMap, KeySet, Label, Text, Tick, Value};
+use crate::state::ExternalRequest;
+use nexus::{Cell, KeyMap, KeySet, Label, SharedMap, Text, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -800,6 +801,13 @@ impl InstanceTable {
         self.mark_changed(at);
     }
 
+    /// Wakes the watchers of every instance: the table was restored, or everything is to be looked at again.
+    pub(crate) fn wake_all(&mut self) {
+        for at in 0..self.entries.len() as u32 {
+            self.mark_changed(at);
+        }
+    }
+
     /// The rows written since this was last asked, in no order; they are no longer marked.
     pub(crate) fn take_changed(&mut self) -> Vec<u32> {
         for at in &self.changed {
@@ -958,3 +966,80 @@ impl PartialEq for InstanceTable {
 }
 
 impl Eq for InstanceTable {}
+
+/// The durable outbox (spec 16): the requests by id. Read as the map it is; a write goes through here, which notes
+/// the request written, so the occurrence waiting on a request is looked at when the request changes and not in
+/// every epoch.
+#[derive(Clone, Debug, Default)]
+pub struct Outbox {
+    requests: SharedMap<String, ExternalRequest>,
+    /// The requests written since they were last taken.
+    changed: Vec<String>,
+    /// Every request may have been written.
+    all_changed: bool,
+}
+
+impl Outbox {
+    pub fn new() -> Outbox {
+        Outbox::default()
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut ExternalRequest> {
+        let request = self.requests.get_mut(id)?;
+        self.changed.push(id.to_string());
+        Some(request)
+    }
+
+    pub fn values_mut(&mut self) -> std::vec::IntoIter<&mut ExternalRequest> {
+        self.all_changed = true;
+        self.requests.values_mut()
+    }
+
+    pub fn insert(&mut self, id: String, request: impl Into<Arc<ExternalRequest>>) -> Option<Arc<ExternalRequest>> {
+        self.changed.push(id.clone());
+        self.requests.insert(id, request)
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<Arc<ExternalRequest>> {
+        self.requests.remove(id)
+    }
+
+    /// The requests written since this was last asked (`None`: any of them may have been).
+    pub(crate) fn take_changed(&mut self) -> Option<Vec<String>> {
+        let changed = std::mem::take(&mut self.changed);
+        if std::mem::take(&mut self.all_changed) {
+            None
+        } else {
+            Some(changed)
+        }
+    }
+}
+
+impl std::ops::Deref for Outbox {
+    type Target = SharedMap<String, ExternalRequest>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.requests
+    }
+}
+
+impl PartialEq for Outbox {
+    fn eq(&self, other: &Self) -> bool {
+        self.requests == other.requests
+    }
+}
+
+impl FromIterator<(String, ExternalRequest)> for Outbox {
+    fn from_iter<I: IntoIterator<Item = (String, ExternalRequest)>>(iter: I) -> Self {
+        Outbox { requests: iter.into_iter().collect(), changed: Vec::new(), all_changed: true }
+    }
+}
+
+impl<'a> IntoIterator for &'a Outbox {
+    type Item = <&'a SharedMap<String, ExternalRequest> as IntoIterator>::Item;
+    type IntoIter = <&'a SharedMap<String, ExternalRequest> as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&self.requests).into_iter()
+    }
+}

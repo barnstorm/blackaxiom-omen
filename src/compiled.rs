@@ -329,6 +329,21 @@ impl CConstraint {
     }
 }
 
+/// A node's invalidation rule (spec 8, 12).
+#[derive(Clone, Debug)]
+pub(crate) struct CInvalidation {
+    pub when: Program,
+    pub states: Vec<crate::state::OccurrenceStatus>,
+}
+
+/// A declared condition that disposes of an open obligation (spec 17).
+#[derive(Clone, Debug)]
+pub(crate) struct CResolution {
+    pub when: Program,
+    pub disposition: Text,
+    pub status: crate::state::ObligationStatus,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum CRepeatScope {
     Instance,
@@ -363,6 +378,9 @@ pub(crate) struct CNode {
     /// The obligation definitions the node can dispose of: by an effect of its start or an outcome, or a `resolves`
     /// edge from it (spec 15.1 `obligation_adjustment`).
     pub disposes: LabelSet,
+    pub invalidation: Option<CInvalidation>,
+    /// A deadline that counts from an event (spec 12.2): the event type and the ticks after it.
+    pub timeout_after_event: Option<(Label, Tick)>,
 }
 
 #[derive(Clone, Debug)]
@@ -375,6 +393,17 @@ pub(crate) struct CGraph {
     pub edges: Vec<CEdge>,
     pub constraints: Vec<CConstraint>,
     pub completion: Program,
+    /// The hard completion-phase constraints on the whole graph, as positions in its constraints.
+    pub completion_constraints: Vec<u16>,
+    /// The graph declares outcome groups (spec 7.1): its completion counts outcomes as well.
+    pub has_groups: bool,
+    /// Obligation definition -> the conditions that dispose of an open obligation of it, in declared order.
+    pub resolutions: LabelMap<Vec<CResolution>>,
+    /// Obligation definition -> its escalation steps: each one's id and the ticks after the obligation opens.
+    pub escalations: LabelMap<Vec<(Label, Tick)>>,
+    /// An occurrence or an open obligation of the graph can be waiting on a condition that reads the world or the
+    /// clock: its instances are looked at in every epoch while they have one.
+    pub watches_outside: bool,
     pub allow_partial_binding_search: bool,
     pub subs: Subs,
 }
@@ -500,11 +529,39 @@ impl CGraph {
                     cost: n.cost,
                     scripted_alternate: g.effective_policy(n) == ControlPolicy::Scripted && matches!(n.alternate_disposition, Some(ScriptedAlternate::Outcome { .. })),
                     disposes: disposes.into_iter().map(|d| names.intern(d)).collect(),
+                    invalidation: n.invalidation.as_ref().map(|rule| CInvalidation { when: Program::compile(&rule.when, names), states: rule.states.clone() }),
+                    timeout_after_event: n.timeout_ticks.zip(n.timeout_after_event.as_ref()).map(|(ticks, event)| (names.intern(event), ticks)),
                 }
             })
             .collect();
         let subs = Subs::from_graph(g, &node_rows, names);
-        CGraph { label, nodes, node_rows, roles, edges, constraints, completion: Program::compile(&g.completion_condition, names), allow_partial_binding_search: g.allow_partial_binding_search, subs }
+        let completion_constraints = constraints.iter().enumerate().filter(|(_, c)| c.phase == ConstraintPhase::Completion && c.hard && c.applies_to(None, None)).map(|(at, _)| at as u16).collect();
+        let resolutions: LabelMap<Vec<CResolution>> = g
+            .obligation_resolution_conditions
+            .iter()
+            .map(|(def, conditions)| {
+                let compiled = conditions.iter().map(|rc| CResolution { when: Program::compile(&rc.when, names), disposition: rc.disposition.as_str().into(), status: rc.status }).collect();
+                (names.intern(def), compiled)
+            })
+            .collect();
+        let escalations = g.obligations.iter().map(|(def, o)| (names.intern(def), o.escalation.iter().map(|step| (names.intern(&step.id), step.after_ticks)).collect())).collect();
+        let watches_outside = nodes.iter().any(|n| n.invalidation.as_ref().map_or(false, |rule| rule.when.reads_outside())) || resolutions.values().flatten().any(|rc| rc.when.reads_outside());
+        CGraph {
+            label,
+            nodes,
+            node_rows,
+            roles,
+            edges,
+            constraints,
+            completion: Program::compile(&g.completion_condition, names),
+            completion_constraints,
+            has_groups: !g.outcome_groups.is_empty(),
+            resolutions,
+            escalations,
+            watches_outside,
+            allow_partial_binding_search: g.allow_partial_binding_search,
+            subs,
+        }
     }
 }
 

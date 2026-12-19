@@ -183,9 +183,9 @@ impl Program {
         self.ops.push(op);
     }
 
-    /// Whether the program can be true at all without reading anything: it is the literal `true`.
-    pub fn is_true(&self) -> bool {
-        self.ops == [Op::Lit(TriBool::True)]
+    /// Whether the program reads anything the domain is not told has changed: the world, or the clock.
+    pub fn reads_outside(&self) -> bool {
+        self.reads.world || !self.reads.ticks.is_empty() || !self.reads.windows.is_empty()
     }
 }
 

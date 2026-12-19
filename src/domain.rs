@@ -11,7 +11,8 @@ use crate::eval::{Sched, Verdict};
 use crate::names::Names;
 use crate::program::Bound;
 use crate::routing::{EventIndex, Reason, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
-use crate::table::InstanceTable;
+use crate::program::EvalCx;
+use crate::table::{InstanceTable, Outbox};
 use nexus::Label;
 use crate::schema::{
     ArchivedReferencePolicy, AssertionKind, BindingCorrelation, BindingScope, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope,
@@ -708,6 +709,24 @@ impl StoredInputReceipt {
     }
 }
 
+/// Which instances an epoch's housekeeping looks at (spec 9.3, 19.1): derived from the instances, not state. An
+/// instance is looked at when its row or one of its requests has been written since it last was, when a deadline or
+/// an escalation of it falls due, or while it waits on a condition that reads the world or the clock, which the
+/// domain is not told has changed. Nothing else is read.
+#[derive(Clone, Default)]
+struct Attention {
+    /// Rows written in an epoch after its housekeeping: looked at by the next.
+    carry: Vec<u32>,
+    /// Tick -> the rows with something that falls due at it: an occurrence's deadline, an obligation's deadline, an
+    /// escalation step.
+    due: BTreeMap<Tick, Vec<u32>>,
+    /// Row -> the tick it is filed under in `due`.
+    filed: nexus::KeyMap<u32, Tick>,
+    /// The rows with an occurrence or an open obligation waiting on a condition that reads the world or the clock,
+    /// in row order.
+    outside: Vec<u32>,
+}
+
 /// A candidate of a round: the instance's row, the node's row in its graph, and what selecting it needs.
 struct Candidate {
     score: i64,
@@ -761,7 +780,7 @@ pub struct OmenDomain {
     pub instances: InstanceTable,
     /// What NEXUS's typed form reads a world event by: the schemas of the event types, declared or met.
     schemas: std::sync::Arc<nexus::Schemas>,
-    pub outbox: SharedMap<String, ExternalRequest>,
+    pub outbox: Outbox,
     /// Shared exclusion reservations: exclusion_key -> occurrence_id (AT-09).
     pub reservations: SharedMap<String, String>,
     /// World holds this domain asked for, by hold id: `(instance, role, entity)`. Released when the instance ends
@@ -787,6 +806,8 @@ pub struct OmenDomain {
     trigger_backlog: Vec<(String, String, nexus::Event)>,
     /// Derived from the content and the instances; see `crate::routing`.
     event_index: EventIndex,
+    /// Derived from the instances: which of them the epoch's housekeeping looks at.
+    attention: Attention,
     last_epoch_work: EpochWork,
     /// Narrative budget account -> (the first tick of its period, what it has spent in it).
     budget_use: BTreeMap<String, (Tick, i64)>,
@@ -833,6 +854,7 @@ impl Clone for OmenDomain {
             trigger_condition_last: self.trigger_condition_last.clone(),
             trigger_backlog: self.trigger_backlog.clone(),
             event_index: self.event_index.clone(),
+            attention: self.attention.clone(),
             last_epoch_work: self.last_epoch_work,
             budget_use: self.budget_use.clone(),
             continuation: self.continuation.clone(),
@@ -1796,7 +1818,7 @@ impl OmenDomain {
             world_provider_id: None,
             instances: InstanceTable::new(names, compiled),
             schemas: std::sync::Arc::new(nexus::Schemas::new()),
-            outbox: SharedMap::new(),
+            outbox: Outbox::new(),
             reservations: SharedMap::new(),
             holds: BTreeMap::new(),
             journal: Vec::new(),
@@ -1811,6 +1833,7 @@ impl OmenDomain {
             trigger_condition_last: BTreeMap::new(),
             trigger_backlog: Vec::new(),
             event_index,
+            attention: Attention::default(),
             last_epoch_work: EpochWork::default(),
             budget_use: BTreeMap::new(),
             continuation: None,
@@ -1881,6 +1904,8 @@ impl OmenDomain {
     fn rebuild_index(&mut self) {
         self.instances.sync();
         self.event_index = EventIndex::default();
+        self.attention = Attention::default();
+        self.instances.wake_all();
         let compiled = self.instances.compiled.clone();
         for at in 0..self.instances.row_count() {
             self.event_index.add_instance(&compiled, at, self.instances.row(at));
@@ -4061,16 +4086,22 @@ impl OmenDomain {
 
         // Step 4b2: Resolve active occurrences whose terminal request results were deferred awaiting the live world
         // frontier (spec 16.1 step 7, spec 19.1 step 4).
+        // The housekeeping below (steps 4b2 to 5) looks at the instances in `attention` and at no other.
+        let compiled = self.instances.compiled.clone();
+        let mut attention: Vec<u32> = Vec::new();
+        self.gather_attention(&mut attention, true);
         let mut pending_resolutions: Vec<(String, String, String, String)> = Vec::new();
-        for (iid, inst) in &self.instances {
-            if inst.status.is_terminal() {
-                continue;
-            }
-            for o in inst.occurrences.values() {
-                if o.status == OccurrenceStatus::Active {
-                    if let Some(req_id) = o.request_ids.last() {
+        {
+            let names = &self.instances.names;
+            for at in &attention {
+                let inst = self.instances.row(*at);
+                if inst.status.is_terminal() {
+                    continue;
+                }
+                for o in inst.occurrences.iter().filter(|o| o.status == OccurrenceStatus::Active) {
+                    if let Some(req_id) = o.requests.last().map(|r| names.name(*r)) {
                         if let Some(req) = self.outbox.get(req_id).filter(|r| r.status.is_terminal()) {
-                            pending_resolutions.push((iid.clone(), o.occurrence_id.clone(), req_id.clone(), req.status.as_str().to_string()));
+                            pending_resolutions.push((names.text(inst.id), names.text(o.id), req_id.to_string(), req.status.as_str().to_string()));
                         }
                     }
                 }
@@ -4086,21 +4117,31 @@ impl OmenDomain {
         // Required condition becomes impossible or invalidation rule succeeds"). Only a true condition invalidates.
         let tick = self.tick;
         let mut invalidated: Vec<(String, String, Vec<Value>)> = Vec::new();
-        for (iid, inst) in &self.instances {
-            if inst.status.is_terminal() {
-                continue;
-            }
-            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
-            for o in inst.occurrences.values() {
-                let Some(rule) = graph.nodes.get(&o.node_id).and_then(|n| n.invalidation.as_ref()) else { continue };
-                if o.status.is_terminal() || !rule.states.contains(&o.status) {
+        self.gather_attention(&mut attention, false);
+        {
+            let names = &self.instances.names;
+            for at in &attention {
+                let inst = self.instances.row(*at);
+                if inst.status.is_terminal() {
                     continue;
                 }
-                let ev = evaluate_cond(&rule.when, world, inst, &o.bindings, None);
-                self.last_epoch_work.predicates_evaluated += ev.leaves.len();
-                if ev.value == TriBool::True {
-                    let leaves = ev.leaves.iter().map(|l| Value::map([("predicate", l.predicate.as_str().into()), ("value", l.value.as_str().into())])).collect();
-                    invalidated.push((iid.clone(), o.occurrence_id.clone(), leaves));
+                let Some(graph) = compiled.graph(inst.graph_row) else { continue };
+                for o in &inst.occurrences {
+                    let Some(rule) = graph.node(o.node).and_then(|n| n.invalidation.as_ref()) else { continue };
+                    if o.status.is_terminal() || !rule.states.contains(&o.status) {
+                        continue;
+                    }
+                    let (value, leaves) = EvalCx { world, names, inst, bindings: &o.bindings, request_status: None }.run(&rule.when);
+                    self.last_epoch_work.predicates_evaluated += leaves;
+                    if value == TriBool::True {
+                        // The record of an invalidation carries the condition as it was read: made by the tree
+                        // evaluator, on the record, for this one occurrence.
+                        let (iid, oid) = (names.text(inst.id), names.text(o.id));
+                        let record = &self.instances[&iid];
+                        let read = self.content.graphs.get(&record.graph_id).and_then(|g| g.nodes.get(&record.occurrences[&oid].node_id)).and_then(|n| n.invalidation.as_ref()).map(|r| evaluate_cond(&r.when, world, record, &record.occurrences[&oid].bindings, None));
+                        let leaves = read.map_or_else(Vec::new, |ev| ev.leaves.iter().map(|l| Value::map([("predicate", l.predicate.as_str().into()), ("value", l.value.as_str().into())])).collect());
+                        invalidated.push((iid, oid, leaves));
+                    }
                 }
             }
         }
@@ -4119,13 +4160,16 @@ impl OmenDomain {
         // A deadline that counts from an event starts when the event is committed (spec 12.2): the first epoch that
         // has an event of the type at or after the occurrence's selection sets it, once.
         let mut event_deadlines: Vec<(String, String, Tick)> = Vec::new();
-        for (iid, inst) in &self.instances {
-            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
-            for o in inst.occurrences.values().filter(|o| !o.status.is_terminal() && o.deadline_tick.is_none()) {
-                let Some(node) = graph.nodes.get(&o.node_id) else { continue };
-                if let (Some(ticks), Some(event_type)) = (node.timeout_ticks, &node.timeout_after_event) {
-                    if let Some(&at) = inst.event_last_tick.get(event_type).filter(|at| **at >= o.selected_tick) {
-                        event_deadlines.push((iid.clone(), o.occurrence_id.clone(), at + ticks));
+        self.gather_attention(&mut attention, false);
+        {
+            let names = &self.instances.names;
+            for at in &attention {
+                let inst = self.instances.row(*at);
+                let Some(graph) = compiled.graph(inst.graph_row) else { continue };
+                for o in inst.occurrences.iter().filter(|o| !o.status.is_terminal() && o.deadline_tick.is_none()) {
+                    let Some((event_type, ticks)) = graph.node(o.node).and_then(|n| n.timeout_after_event) else { continue };
+                    if let Some(&at_tick) = inst.event_last_tick.get(event_type).filter(|at_tick| **at_tick >= o.selected_tick) {
+                        event_deadlines.push((names.text(inst.id), names.text(o.id), at_tick + ticks));
                     }
                 }
             }
@@ -4146,21 +4190,24 @@ impl OmenDomain {
 
         // Step 4d: Evaluate declarative obligation resolution conditions (spec 17) before deadlines.
         let mut auto_disposed: Vec<(String, String, String, ObligationStatus)> = Vec::new();
-        for (iid, inst) in &self.instances {
-            if inst.status.is_terminal() {
-                continue;
-            }
-            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
-            if graph.obligation_resolution_conditions.is_empty() {
-                continue;
-            }
-            for ob in inst.obligations.values().filter(|o| o.status == ObligationStatus::Open) {
-                if let Some(rcs) = graph.obligation_resolution_conditions.get(&ob.definition_id) {
-                    for rc in rcs {
-                        let ev = evaluate_cond(&rc.when, world, inst, &ob.relevant_bindings, None);
-                        self.last_epoch_work.predicates_evaluated += ev.leaves.len();
-                        if ev.value == TriBool::True {
-                            auto_disposed.push((iid.clone(), ob.obligation_id.clone(), rc.disposition.clone(), rc.status));
+        self.gather_attention(&mut attention, false);
+        {
+            let names = &self.instances.names;
+            for at in &attention {
+                let inst = self.instances.row(*at);
+                if inst.status.is_terminal() {
+                    continue;
+                }
+                let Some(graph) = compiled.graph(inst.graph_row) else { continue };
+                if graph.resolutions.is_empty() {
+                    continue;
+                }
+                for ob in inst.obligations.iter().filter(|o| o.status == ObligationStatus::Open) {
+                    for rc in graph.resolutions.get(ob.def).into_iter().flatten() {
+                        let (value, leaves) = EvalCx { world, names, inst, bindings: &ob.relevant_bindings, request_status: None }.run(&rc.when);
+                        self.last_epoch_work.predicates_evaluated += leaves;
+                        if value == TriBool::True {
+                            auto_disposed.push((names.text(inst.id), names.text(ob.id), rc.disposition.to_string(), rc.status));
                             break;
                         }
                     }
@@ -4191,33 +4238,32 @@ impl OmenDomain {
         // spec 17) and the timeouts of active occurrences.
         type Escalation = (String, String, i64, Option<String>, Option<String>);
         let mut due: Vec<(String, Vec<Escalation>, Vec<String>, Vec<String>)> = Vec::new();
-        for (iid, inst) in &self.instances {
-            let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
-            let mut escalations: Vec<Escalation> = Vec::new();
-            let mut past_deadline: Vec<String> = Vec::new();
-            for ob in inst.obligations.values() {
-                if ob.status != ObligationStatus::Open {
-                    continue;
-                }
-                if tick >= ob.deadline_tick && ob.deadline_expired_tick.is_none() {
-                    past_deadline.push(ob.obligation_id.clone());
-                }
-                if let Some(odef) = graph.obligations.get(&ob.definition_id) {
-                    for step in &odef.escalation {
-                        if tick - ob.created_tick >= step.after_ticks && !ob.applied_escalations.contains(&step.id) {
-                            escalations.push((ob.obligation_id.clone(), step.id.clone(), step.urgency_delta, step.target_node.clone(), step.activate_gate.clone()));
+        self.gather_attention(&mut attention, false);
+        {
+            let names = &self.instances.names;
+            for at in &attention {
+                let inst = self.instances.row(*at);
+                let Some(graph) = compiled.graph(inst.graph_row) else { continue };
+                let mut escalations: Vec<Escalation> = Vec::new();
+                let mut past_deadline: Vec<String> = Vec::new();
+                for ob in inst.obligations.iter().filter(|ob| ob.status == ObligationStatus::Open) {
+                    if tick >= ob.deadline_tick && ob.deadline_expired_tick.is_none() {
+                        past_deadline.push(names.text(ob.id));
+                    }
+                    for (i, (step, after_ticks)) in graph.escalations.get(ob.def).into_iter().flatten().enumerate() {
+                        if tick - ob.created_tick >= *after_ticks && !ob.applied_escalations.contains(*step) {
+                            // What the step does is read from its declaration, the once it falls due.
+                            let declared = self.content.graphs.get(names.name(inst.graph)).and_then(|g| g.obligations.get(names.name(ob.def))).and_then(|d| d.escalation.get(i));
+                            if let Some(step) = declared {
+                                escalations.push((names.text(ob.id), step.id.clone(), step.urgency_delta, step.target_node.clone(), step.activate_gate.clone()));
+                            }
                         }
                     }
                 }
-            }
-            let expired: Vec<String> = inst
-                .occurrences
-                .values()
-                .filter(|o| !o.status.is_terminal() && o.deadline_tick.map_or(false, |d| tick >= d))
-                .map(|o| o.occurrence_id.clone())
-                .collect();
-            if !escalations.is_empty() || !expired.is_empty() || !past_deadline.is_empty() {
-                due.push((iid.clone(), escalations, past_deadline, expired));
+                let expired: Vec<String> = inst.occurrences.iter().filter(|o| !o.status.is_terminal() && o.deadline_tick.map_or(false, |d| tick >= d)).map(|o| names.text(o.id)).collect();
+                if !escalations.is_empty() || !expired.is_empty() || !past_deadline.is_empty() {
+                    due.push((names.text(inst.id), escalations, past_deadline, expired));
+                }
             }
         }
         for (iid, escalations, past_deadline, expired) in &due {
@@ -4306,6 +4352,8 @@ impl OmenDomain {
             }
         }
 
+        self.refile_attention(&attention);
+
         // Step 6-8: Candidate evaluation, deterministic ranking, arbitration, selection & activation.
         let mut selected_count = 0usize;
         let mut requests_created = 0usize;
@@ -4319,7 +4367,10 @@ impl OmenDomain {
         // AT-34: the semantic states each instance's zero-time chain has passed through in this epoch, and how many
         // occurrences it had when last looked at.
         let mut chain_states: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut occurrence_counts: BTreeMap<String, usize> = self.instances.iter().map(|(i, x)| (i.clone(), x.occurrences.len())).collect();
+        // The occurrences the rounds make have numbers from here on: how many an instance had before them is how
+        // many of its occurrences have a lower one.
+        let id_floor = self.next_id;
+        let mut looked: nexus::KeyMap<u32, usize> = Default::default();
 
         for _round in 0..self.cfg.max_zero_time_cycles {
             if selected_count >= max_sel || history_gap {
@@ -4328,15 +4379,26 @@ impl OmenDomain {
             // Spec 19.2: "Detect repeated equivalent semantic states in a zero-time reaction chain. Suspend the
             // offending chain and record a cycle diagnostic." An instance the last round selected in is looked at;
             // one whose semantic state is one it was in earlier in this epoch, at this tick, is suspended. A changed
-            // repeat key or a new trigger is a different state; a later tick is a later epoch.
-            let moved: Vec<(String, usize)> = self
-                .instances
+            // repeat key or a new trigger is a different state; a later tick is a later epoch. Only an instance
+            // whose row has been written since the last round can have another occurrence.
+            self.instances.sync();
+            let written = self.instances.take_changed();
+            let mut moved: Vec<(u32, usize)> = written
                 .iter()
-                .filter(|(i, x)| x.status == InstanceStatus::Running && occurrence_counts.get(*i).copied().unwrap_or(0) != x.occurrences.len())
-                .map(|(i, x)| (i.clone(), x.occurrences.len()))
+                .filter_map(|at| {
+                    let x = self.instances.row(*at);
+                    let before = looked.get(at).copied().unwrap_or_else(|| x.occurrences.iter().filter(|o| o.number < id_floor).count());
+                    (x.status == InstanceStatus::Running && before != x.occurrences.len()).then(|| (*at, x.occurrences.len()))
+                })
                 .collect();
-            for (iid, n) in moved {
-                occurrence_counts.insert(iid.clone(), n);
+            self.attention.carry.extend(written);
+            {
+                let table = &self.instances;
+                moved.sort_by(|a, b| table.id_text(a.0).cmp(table.id_text(b.0)));
+            }
+            for (at, n) in moved {
+                looked.insert(at, n);
+                let iid = self.instances.id_text(at).to_string();
                 let state = json::hash(&self.instances[&iid].semantic_state());
                 if !chain_states.entry(iid.clone()).or_default().insert(state) {
                     self.instances.get_mut(&iid).unwrap().status = InstanceStatus::Suspended;
@@ -4870,6 +4932,28 @@ impl OmenDomain {
         self.instances.sync();
         let completions: Vec<String> = self.event_index.take_completions(&self.instances, indexed).into_iter().map(|at| self.instances.id_text(at).to_string()).collect();
         for iid in completions {
+            // A graph with no outcome groups resolves on its completion condition, its completion constraints and
+            // its required obligations alone: read on the row, and nothing more is done unless it resolves.
+            self.instances.sync();
+            if let Some(at) = self.instances.row_of_text(&iid) {
+                let inst = self.instances.row(at);
+                if let Some(graph) = compiled.graph(inst.graph_row).filter(|g| !g.has_groups) {
+                    let none = Bound::new();
+                    let cx = EvalCx { world, names: &self.instances.names, inst, bindings: &none, request_status: None };
+                    let blocked = graph.completion_constraints.iter().map(|c| &graph.constraints[*c as usize]).any(|c| c.is_active_at(self.tick) && cx.run(&c.condition).0 == TriBool::True);
+                    let resolves = !blocked
+                        && inst.status == InstanceStatus::Running
+                        && !inst.obligations.iter().any(|o| o.closure_required && !o.status.is_terminal())
+                        && !inst.occurrences.is_empty()
+                        && cx.run(&graph.completion).0 == TriBool::True;
+                    if !resolves {
+                        if cfg!(debug_assertions) {
+                            self.check_unresolved(&iid, world);
+                        }
+                        continue;
+                    }
+                }
+            }
             // Spec 13: a required outcome group nothing can resolve any more is recorded as `MILESTONE_BLOCKED`.
             self.evaluate_milestones(&iid, world)?;
             if self.instances[&iid].status != InstanceStatus::Running {
@@ -5190,6 +5274,106 @@ impl OmenDomain {
         }
     }
 
+    /// Adds to `attention` the rows the housekeeping has to look at now, and puts it in the order of the instances'
+    /// ids: the rows written and the rows of the requests written since it was last asked, and, when the epoch
+    /// begins, the rows with something due by this tick and those waiting on the world or the clock. Without the
+    /// index, every row.
+    fn gather_attention(&mut self, attention: &mut Vec<u32>, first: bool) {
+        self.instances.sync();
+        match self.outbox.take_changed() {
+            None => self.instances.wake_all(),
+            Some(ids) => {
+                for id in ids {
+                    if let Some(at) = self.outbox.get(&id).and_then(|r| self.instances.row_of_text(&r.instance_id)) {
+                        self.instances.wake(at);
+                    }
+                }
+            }
+        }
+        let mut rows = self.instances.take_changed();
+        if !self.cfg.indexed_routing {
+            self.attention = Attention::default();
+            *attention = self.instances.rows_in_order().collect();
+            return;
+        }
+        rows.append(&mut self.attention.carry);
+        if first {
+            while let Some(entry) = self.attention.due.first_entry() {
+                if *entry.key() > self.tick {
+                    break;
+                }
+                let (tick, due) = entry.remove_entry();
+                for at in due {
+                    if self.attention.filed.get(&at) == Some(&tick) {
+                        self.attention.filed.remove(&at);
+                    }
+                    rows.push(at);
+                }
+            }
+            rows.extend(&self.attention.outside);
+        }
+        if rows.is_empty() {
+            return;
+        }
+        attention.append(&mut rows);
+        attention.sort_unstable();
+        attention.dedup();
+        let table = &self.instances;
+        attention.sort_by(|a, b| table.id_text(*a).cmp(table.id_text(*b)));
+    }
+
+    /// Files each row the housekeeping looked at under the next tick something of it falls due, and notes whether
+    /// it waits on a condition that reads the world or the clock.
+    fn refile_attention(&mut self, attention: &[u32]) {
+        if !self.cfg.indexed_routing {
+            return;
+        }
+        self.instances.sync();
+        let tick = self.tick;
+        let compiled = self.instances.compiled.clone();
+        for at in attention {
+            let inst = self.instances.row(*at);
+            let graph = compiled.graph(inst.graph_row);
+            let mut next: Option<Tick> = None;
+            let mut note = |t: Tick| next = Some(next.map_or(t, |n| n.min(t)));
+            for o in inst.occurrences.iter().filter(|o| !o.status.is_terminal()) {
+                if let Some(deadline) = o.deadline_tick {
+                    note(deadline);
+                }
+            }
+            for ob in inst.obligations.iter().filter(|ob| ob.status == ObligationStatus::Open) {
+                if ob.deadline_expired_tick.is_none() {
+                    note(ob.deadline_tick);
+                }
+                for (step, after) in graph.and_then(|g| g.escalations.get(ob.def)).into_iter().flatten() {
+                    if !ob.applied_escalations.contains(*step) {
+                        note(ob.created_tick.saturating_add(*after));
+                    }
+                }
+            }
+            let outside = graph.map_or(false, |g| {
+                g.watches_outside
+                    && !inst.status.is_terminal()
+                    && (inst.occurrences.iter().any(|o| !o.status.is_terminal() && g.node(o.node).and_then(|n| n.invalidation.as_ref()).map_or(false, |rule| rule.when.reads_outside()))
+                        || inst.obligations.iter().any(|ob| ob.status == ObligationStatus::Open && g.resolutions.get(ob.def).map_or(false, |rcs| rcs.iter().any(|rc| rc.when.reads_outside()))))
+            });
+            match (outside, self.attention.outside.binary_search(at)) {
+                (true, Err(i)) => self.attention.outside.insert(i, *at),
+                (false, Ok(i)) => {
+                    self.attention.outside.remove(i);
+                }
+                _ => {}
+            }
+            if let Some(next) = next {
+                let next = next.max(tick + 1);
+                if self.attention.filed.get(at) != Some(&next) {
+                    self.attention.filed.insert(*at, next);
+                    self.attention.due.entry(next).or_default().push(*at);
+                }
+            }
+        }
+    }
+
     /// The ids of the instance in row `at` and of the node in row `node` of its graph.
     fn candidate_ids(&self, at: u32, node: u16) -> (String, String) {
         let names = &self.instances.names;
@@ -5263,6 +5447,22 @@ impl OmenDomain {
             self.emit_event(JournalEventType::NodeSelected, iid, Some(&fallback.id), Some(&occ_id), Value::map([("occurrence_id", occ_id.as_str().into())]), vec![], &fallback.visibility_policy);
             self.emit_event(JournalEventType::NodeResolved, iid, Some(&fallback.id), Some(&occ_id), Value::map([("outcome", outcome.id.as_str().into())]), vec![], &fallback.visibility_policy);
         }
+    }
+
+    /// Holds the finding on rows that an instance does not resolve to what the text records say: a development
+    /// build's check.
+    fn check_unresolved(&self, iid: &str, world: &dyn WorldView) {
+        let inst = &self.instances[iid];
+        let Some(graph) = self.content.graphs.get(&inst.graph_id) else { return };
+        let blocked = graph.constraints.iter().any(|c| {
+            c.evaluation_phase == crate::schema::ConstraintPhase::Completion && c.hard && c.is_active_at(self.tick) && c.applies_to(None, None) && evaluate_cond(&c.condition, world, inst, &BTreeMap::new(), None).value == TriBool::True
+        });
+        let resolves = !blocked
+            && inst.status == InstanceStatus::Running
+            && !inst.obligations.values().any(|o| o.closure_required && !o.status.is_terminal())
+            && !inst.occurrences.is_empty()
+            && evaluate_cond(&graph.completion_condition, world, inst, &BTreeMap::new(), None).value == TriBool::True;
+        assert!(!resolves, "instance {iid} resolves on the text records and not on its row");
     }
 
     /// Holds the verdict the scheduler reached on rows to the one the same procedure reaches on the text records: a
@@ -7671,6 +7871,7 @@ impl OmenDomain {
             unshortened: None,
             decision_point: None,
             event_index: EventIndex::default(),
+            attention: Attention::default(),
             last_epoch_work: EpochWork::default(),
             budget_use: match state.get("budget_use") {
                 None => BTreeMap::new(),
