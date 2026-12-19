@@ -6,16 +6,21 @@
 //! `vocabulary` holds the names OMEN defines and lists the shared names a content pack uses, so they can be
 //! checked against a `nexus::Vocabulary`. OMEN loads and runs a pack without one.
 
+mod compiled;
 pub mod decision;
 pub mod domain;
+mod eval;
 pub mod load;
 pub mod logic;
+mod names;
 pub mod nexus_world;
+mod program;
 pub mod provider;
 mod routing;
 pub mod scenario;
 pub mod schema;
 pub mod state;
+mod table;
 pub mod vocabulary;
 
 pub use domain::{

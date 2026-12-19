@@ -2,9 +2,14 @@
 //! candidates are stale (spec 9.3: "Index predicates by dependencies. On a committed event, mark affected
 //! expressions dirty."; spec 28; AT-06).
 //!
-//! Everything here is derived from the content pack and the instances: nothing is state, nothing is in a
+//! Everything here is derived from the compiled content and the instances' rows: nothing is state, nothing is in a
 //! checkpoint or a state hash (spec 6: "Exclude caches ... from semantic state hashes"), and a restored domain
 //! builds it again (spec 27.3 step 4: "Rebuild derived indexes").
+//!
+//! A world event arrives as text (the provider contract) and is read once, at this edge, into labels and cells
+//! ([`arrive`], through NEXUS's typed form). From there on everything is numbers: the watcher table is keyed by the
+//! event type's label, or by the type and the entity the event is about; what it finds are row numbers; an
+//! instance's row is written with labels and cells.
 //!
 //! One rule says what an event leaves in an instance ([`deliver`]). Two paths apply it: the index finds the
 //! instances an event can reach and puts it to those; the full scan puts every event to every instance. The domain
@@ -13,374 +18,202 @@
 //!
 //! What an event leaves in an instance:
 //!
-//! - its type in `seen_event_types`, for every instance, whatever its conditions name;
-//! - the tick in `event_last_tick`, when a condition of the instance's graph names the type without a context
+//! - its type in the row's seen types, for every instance, whatever its conditions name;
+//! - the tick in the row's last ticks, when a condition of the instance's graph names the type without a context
 //!   (`event_occurred`, `event_within`, a global `event_matched`);
-//! - a record in `matched_events`, when an `event_matched` condition of the graph could ever be satisfied by it:
-//!   the type is the condition's, and for a condition in a context the event is about that context. An instance's
-//!   context does not change, so an event about anything else can never satisfy an instance-scoped condition. A
-//!   role's entity can change (a dynamic role is bound later, a host gives a role to someone else), so a
-//!   role-scoped condition keeps every event of its type, unless nothing can rebind the role (a fixed or context
-//!   role that forbids replacement), when only events about its one entity are kept.
+//! - a record, when an `event_matched` condition of the graph could ever be satisfied by it: the type is the
+//!   condition's, and for a condition in a context the event is about that context. An instance's context does not
+//!   change, so an event about anything else can never satisfy an instance-scoped condition. A role's entity can
+//!   change (a dynamic role is bound later, a host gives a role to someone else), so a role-scoped condition keeps
+//!   every event of its type, unless nothing can rebind the role (a fixed or context role that forbids
+//!   replacement), when only events about its one entity are kept.
 //!
-//!   An instance keeps one record of each kind of event its conditions can tell apart ([`signature`]): the same
+//!   An instance keeps one record of each kind of event its conditions can tell apart ([`Signature`]): the same
 //!   type, actor and subjects, and the same values of the payload fields an `event_matched` condition of the graph
 //!   on the type reads, and of the fields that name the entity an event is about. A condition that does not consume
 //!   reads only whether a matching event exists, so one record of each kind answers it as every one would. An event
 //!   a consuming condition (`consume`) could take authorizes a selection of its own (spec 9.3, AT-07): it is pending
 //!   work until it is consumed. Of a kind the instance keeps a record of already, such events are not kept one by
 //!   one: the instance keeps the earliest in full and counts the rest, which stay in the world's journal up to the
-//!   latest one's sequence ([`crate::state::PagedRun`]). When a selection takes the earliest, the next is read back
-//!   from the world's journal ([`EventIndex::following`]). Every one is taken once, in the world's order, as if each
-//!   had been kept. This is what bounds an instance's history by what its conditions can tell apart and not by how
-//!   many events it has seen or has still to take (spec 9.3: "For a historical event trigger, store the event ID and
-//!   consumption scope"; 28: "Bound memory use with paged journal storage and indexes").
+//!   latest one's sequence ([`PagedRow`]). When a selection takes the earliest, the next is read back from the
+//!   world's journal ([`EventIndex::following`]). Every one is taken once, in the world's order, as if each had been
+//!   kept (spec 28: "Bound memory use with paged journal storage and indexes").
 //!
 //! An instance that has ended keeps what it has and takes no tick and no record.
 
-use crate::logic::{event_mentions, instance_event_targets, CondExpr, EventScope, MENTION_PAYLOAD_KEYS};
+use crate::compiled::{CGraph, CRoleMode, Compiled, EventLeaf, LeafScope, LeafTarget};
+use crate::names::Names;
 use crate::provider::WorldView;
-use crate::schema::{ContentPack, GraphDef, RoleMode};
-use crate::state::{GraphInstance, InstanceStatus, MatchedEvent, PagedRun};
-use nexus::{ErrorCode, Event, NexusError, Result, SharedMap, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::state::InstanceStatus;
+use crate::table::{InstanceRow, InstanceTable, MatchedRow, PagedRow};
+use nexus::{Cell, Change, ErrorCode, Event, KeyMap, Label, NexusError, Result, Schemas, TypedEvent, Value, CHANGES_KEY};
+use std::sync::Arc;
 
-/// The context a condition on a world event asks for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LeafScope {
-    Global,
-    Instance,
-    Role(String),
+/// A committed world event as the domain reads it: its header as labels, the payload fields a condition can read as
+/// cells, and the fields its sender says it wrote. The text it arrived as is kept for the record of it.
+pub(crate) struct Arrived<'a> {
+    pub text: &'a Event,
+    pub event_type: Label,
+    /// Something of the content waits for events of this type. The rest is filled only then.
+    pub watched: bool,
+    pub actor: Label,
+    pub subjects: Vec<Label>,
+    pub fields: crate::names::LabelMap<Cell>,
+    /// What the event's sender wrote (NEXUS hook contract): kept for the watchers of world state.
+    #[allow(dead_code)]
+    pub changes: Vec<Change>,
 }
 
-/// What an event that reaches a condition makes stale.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LeafTarget {
-    /// The candidate of one node: the condition is in its eligibility or in a constraint on it.
-    Node(String),
-    /// Every node's candidate: the condition is in a constraint on the whole graph.
-    AllNodes,
-    /// The graph's completion.
-    Completion,
-    /// Nothing the scheduler evaluates: an outcome or an invalidation condition, read when its occurrence is.
-    StateOnly,
-}
-
-/// One condition leaf on a world event type, as routing sees it.
-#[derive(Clone, Debug)]
-pub(crate) struct EventLeaf {
-    pub scope: LeafScope,
-    /// The leaf reads the events kept in `matched_events` (`event_matched`).
-    pub keeps_record: bool,
-    /// For a consuming `event_matched`, the payload it asks for: an event with that payload is kept as its own
-    /// record. `None` for a leaf that consumes nothing.
-    pub consume_filter: Option<BTreeMap<nexus::Text, Value>>,
-    pub target: LeafTarget,
-}
-
-/// What a graph definition's conditions depend on: the world events, by type, and the nodes whose candidates
-/// depend on what the domain is not told has changed.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GraphSubscriptions {
-    pub leaves: BTreeMap<String, Vec<EventLeaf>>,
-    /// Nodes whose candidate depends on the world, the clock or a choice: a world predicate, a time predicate, a
-    /// cooldown, a role that is a choice among the world's entities (a required fact is asked of those) or whose
-    /// entity must be available. The provider gives no dependency information for these, so they are evaluated in
-    /// every round (spec 9.3: "Perform a full invalidation when a provider cannot supply reliable dependency
-    /// information").
-    pub volatile_nodes: BTreeSet<String>,
-    pub completion_volatile: bool,
-    /// Event type -> the payload fields an `event_matched` condition on it reads (`payload_equals`): with the
-    /// fields that name the entity an event is about, what tells two events of the type apart.
-    pub payload_keys: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl GraphSubscriptions {
-    pub fn from_graph(g: &GraphDef) -> Self {
-        let mut s = GraphSubscriptions::default();
-        for (nid, n) in &g.nodes {
-            let mut volatile = n.repeat.cooldown_ticks > 0;
-            volatile |= s.scan(&n.eligibility, &LeafTarget::Node(nid.clone()));
-            for role_id in &n.roles {
-                volatile |= g.roles.get(role_id).map_or(false, |r| {
-                    matches!(r.mode, RoleMode::Dynamic | RoleMode::Collective)
-                        || r.require_available
-                        || r.required_fact.is_some()
-                        || !r.entity_type.is_empty()
-                });
-            }
-            if let Some(invalidation) = &n.invalidation {
-                s.scan(&invalidation.when, &LeafTarget::StateOnly);
-            }
-            // A deadline that counts from an event reads the tick the event was last committed at.
-            if let Some(event_type) = &n.timeout_after_event {
-                s.leaves.entry(event_type.clone()).or_default().push(EventLeaf { scope: LeafScope::Global, keeps_record: false, consume_filter: None, target: LeafTarget::StateOnly });
-            }
-            for o in &n.outcomes {
-                s.scan(&o.when, &LeafTarget::StateOnly);
-            }
-            if volatile {
-                s.volatile_nodes.insert(nid.clone());
-            }
-        }
-        // A dependency edge that reads the other instances of the graph is not told when they change: its target is
-        // read in every round, as a node that depends on the world is.
-        for e in g.edges.iter().filter(|e| e.instance_scope == crate::schema::EdgeScope::Graph && !e.kind.is_effect()) {
-            s.volatile_nodes.insert(e.target_node.clone());
-        }
-        for (nid, n) in &g.nodes {
-            if g.effective_policy(n) == crate::schema::ControlPolicy::Scripted {
-                s.volatile_nodes.insert(nid.clone());
-            }
-        }
-        for c in &g.constraints {
-            let exp_volatile = c.expires_at_tick.is_some();
-            if c.evaluation_phase == crate::schema::ConstraintPhase::Completion {
-                if s.scan(&c.condition, &LeafTarget::Completion) || exp_volatile {
-                    s.completion_volatile = true;
-                }
-            }
-            match c.scope {
-                crate::schema::ConstraintScope::Node => match &c.target_node {
-                    Some(target) => {
-                        if s.scan(&c.condition, &LeafTarget::Node(target.clone())) || exp_volatile {
-                            s.volatile_nodes.insert(target.clone());
-                        }
-                    }
-                    None => {
-                        if s.scan(&c.condition, &LeafTarget::AllNodes) || exp_volatile {
-                            s.volatile_nodes.extend(g.nodes.keys().cloned());
-                        }
-                    }
-                },
-                crate::schema::ConstraintScope::Arc => {
-                    let targets: Vec<String> = g
-                        .nodes
-                        .iter()
-                        .filter(|(_, n)| c.target_arc.as_deref().map_or(true, |a| n.arc_id == a))
-                        .map(|(nid, _)| nid.clone())
-                        .collect();
-                    let cond_vol = s.scan(&c.condition, &LeafTarget::AllNodes);
-                    if cond_vol || exp_volatile {
-                        s.volatile_nodes.extend(targets);
-                    }
-                }
-                crate::schema::ConstraintScope::Instance | crate::schema::ConstraintScope::Domain => match &c.target_node {
-                    Some(target) => {
-                        if s.scan(&c.condition, &LeafTarget::Node(target.clone())) || exp_volatile {
-                            s.volatile_nodes.insert(target.clone());
-                        }
-                    }
-                    None => {
-                        if s.scan(&c.condition, &LeafTarget::AllNodes) || exp_volatile {
-                            s.volatile_nodes.extend(g.nodes.keys().cloned());
-                        }
-                    }
-                },
-            }
-        }
-        // A group that counts the outcomes of every instance of the graph, or has an evaluation deadline, is read in every round.
-        let shared_groups = g
-            .outcome_groups
-            .iter()
-            .any(|grp| grp.resolution_scope == crate::schema::ResolutionScope::Graph || grp.deadline_ticks.is_some());
-        s.completion_volatile |= s.scan(&g.completion_condition, &LeafTarget::Completion) || shared_groups;
-        s
+impl Arrived<'_> {
+    fn mentions(&self, entity: Label, mention: &[Label; 4]) -> bool {
+        self.actor == entity || self.subjects.contains(&entity) || mention.iter().any(|key| self.fields.get(*key) == Some(&Cell::Label(entity)))
     }
 
-    /// Records the event leaves of a condition for `target`. Returns whether the condition reads the world or the
-    /// clock.
-    fn scan(&mut self, c: &CondExpr, target: &LeafTarget) -> bool {
-        let leaf = |s: &mut Self, event_type: &String, scope: LeafScope, keeps_record: bool, consume_filter: Option<BTreeMap<nexus::Text, Value>>| {
-            s.leaves.entry(event_type.clone()).or_default().push(EventLeaf { scope, keeps_record, consume_filter, target: target.clone() });
+    /// The entities the event is about: its actor, its subjects and those its payload names.
+    fn about<'a>(&'a self, mention: &'a [Label; 4]) -> impl Iterator<Item = Label> + 'a {
+        self.actor.some().into_iter().chain(self.subjects.iter().copied()).chain(mention.iter().filter_map(|key| self.fields.get(*key).and_then(Cell::as_label)))
+    }
+
+    fn record(&self) -> MatchedRow {
+        MatchedRow {
+            event_id: self.text.event_id.as_str().into(),
+            event_type: self.event_type,
+            tick: self.text.tick,
+            actor: self.actor,
+            subjects: self.subjects.clone(),
+            sequence: self.text.sequence,
+            fields: self.fields.clone(),
+            payload: self.text.payload.clone(),
+        }
+    }
+}
+
+/// Reads committed world events at the domain's edge: each one's type becomes a label, and one of a type the content
+/// waits for is read through NEXUS's typed form into labels and cells.
+pub(crate) fn arrive<'a>(events: &'a [Event], compiled: &Compiled, schemas: &mut Arc<Schemas>, names: &mut Names) -> Vec<Arrived<'a>> {
+    let mut arrived = Vec::with_capacity(events.len());
+    for ev in events {
+        let event_type = names.intern(&ev.event_type);
+        if !compiled.watched_types.contains(&event_type) {
+            arrived.push(Arrived { text: ev, event_type, watched: false, actor: Label::NONE, subjects: Vec::new(), fields: Default::default(), changes: Vec::new() });
+            continue;
+        }
+        let typed = {
+            let schemas = Arc::make_mut(schemas);
+            names.labels().write(|space| TypedEvent::from_event(ev, schemas, space))
         };
-        match c {
-            CondExpr::All(args) | CondExpr::Any(args) => args.iter().fold(false, |volatile, a| self.scan(a, target) || volatile),
-            CondExpr::Not(inner) => self.scan(inner, target),
-            CondExpr::EventOccurred { event_type } => {
-                leaf(self, event_type, LeafScope::Global, false, None);
-                false
-            }
-            CondExpr::EventWithin { event_type, .. } => {
-                leaf(self, event_type, LeafScope::Global, false, None);
-                true
-            }
-            CondExpr::EventMatched { event_type, scope, role_id, payload_equals, consume } => {
-                let scope = match scope {
-                    EventScope::Global => LeafScope::Global,
-                    EventScope::Instance => LeafScope::Instance,
-                    EventScope::Role => LeafScope::Role(role_id.clone().unwrap_or_default()),
-                };
-                self.payload_keys.entry(event_type.clone()).or_default().extend(payload_equals.keys().map(|k| k.to_string()));
-                leaf(self, event_type, scope, true, consume.as_ref().map(|_| payload_equals.clone()));
-                false
-            }
-            CondExpr::EntityAvailable { .. }
-            | CondExpr::EntityAttrEquals { .. }
-            | CondExpr::RelationshipAtLeast { .. }
-            | CondExpr::ObserverKnows { .. }
-            | CondExpr::WorldFactEquals { .. }
-            | CondExpr::TickAtLeast(_) => true,
-            CondExpr::Lit(_)
-            | CondExpr::NodeOutcomeIs { .. }
-            | CondExpr::GateActive { .. }
-            | CondExpr::ObligationIs { .. }
-            | CondExpr::LatestObligationIs { .. }
-            | CondExpr::AllObligationsDisposed
-            | CondExpr::HasAssertion { .. }
-            | CondExpr::AudienceDisclosed { .. }
-            | CondExpr::RequestResultIs { .. } => false,
+        names.sync();
+        let mut fields = Vec::new();
+        let changes_label = (!typed.changes.is_empty()).then(|| names.intern(CHANGES_KEY));
+        for key in compiled.record_keys(event_type) {
+            let cell = match typed.field(key, schemas) {
+                // The schema gives the field no slot (a declared schema that does not name it), or the field is the
+                // list of changes, which the typed form carries apart.
+                Cell::Absent => {
+                    let beside = if Some(key) == changes_label { ev.payload.get(CHANGES_KEY) } else { typed.row.rest.as_ref().and_then(|rest| rest.get(names.name(key))) };
+                    match beside.cloned() {
+                        Some(value) => crate::program::named_cell(&value, names),
+                        None => continue,
+                    }
+                }
+                // Text in a slot not declared to hold a name: a condition compares it as one.
+                Cell::Data(value) => match value.as_str() {
+                    Some(text) => Cell::Label(names.intern(text)),
+                    None => Cell::Data(value.clone()),
+                },
+                other => other.clone(),
+            };
+            fields.push((key, cell));
         }
+        arrived.push(Arrived { text: ev, event_type, watched: true, actor: typed.actor, subjects: typed.subjects, fields: fields.into_iter().collect(), changes: typed.changes });
     }
-
-    fn has_volatile_node(&self) -> bool {
-        !self.volatile_nodes.is_empty()
-    }
+    arrived
 }
 
 /// Who a role can ever be bound to in an instance.
-enum RoleReach<'a> {
+enum RoleReach {
     /// Anyone: the role is bound by a choice, inherited, or a host may give it to another entity.
     Open,
     /// One entity and no other, or nobody (a context role whose key the context does not hold).
-    Pinned(Option<&'a str>),
+    Pinned(Option<Label>),
 }
 
-fn role_reach<'a>(graph: &'a GraphDef, inst: &'a GraphInstance, role_id: &str) -> RoleReach<'a> {
-    match graph.roles.get(role_id) {
+fn role_reach(graph: &CGraph, inst: &InstanceRow, role: Label) -> RoleReach {
+    match graph.roles.get(role) {
         Some(r) if !r.replacement_allowed => match &r.mode {
-            RoleMode::Fixed(entity) => RoleReach::Pinned(Some(entity.as_str())),
-            RoleMode::Context(key) => RoleReach::Pinned(inst.context.get(key.as_str()).and_then(Value::as_str)),
-            RoleMode::Dynamic | RoleMode::Inherited { .. } | RoleMode::Collective => RoleReach::Open,
+            CRoleMode::Fixed(entity) => RoleReach::Pinned(Some(*entity)),
+            CRoleMode::Context(key) => RoleReach::Pinned(inst.context.get(*key).and_then(Cell::as_label)),
+            CRoleMode::Dynamic | CRoleMode::Inherited { .. } | CRoleMode::Collective => RoleReach::Open,
         },
         _ => RoleReach::Open,
     }
 }
 
-fn mentions(ev: &Event, entity: &str) -> bool {
-    event_mentions(ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload, entity)
-}
-
 /// Whether `ev` can ever satisfy `leaf` in `inst`, as far as its context goes (its type is the leaf's already).
-fn leaf_reached(leaf: &EventLeaf, graph: &GraphDef, inst: &GraphInstance, ev: &Event) -> bool {
+fn leaf_reached(leaf: &EventLeaf, graph: &CGraph, inst: &InstanceRow, ev: &Arrived) -> bool {
     match &leaf.scope {
         LeafScope::Global => true,
-        LeafScope::Instance => instance_event_targets(inst).any(|t| mentions(ev, t)),
-        LeafScope::Role(role_id) => match role_reach(graph, inst, role_id) {
+        LeafScope::Instance => inst.targets.iter().any(|t| ev.mentions(*t, &inst.mention_keys)),
+        LeafScope::Role(role) => match role_reach(graph, inst, *role) {
             RoleReach::Open => true,
-            RoleReach::Pinned(Some(entity)) => mentions(ev, entity),
+            RoleReach::Pinned(Some(entity)) => ev.mentions(entity, &inst.mention_keys),
             RoleReach::Pinned(None) => false,
         },
     }
 }
 
-/// The records an instance keeps, by event id (an event is recorded once, spec 19.1 step 3) and by what its
-/// conditions can tell of an event ([`signature`]). Derived from `matched_events`.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct KeptRecords {
-    ids: BTreeSet<String>,
-    signatures: BTreeSet<String>,
-}
-
-impl KeptRecords {
-    fn of(subs: Option<&GraphSubscriptions>, inst: &GraphInstance) -> Self {
-        let mut kept = KeptRecords::default();
-        for m in &inst.matched_events {
-            kept.ids.insert(m.event_id.clone());
-            if let Some(subs) = subs {
-                kept.signatures.insert(signature(subs, &m.event_type, m.actor_id.as_deref(), &m.subject_ids, &m.payload));
-            }
-        }
-        kept
-    }
-}
-
-/// What the conditions of a graph can tell of an event of a type: its type, actor and subjects, and the values of
-/// the payload fields they read and of those that name the entity an event is about. Two events with the same
-/// signature satisfy the same non-consuming conditions.
-fn signature(subs: &GraphSubscriptions, event_type: &str, actor: Option<&str>, subjects: &[String], payload: &Value) -> String {
-    let read = subs.payload_keys.get(event_type);
-    let fields: BTreeMap<nexus::Text, Value> = MENTION_PAYLOAD_KEYS
-        .iter()
-        .copied()
-        .chain(read.into_iter().flatten().map(String::as_str))
-        .filter_map(|k| payload.get(k).map(|v| (k.into(), v.clone())))
-        .collect();
-    nexus::json::encode(&Value::List(vec![
-        event_type.into(),
-        actor.map_or(Value::Null, Value::from),
-        Value::List(subjects.iter().map(|s| s.as_str().into()).collect()),
-        Value::Map(fields.into()),
-    ]))
-}
-
 /// Whether `ev` reaches a condition of `inst` that keeps records, and whether one that consumes could take it.
-fn reach(inst: &GraphInstance, graph: &GraphDef, leaves: &[EventLeaf], ev: &Event) -> (bool, bool) {
+fn reach(inst: &InstanceRow, graph: &CGraph, leaves: &[EventLeaf], ev: &Arrived) -> (bool, bool) {
     let (mut record, mut consumable) = (false, false);
     for leaf in leaves {
         if leaf_reached(leaf, graph, inst, ev) {
             record |= leaf.keeps_record;
-            consumable |= leaf.consume_filter.as_ref().map_or(false, |wanted| wanted.iter().all(|(k, v)| ev.payload.get(k) == Some(v)));
+            consumable |= leaf.consume_filter.as_ref().map_or(false, |wanted| wanted.iter().all(|(key, cell)| ev.fields.get(*key) == Some(cell)));
         }
     }
     (record, consumable)
 }
 
-fn record_of(ev: &Event) -> MatchedEvent {
-    MatchedEvent {
-        event_id: ev.event_id.clone(),
-        event_type: ev.event_type.clone(),
-        tick: ev.tick,
-        actor_id: ev.actor_id.clone(),
-        subject_ids: ev.subject_ids.clone(),
-        payload: ev.payload.clone(),
-        sequence: ev.sequence,
-    }
-}
-
-/// The rule: what `ev` leaves in a live instance, beside its type. `kept` holds what the instance has a record of.
-/// `stale` is told each target the event reached.
-fn deliver(inst: &mut GraphInstance, graph: &GraphDef, subs: &GraphSubscriptions, ev: &Event, kept: &mut KeptRecords, mut stale: impl FnMut(&LeafTarget)) {
-    let Some(leaves) = subs.leaves.get(&ev.event_type) else {
+/// The rule: what `ev` leaves in a live instance, beside its type. `stale` is told each target the event reached.
+fn deliver(inst: &mut InstanceRow, graph: &CGraph, ev: &Arrived, names: &Names, mut stale: impl FnMut(LeafTarget)) {
+    let Some(leaves) = graph.subs.leaves.get(&ev.event_type) else {
         return;
     };
     let mut tick = false;
     for leaf in leaves {
         if leaf_reached(leaf, graph, inst, ev) {
             tick |= leaf.scope == LeafScope::Global;
-            stale(&leaf.target);
+            stale(leaf.target);
         }
     }
     let (record, consumable) = reach(inst, graph, leaves, ev);
     if tick {
-        match inst.event_last_tick.get_mut(&ev.event_type) {
-            Some(last) => *last = ev.tick,
-            None => {
-                inst.event_last_tick.insert(ev.event_type.clone(), ev.tick);
-            }
-        }
+        inst.event_last_tick.insert(ev.event_type, ev.text.tick);
     }
-    if !record || kept.ids.contains(&ev.event_id) {
+    if !record {
         return;
     }
-    let sig = signature(subs, &ev.event_type, ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload);
+    let signature = graph.subs.signature(ev.event_type, ev.actor, &ev.subjects, &inst.mention_keys, |key| ev.fields.get(key));
     // Events of a kind already left in the world's journal: counted, once each (an event at or before the run's
     // last sequence has been counted).
-    if let Some(run) = inst.paged_events.get_mut(&sig) {
-        if consumable && ev.sequence > run.last_sequence {
+    if let Some(run) = inst.paged.iter_mut().find(|run| run.signature == signature) {
+        if consumable && ev.text.sequence > run.last_sequence && !inst.kept_ids.contains(ev.text.event_id.as_str()) {
             run.count += 1;
-            run.last_sequence = ev.sequence;
+            run.last_sequence = ev.text.sequence;
         }
         return;
     }
-    if kept.signatures.insert(sig.clone()) {
-        // The first of its kind: kept in full.
-        kept.ids.insert(ev.event_id.clone());
-        inst.matched_events.push(record_of(ev));
-    } else if consumable {
+    if !inst.kept_kinds.contains(&signature) {
+        // The first of its kind: kept in full. (An event the instance has a record of is of a kind it has.)
+        inst.kept_kinds.insert(signature);
+        inst.kept_ids.insert(ev.text.event_id.as_str().into());
+        inst.matched.push(ev.record());
+    } else if consumable && !inst.kept_ids.contains(ev.text.event_id.as_str()) {
         // A kind the instance has a record of, which a consuming condition could take: the earliest of a run left in
         // the world's journal. An event of a kept kind that no consuming condition can take adds nothing.
-        inst.paged_events.insert(sig, PagedRun { next: record_of(ev), count: 1, last_sequence: ev.sequence });
+        let key: nexus::Text = signature.to_text(names).into();
+        let at = inst.paged.partition_point(|run| run.key < key);
+        inst.paged.insert(at, PagedRow { key, signature, next: ev.record(), count: 1, last_sequence: ev.text.sequence });
     }
 }
 
@@ -389,418 +222,487 @@ fn deliver(inst: &mut GraphInstance, graph: &GraphDef, subs: &GraphSubscriptions
 pub(crate) const EXCLUSION_RESERVED: &str = "EXCLUSION_RESERVED";
 pub(crate) const WORK_LIMIT_REACHED: &str = "WORK_LIMIT_REACHED";
 
-/// One instance's part of a round: every node, or the nodes named.
-pub(crate) type RoundPlan = Vec<(String, Option<Vec<String>>)>;
+/// Why the scheduler left a node unselected. Kept as what it is made of, and written as text only when it changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reason {
+    Code(&'static str),
+    /// A constraint's reason code, or any reason that is made as text.
+    Text(nexus::Text),
+    /// The node holds suspension tokens.
+    Suspended(Vec<Label>),
+    /// An `excludes` edge into the node has been achieved.
+    Excluded(Label),
+}
+
+impl Reason {
+    pub fn text(&self, names: &Names) -> String {
+        match self {
+            Reason::Code(code) => (*code).to_string(),
+            Reason::Text(text) => text.to_string(),
+            Reason::Suspended(tokens) => {
+                let mut tokens: Vec<&str> = tokens.iter().map(|t| names.name(*t)).collect();
+                tokens.sort_unstable();
+                format!("{}: {}", crate::domain::SUSPENDED, tokens.join(", "))
+            }
+            Reason::Excluded(edge) => format!("{}: {}", crate::domain::EXCLUDED_BY_EDGE, names.name(*edge)),
+        }
+    }
+
+    pub fn is(&self, code: &str) -> bool {
+        matches!(self, Reason::Code(c) if *c == code)
+    }
+}
+
+impl From<String> for Reason {
+    fn from(text: String) -> Self {
+        Reason::Text(text.into())
+    }
+}
+
+/// One instance's part of a round: its row, and every node (`None`) or the rows of the nodes named.
+pub(crate) type RoundPlan = Vec<(u32, Option<Vec<u16>>)>;
+
+fn insert_sorted<T: Ord + Copy>(list: &mut Vec<T>, item: T) -> bool {
+    match list.binary_search(&item) {
+        Ok(_) => false,
+        Err(at) => {
+            list.insert(at, item);
+            true
+        }
+    }
+}
+
+fn remove_sorted<T: Ord + Copy>(list: &mut Vec<T>, item: T) {
+    if let Ok(at) = list.binary_search(&item) {
+        list.remove(at);
+    }
+}
+
+fn type_entity(event_type: Label, entity: Label) -> u64 {
+    (u64::from(event_type.raw()) << 32) | u64::from(entity.raw())
+}
+
+/// A set of instance rows.
+#[derive(Clone, Debug, Default)]
+struct RowSet {
+    marks: Vec<bool>,
+    rows: Vec<u32>,
+}
+
+impl RowSet {
+    fn contains(&self, row: u32) -> bool {
+        self.marks.get(row as usize).copied().unwrap_or(false)
+    }
+
+    fn insert(&mut self, row: u32) {
+        if self.marks.len() <= row as usize {
+            self.marks.resize(row as usize + 1, false);
+        }
+        if !self.marks[row as usize] {
+            self.marks[row as usize] = true;
+            self.rows.push(row);
+        }
+    }
+
+    fn remove(&mut self, row: u32) -> bool {
+        if !self.contains(row) {
+            return false;
+        }
+        self.marks[row as usize] = false;
+        self.rows.retain(|r| *r != row);
+        true
+    }
+}
 
 /// The index: which instances an event can reach, which candidates are stale, and why each node the scheduler last
-/// looked at was left unselected.
+/// looked at was left unselected. Instances are named by their rows, nodes by theirs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EventIndex {
-    subs: BTreeMap<String, GraphSubscriptions>,
     /// Event type -> the live instances every event of the type reaches.
-    by_type: BTreeMap<String, BTreeSet<String>>,
-    /// Event type -> entity -> the live instances an event of the type about that entity reaches.
-    by_type_entity: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
-    /// Event type -> the declared graph triggers on it, as `(priority, graph, trigger)`.
-    pub triggers_by_type: BTreeMap<String, Vec<(i64, String, String)>>,
-    /// The declared graph triggers on a world condition alone.
-    pub condition_triggers: Vec<(i64, String, String)>,
-    /// Every instance the index was told of, in the order told.
-    known: Vec<String>,
-    /// Event type -> how many of `known` have it in `seen_event_types`: all before this position do.
-    type_seen_by: BTreeMap<String, usize>,
-    /// Instance -> the records it keeps.
-    kept_event_ids: BTreeMap<String, KeptRecords>,
+    by_type: KeyMap<Label, Vec<u32>>,
+    /// Event type and entity -> the live instances an event of the type about that entity reaches.
+    by_type_entity: KeyMap<u64, Vec<u32>>,
+    /// The event types with an entry in `by_type_entity`.
+    entity_types: nexus::KeySet<Label>,
+    /// How many rows the index has been told of: every row below this number.
+    known: u32,
+    /// Event type -> how many of the rows have it among their seen types: all below this number do.
+    type_seen_by: KeyMap<Label, u32>,
     /// Instances all of whose candidates are stale: their own state changed.
-    dirty_all: BTreeSet<String>,
-    /// Instance -> the nodes whose candidates are stale: an event reached a condition of theirs, or they were left
-    /// eligible and unselected.
-    dirty_nodes: BTreeMap<String, BTreeSet<String>>,
+    dirty_all: RowSet,
+    /// Instance -> the rows of the nodes whose candidates are stale: an event reached a condition of theirs, or they
+    /// were left eligible and unselected.
+    dirty_nodes: KeyMap<u32, Vec<u16>>,
     /// Instances whose completion is to be looked at again.
-    completion_dirty: BTreeSet<String>,
-    volatile_instances: BTreeSet<String>,
-    volatile_completions: BTreeSet<String>,
-    /// Instance -> node -> why the node was not selected when the scheduler last evaluated it. A node that was
-    /// selected, or has not been evaluated, has no entry.
-    reasons: BTreeMap<String, BTreeMap<String, String>>,
+    completion_dirty: RowSet,
+    volatile_instances: Vec<u32>,
+    volatile_completions: Vec<u32>,
+    /// Instance -> node row -> why the node was not selected when the scheduler last evaluated it, and that reason
+    /// as text. A node that was selected, or has not been evaluated, has no entry.
+    reasons: KeyMap<u32, Vec<(u16, Reason, String)>>,
 }
 
 impl EventIndex {
-    pub fn from_pack(pack: &ContentPack) -> Self {
-        let mut idx = EventIndex::default();
-        let has_domain_constraints = pack.graphs.values().any(|g| {
-            g.constraints.iter().any(|c| c.scope == crate::schema::ConstraintScope::Domain)
-        });
-        for (gid, g) in &pack.graphs {
-            let mut sub = GraphSubscriptions::from_graph(g);
-            if has_domain_constraints {
-                sub.volatile_nodes.extend(g.nodes.keys().cloned());
-                sub.completion_volatile = true;
-            }
-            idx.subs.insert(gid.clone(), sub);
-            for t in &g.activation_triggers {
-                let entry = (t.priority, gid.clone(), t.id.clone());
-                match &t.event_type {
-                    Some(event_type) => idx.triggers_by_type.entry(event_type.clone()).or_default().push(entry),
-                    None => idx.condition_triggers.push(entry),
-                }
-            }
-        }
-        idx
-    }
-
     /// The index keys an instance is reached by: `(event type, None)` for every event of the type,
     /// `(event type, Some(entity))` for the events of the type about the entity.
-    fn keys(subs: &GraphSubscriptions, graph: &GraphDef, inst: &GraphInstance) -> BTreeSet<(String, Option<String>)> {
-        let mut keys = BTreeSet::new();
-        for (event_type, leaves) in &subs.leaves {
-            for leaf in leaves {
+    fn keys(graph: &CGraph, inst: &InstanceRow) -> Vec<(Label, Option<Label>)> {
+        let mut keys = Vec::new();
+        for event_type in &graph.subs.leaf_types {
+            for leaf in &graph.subs.leaves[event_type] {
                 match &leaf.scope {
-                    LeafScope::Global => {
-                        keys.insert((event_type.clone(), None));
-                    }
-                    LeafScope::Instance => {
-                        for t in instance_event_targets(inst) {
-                            keys.insert((event_type.clone(), Some(t.to_string())));
-                        }
-                    }
-                    LeafScope::Role(role_id) => match role_reach(graph, inst, role_id) {
-                        RoleReach::Open => {
-                            keys.insert((event_type.clone(), None));
-                        }
-                        RoleReach::Pinned(Some(entity)) => {
-                            keys.insert((event_type.clone(), Some(entity.to_string())));
-                        }
+                    LeafScope::Global => keys.push((*event_type, None)),
+                    LeafScope::Instance => keys.extend(inst.targets.iter().map(|t| (*event_type, Some(*t)))),
+                    LeafScope::Role(role) => match role_reach(graph, inst, *role) {
+                        RoleReach::Open => keys.push((*event_type, None)),
+                        RoleReach::Pinned(Some(entity)) => keys.push((*event_type, Some(entity))),
                         RoleReach::Pinned(None) => {}
                     },
                 }
             }
         }
+        keys.sort_unstable();
+        keys.dedup();
         keys
     }
 
-    /// Takes an instance into the index: a new one, or each one of a restored domain. All its candidates are stale.
-    pub fn add_instance(&mut self, pack: &ContentPack, inst: &GraphInstance) {
-        let iid = &inst.instance_id;
-        self.known.push(iid.clone());
+    /// Takes an instance into the index: a new one, or each one of a restored domain, in the order of their rows.
+    /// All its candidates are stale.
+    pub fn add_instance(&mut self, compiled: &Compiled, at: u32, inst: &InstanceRow) {
+        self.known = self.known.max(at + 1);
         if inst.status.is_terminal() {
             return;
         }
-        let (Some(subs), Some(graph)) = (self.subs.get(&inst.graph_id), pack.graphs.get(&inst.graph_id)) else {
+        let Some(graph) = compiled.graph(inst.graph_row) else {
             return;
         };
-        for (event_type, entity) in Self::keys(subs, graph, inst) {
+        for (event_type, entity) in Self::keys(graph, inst) {
             match entity {
-                None => self.by_type.entry(event_type).or_default().insert(iid.clone()),
-                Some(entity) => self.by_type_entity.entry(event_type).or_default().entry(entity).or_default().insert(iid.clone()),
+                None => insert_sorted(self.by_type.entry(event_type).or_default(), at),
+                Some(entity) => {
+                    self.entity_types.insert(event_type);
+                    insert_sorted(self.by_type_entity.entry(type_entity(event_type, entity)).or_default(), at)
+                }
             };
         }
-        if subs.has_volatile_node() {
-            self.volatile_instances.insert(iid.clone());
+        if graph.subs.has_volatile_node() {
+            insert_sorted(&mut self.volatile_instances, at);
         }
-        if subs.completion_volatile {
-            self.volatile_completions.insert(iid.clone());
+        if graph.subs.completion_volatile {
+            insert_sorted(&mut self.volatile_completions, at);
         }
-        self.kept_event_ids.insert(iid.clone(), KeptRecords::of(self.subs.get(&inst.graph_id), inst));
-        self.touch(iid);
+        self.touch(at);
     }
 
     /// Takes an instance that has ended out of everything but the record that it exists.
-    pub fn drop_instance(&mut self, pack: &ContentPack, inst: &GraphInstance) {
-        let iid = &inst.instance_id;
-        if let (Some(subs), Some(graph)) = (self.subs.get(&inst.graph_id), pack.graphs.get(&inst.graph_id)) {
-            for (event_type, entity) in Self::keys(subs, graph, inst) {
+    pub fn drop_instance(&mut self, compiled: &Compiled, at: u32, inst: &InstanceRow) {
+        if let Some(graph) = compiled.graph(inst.graph_row) {
+            for (event_type, entity) in Self::keys(graph, inst) {
                 match entity {
                     None => {
-                        if let Some(set) = self.by_type.get_mut(&event_type) {
-                            set.remove(iid);
+                        if let Some(rows) = self.by_type.get_mut(&event_type) {
+                            remove_sorted(rows, at);
                         }
                     }
                     Some(entity) => {
-                        if let Some(set) = self.by_type_entity.get_mut(&event_type).and_then(|m| m.get_mut(&entity)) {
-                            set.remove(iid);
+                        if let Some(rows) = self.by_type_entity.get_mut(&type_entity(event_type, entity)) {
+                            remove_sorted(rows, at);
                         }
                     }
                 }
             }
         }
-        self.volatile_instances.remove(iid);
-        self.volatile_completions.remove(iid);
-        self.kept_event_ids.remove(iid);
-        self.dirty_all.remove(iid);
-        self.dirty_nodes.remove(iid);
-        self.completion_dirty.remove(iid);
-        self.reasons.remove(iid);
+        remove_sorted(&mut self.volatile_instances, at);
+        remove_sorted(&mut self.volatile_completions, at);
+        self.dirty_all.remove(at);
+        self.dirty_nodes.remove(&at);
+        self.completion_dirty.remove(at);
+        self.reasons.remove(&at);
     }
 
-    /// The run of `inst`'s paged events whose next event is `event_id`, by its kind.
-    pub fn run_of<'a>(inst: &'a GraphInstance, event_id: &str) -> Option<&'a String> {
-        inst.paged_events.iter().find(|(_, r)| r.next.event_id == event_id).map(|(k, _)| k)
+    /// The run of `inst`'s paged events whose next event is `event_id`: its position.
+    pub fn run_of(inst: &InstanceRow, event_id: &str) -> Option<usize> {
+        inst.paged.iter().position(|run| run.next.event_id.as_str() == event_id)
     }
 
-    /// The event of the run `kind` of `inst` that follows its next one, read back from the world's journal (spec 28:
-    /// "paged journal storage"); `None` when the next is the run's last. Reads only. A journal that no longer holds it
-    /// is `HISTORY_GAP` (spec 20: "A gap in the event stream shall stop progression until the adapter restores the
-    /// missing inputs or a compatible checkpoint").
-    pub fn following(&self, pack: &ContentPack, inst: &GraphInstance, kind: &str, world: &dyn WorldView) -> Result<Option<MatchedEvent>> {
-        let run = inst.paged_events.get(kind).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("instance {} has no paged run {kind}", inst.instance_id)))?;
+    /// The event of the run at `run` of `inst` that follows its next one, read back from the world's journal (spec
+    /// 28: "paged journal storage"); `None` when the next is the run's last. Reads only. A journal that no longer
+    /// holds it is `HISTORY_GAP` (spec 20: "A gap in the event stream shall stop progression until the adapter
+    /// restores the missing inputs or a compatible checkpoint").
+    pub fn following(compiled: &Compiled, schemas: &mut Arc<Schemas>, names: &mut Names, inst: &InstanceRow, run: usize, world: &dyn WorldView) -> Result<Option<MatchedRow>> {
+        let run = &inst.paged[run];
         if run.count <= 1 {
             return Ok(None);
         }
-        let (Some(subs), Some(graph)) = (self.subs.get(&inst.graph_id), pack.graphs.get(&inst.graph_id)) else {
-            return Err(NexusError::new(ErrorCode::UnknownReference, format!("graph {} is not in the content", inst.graph_id)));
+        let Some(graph) = compiled.graph(inst.graph_row) else {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("graph {} is not in the content", names.name(inst.graph))));
         };
-        let missing = || {
-            NexusError::new(ErrorCode::HistoryGap, format!("the world's journal no longer holds the events of instance {} after sequence {} up to {}", inst.instance_id, run.next.sequence, run.last_sequence))
+        let missing = |names: &Names| {
+            NexusError::new(ErrorCode::HistoryGap, format!("the world's journal no longer holds the events of instance {} after sequence {} up to {}", names.name(inst.id), run.next.sequence, run.last_sequence))
                 .with_details(Value::map([("cursor", (run.next.sequence as i64).into()), ("next_sequence", (run.last_sequence as i64).into())]))
         };
         let mut cursor = run.next.sequence;
         loop {
             let (events, next_cursor) = world.events_page_since(cursor)?;
-            for ev in &events {
-                if ev.sequence > run.last_sequence {
-                    return Err(missing());
+            for ev in arrive(&events, compiled, schemas, names) {
+                if ev.text.sequence > run.last_sequence {
+                    return Err(missing(names));
                 }
-                if let Some(leaves) = subs.leaves.get(&ev.event_type) {
-                    if reach(inst, graph, leaves, ev) == (true, true) && signature(subs, &ev.event_type, ev.actor_id.as_deref(), &ev.subject_ids, &ev.payload) == kind {
-                        return Ok(Some(record_of(ev)));
+                if let Some(leaves) = graph.subs.leaves.get(&ev.event_type) {
+                    if reach(inst, graph, leaves, &ev) == (true, true) && graph.subs.signature(ev.event_type, ev.actor, &ev.subjects, &inst.mention_keys, |key| ev.fields.get(key)) == run.signature {
+                        return Ok(Some(ev.record()));
                     }
                 }
             }
             if events.is_empty() || next_cursor <= cursor || next_cursor >= run.last_sequence {
-                return Err(missing());
+                return Err(missing(names));
             }
             cursor = next_cursor;
         }
     }
 
-    /// Takes the next event of the run `kind` of `inst` into its records, `following` (from [`Self::following`])
+    /// Takes the next event of the run at `run` of `inst` into its records, `following` (from [`Self::following`])
     /// becoming the run's next; the run ends with its last. Returns the id of the event taken in.
-    pub fn take_paged(&mut self, inst: &mut GraphInstance, kind: &str, following: Option<MatchedEvent>) -> Option<String> {
-        let run = inst.paged_events.get_mut(kind)?;
+    pub fn take_paged(inst: &mut InstanceRow, run: usize, following: Option<MatchedRow>) -> Option<nexus::Text> {
         let taken = match following {
-            Some(next) if run.count > 1 => {
+            Some(next) if inst.paged.get(run)?.count > 1 => {
+                let run = &mut inst.paged[run];
                 run.count -= 1;
                 std::mem::replace(&mut run.next, next)
             }
-            _ => inst.paged_events.remove(kind)?.next,
+            _ => {
+                if run >= inst.paged.len() {
+                    return None;
+                }
+                inst.paged.remove(run).next
+            }
         };
         let id = taken.event_id.clone();
-        if let Some(kept) = self.kept_event_ids.get_mut(&inst.instance_id) {
-            kept.ids.insert(id.clone());
-        }
-        inst.matched_events.push(taken);
+        inst.kept_ids.insert(id.clone());
+        inst.matched.push(taken);
         Some(id)
     }
 
     /// The instance's own state changed (a selection, an outcome, an input, an escalation, a deadline): every
     /// candidate of it and its completion are stale.
-    pub fn touch(&mut self, instance_id: &str) {
-        if !self.dirty_all.contains(instance_id) {
-            self.dirty_all.insert(instance_id.to_string());
-        }
-        if !self.completion_dirty.contains(instance_id) {
-            self.completion_dirty.insert(instance_id.to_string());
-        }
+    pub fn touch(&mut self, at: u32) {
+        self.dirty_all.insert(at);
+        self.completion_dirty.insert(at);
     }
 
     /// Puts the committed events, in their order, to the instances: through the index, or to every instance (the
     /// full scan). Either way an instance is left as [`deliver`] says. Returns how many times an event was put to an
     /// instance.
-    pub fn route(&mut self, pack: &ContentPack, instances: &mut SharedMap<String, GraphInstance>, events: &[Event], indexed: bool) -> usize {
-        let EventIndex { subs, by_type, by_type_entity, known, type_seen_by, kept_event_ids, dirty_all, dirty_nodes, completion_dirty, .. } = self;
+    pub fn route(&mut self, instances: &mut InstanceTable, events: &[Arrived], indexed: bool) -> usize {
+        instances.sync();
+        let compiled = instances.compiled.clone();
+        let EventIndex { by_type, by_type_entity, entity_types, known, type_seen_by, dirty_all, dirty_nodes, completion_dirty, .. } = self;
         let mut checks = 0usize;
-        let mut put = |inst: &mut GraphInstance, ev: &Event| {
-            let (Some(gsubs), Some(graph), Some(kept)) = (subs.get(&inst.graph_id), pack.graphs.get(&inst.graph_id), kept_event_ids.get_mut(&inst.instance_id)) else {
+        let mut put = |instances: &mut InstanceTable, at: u32, ev: &Arrived| {
+            let Some(graph) = compiled.graph(instances.row(at).graph_row) else {
                 return;
             };
-            let iid = inst.instance_id.clone();
-            deliver(inst, graph, gsubs, ev, kept, |target| match target {
-                LeafTarget::Node(nid) => {
-                    if !dirty_all.contains(&iid) {
-                        match dirty_nodes.get_mut(&iid) {
-                            Some(nodes) => {
-                                if !nodes.contains(nid) {
-                                    nodes.insert(nid.clone());
-                                }
-                            }
-                            None => {
-                                dirty_nodes.insert(iid.clone(), BTreeSet::from([nid.clone()]));
-                            }
-                        }
+            if !graph.subs.leaves.contains_key(&ev.event_type) {
+                return;
+            }
+            let (row, names) = instances.row_and_names(at);
+            deliver(row, graph, ev, names, |target| match target {
+                LeafTarget::Node(node) => {
+                    if !dirty_all.contains(at) {
+                        insert_sorted(dirty_nodes.entry(at).or_default(), node);
                     }
                 }
-                LeafTarget::AllNodes => {
-                    if !dirty_all.contains(&iid) {
-                        dirty_all.insert(iid.clone());
-                    }
-                }
-                LeafTarget::Completion => {
-                    if !completion_dirty.contains(&iid) {
-                        completion_dirty.insert(iid.clone());
-                    }
-                }
+                LeafTarget::AllNodes => dirty_all.insert(at),
+                LeafTarget::Completion => completion_dirty.insert(at),
                 LeafTarget::StateOnly => {}
             });
         };
 
         if !indexed {
-            for inst in instances.values_mut() {
-                let live = !inst.status.is_terminal();
+            for at in 0..instances.row_count() {
+                let live = !instances.row(at).status.is_terminal();
                 for ev in events {
-                    if !inst.seen_event_types.contains(&ev.event_type) {
-                        inst.seen_event_types.insert(ev.event_type.clone());
+                    if !instances.row(at).seen_events.contains(ev.event_type) {
+                        instances.row_mut(at).seen_events.insert(ev.event_type);
                     }
                     if live {
                         checks += 1;
-                        put(inst, ev);
+                        put(instances, at, ev);
                     }
                 }
             }
             return checks;
         }
 
+        let mut reached: Vec<u32> = Vec::new();
         for ev in events {
             // The type, to every instance that has not seen it yet: those the index was told of since the type
             // last occurred.
             let told = type_seen_by.get(&ev.event_type).copied().unwrap_or(0);
-            if told < known.len() {
-                for iid in &known[told..] {
-                    if let Some(inst) = instances.get_mut(iid) {
-                        if !inst.seen_event_types.contains(&ev.event_type) {
-                            inst.seen_event_types.insert(ev.event_type.clone());
+            if told < *known {
+                for at in told..*known {
+                    if !instances.row(at).seen_events.contains(ev.event_type) {
+                        instances.row_mut(at).seen_events.insert(ev.event_type);
+                    }
+                }
+                type_seen_by.insert(ev.event_type, *known);
+            }
+            if !ev.watched {
+                continue;
+            }
+            // The event, to the instances it can reach.
+            reached.clear();
+            if let Some(everywhere) = by_type.get(&ev.event_type) {
+                reached.extend(everywhere);
+            }
+            if entity_types.contains(&ev.event_type) {
+                let before = reached.len();
+                let mention = compiled.mention_keys;
+                for entity in ev.about(&mention) {
+                    if let Some(rows) = by_type_entity.get(&type_entity(ev.event_type, entity)) {
+                        for at in rows {
+                            if reached[..before].binary_search(at).is_err() {
+                                reached.push(*at);
+                            }
                         }
                     }
                 }
-                type_seen_by.insert(ev.event_type.clone(), known.len());
-            }
-            // The event, to the instances it can reach.
-            let everywhere = by_type.get(&ev.event_type);
-            let mut reached: Vec<&String> = everywhere.map(|set| set.iter().collect()).unwrap_or_default();
-            if let Some(by_entity) = by_type_entity.get(&ev.event_type) {
-                let before = reached.len();
-                let payload_entities = MENTION_PAYLOAD_KEYS.iter().filter_map(|k| ev.payload.get(k).and_then(Value::as_str));
-                for entity in ev.actor_id.as_deref().into_iter().chain(ev.subject_ids.iter().map(String::as_str)).chain(payload_entities) {
-                    if let Some(set) = by_entity.get(entity) {
-                        reached.extend(set.iter().filter(|iid| !everywhere.map_or(false, |all| all.contains(*iid))));
-                    }
-                }
                 if reached.len() > before + 1 {
-                    reached[before..].sort();
+                    reached[before..].sort_unstable();
                     reached.dedup();
                 }
             }
-            for iid in reached {
-                if let Some(inst) = instances.get_mut(iid) {
-                    checks += 1;
-                    put(inst, ev);
-                }
+            for at in &reached {
+                checks += 1;
+                put(instances, *at, ev);
             }
         }
         checks
     }
 
-    /// What the next round evaluates, in instance order, and takes it off the stale record: with the index, the
-    /// stale candidates and the volatile nodes of the running instances; without, every node of every running
-    /// instance. An instance that is not running keeps its marks until it is: a suspension and a resumption change
-    /// nothing a candidate depends on, and what arrives in between is waiting when the instance runs again.
-    pub fn take_plan(&mut self, instances: &SharedMap<String, GraphInstance>, indexed: bool) -> RoundPlan {
+    /// Puts events to the one instance in row `at`, as the full scan would: an instance started by a firing an
+    /// earlier epoch kept is given the event that starts it.
+    pub fn route_to(&mut self, instances: &mut InstanceTable, at: u32, events: &[Arrived]) {
+        instances.sync();
+        let compiled = instances.compiled.clone();
+        for ev in events {
+            if !instances.row(at).seen_events.contains(ev.event_type) {
+                instances.row_mut(at).seen_events.insert(ev.event_type);
+            }
+            let Some(graph) = compiled.graph(instances.row(at).graph_row) else { continue };
+            if instances.row(at).status.is_terminal() || !graph.subs.leaves.contains_key(&ev.event_type) {
+                continue;
+            }
+            let (row, names) = instances.row_and_names(at);
+            deliver(row, graph, ev, names, |_| {});
+        }
+        self.touch(at);
+    }
+
+    /// What the next round evaluates, in the order of the instances' ids, and takes it off the stale record: with
+    /// the index, the stale candidates and the volatile nodes of the running instances; without, every node of every
+    /// running instance. An instance that is not running keeps its marks until it is: a suspension and a resumption
+    /// change nothing a candidate depends on, and what arrives in between is waiting when the instance runs again.
+    pub fn take_plan(&mut self, instances: &InstanceTable, indexed: bool) -> RoundPlan {
         let mut plan = Vec::new();
         if !indexed {
-            for (iid, inst) in instances {
-                if inst.status == InstanceStatus::Running {
-                    self.dirty_all.remove(iid);
-                    self.dirty_nodes.remove(iid);
-                    plan.push((iid.clone(), None));
+            for at in instances.rows_in_order() {
+                if instances.row(at).status == InstanceStatus::Running {
+                    self.dirty_all.remove(at);
+                    self.dirty_nodes.remove(&at);
+                    plan.push((at, None));
                 }
             }
             return plan;
         }
-        let ids: BTreeSet<String> = self.dirty_all.iter().chain(self.dirty_nodes.keys()).chain(self.volatile_instances.iter()).cloned().collect();
-        for iid in ids {
-            let Some(inst) = instances.get(&iid) else {
-                continue;
-            };
+        let mut rows: Vec<u32> = self.dirty_all.rows.iter().chain(self.dirty_nodes.keys()).chain(self.volatile_instances.iter()).copied().collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let names = &instances.names;
+        rows.sort_by(|a, b| names.cmp(instances.row(*a).id, instances.row(*b).id));
+        for at in rows {
+            let inst = instances.row(at);
             if inst.status != InstanceStatus::Running {
                 continue;
             }
-            if self.dirty_all.remove(&iid) {
-                self.dirty_nodes.remove(&iid);
-                plan.push((iid, None));
+            if self.dirty_all.remove(at) {
+                self.dirty_nodes.remove(&at);
+                plan.push((at, None));
                 continue;
             }
-            let mut nodes = self.dirty_nodes.remove(&iid).unwrap_or_default();
-            if let Some(subs) = self.subs.get(&inst.graph_id) {
-                nodes.extend(subs.volatile_nodes.iter().cloned());
+            let mut nodes = self.dirty_nodes.remove(&at).unwrap_or_default();
+            if let Some(graph) = instances.compiled.graph(inst.graph_row) {
+                if !graph.subs.volatile_nodes.is_empty() {
+                    nodes.extend(&graph.subs.volatile_nodes);
+                    nodes.sort_unstable();
+                    nodes.dedup();
+                }
             }
             if !nodes.is_empty() {
-                plan.push((iid, Some(nodes.into_iter().collect())));
+                plan.push((at, Some(nodes)));
             }
         }
         plan
     }
 
-    /// The running instances whose completion is looked at this epoch, in instance order, taken off the record.
-    pub fn take_completions(&mut self, instances: &SharedMap<String, GraphInstance>, indexed: bool) -> Vec<String> {
-        let running = |iid: &String| instances.get(iid).map_or(false, |i| i.status == InstanceStatus::Running);
-        let ids: Vec<String> = if indexed {
-            let ids: BTreeSet<&String> = self.completion_dirty.iter().chain(self.volatile_completions.iter()).collect();
-            ids.into_iter().filter(|iid| running(iid)).cloned().collect()
+    /// The running instances whose completion is looked at this epoch, in the order of their ids, taken off the
+    /// record.
+    pub fn take_completions(&mut self, instances: &InstanceTable, indexed: bool) -> Vec<u32> {
+        let running = |at: u32| instances.row(at).status == InstanceStatus::Running;
+        let rows: Vec<u32> = if indexed {
+            let mut rows: Vec<u32> = self.completion_dirty.rows.iter().chain(self.volatile_completions.iter()).copied().filter(|at| running(*at)).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            let names = &instances.names;
+            rows.sort_by(|a, b| names.cmp(instances.row(*a).id, instances.row(*b).id));
+            rows
         } else {
-            instances.keys().filter(|iid| running(iid)).cloned().collect()
+            instances.rows_in_order().filter(|at| running(*at)).collect()
         };
-        for iid in &ids {
-            self.completion_dirty.remove(iid);
+        for at in &rows {
+            self.completion_dirty.remove(*at);
         }
-        ids
+        rows
     }
 
     /// The scheduler evaluated the node and did not make it a candidate: why.
-    pub fn set_reason(&mut self, instance_id: &str, node_id: &str, reason: String) {
-        match self.reasons.get_mut(instance_id) {
-            Some(nodes) => match nodes.get_mut(node_id) {
-                Some(old) => {
-                    if *old != reason {
-                        *old = reason;
-                    }
+    pub fn set_reason(&mut self, names: &Names, at: u32, node: u16, reason: Reason) {
+        let nodes = self.reasons.entry(at).or_default();
+        match nodes.binary_search_by_key(&node, |entry| entry.0) {
+            Ok(i) => {
+                if nodes[i].1 != reason {
+                    nodes[i].2 = reason.text(names);
+                    nodes[i].1 = reason;
                 }
-                None => {
-                    nodes.insert(node_id.to_string(), reason);
-                }
-            },
-            None => {
-                self.reasons.insert(instance_id.to_string(), BTreeMap::from([(node_id.to_string(), reason)]));
+            }
+            Err(i) => {
+                let text = reason.text(names);
+                nodes.insert(i, (node, reason, text));
             }
         }
     }
 
     /// The node is a candidate, or was selected: it has no reason for being left.
-    pub fn clear_reason(&mut self, instance_id: &str, node_id: &str) {
-        if let Some(nodes) = self.reasons.get_mut(instance_id) {
-            nodes.remove(node_id);
+    pub fn clear_reason(&mut self, at: u32, node: u16) {
+        if let Some(nodes) = self.reasons.get_mut(&at) {
+            if let Ok(i) = nodes.binary_search_by_key(&node, |entry| entry.0) {
+                nodes.remove(i);
+            }
         }
     }
 
     /// The node passed every check of its own and was left unselected for `reason`, which another instance's
     /// outcome or a later budget can lift: it is evaluated again in the next round, whatever else changes.
-    pub fn leave_eligible(&mut self, instance_id: &str, node_id: &str, reason: &str) {
-        self.set_reason(instance_id, node_id, reason.to_string());
-        match self.dirty_nodes.get_mut(instance_id) {
-            Some(nodes) => {
-                nodes.insert(node_id.to_string());
-            }
-            None => {
-                self.dirty_nodes.insert(instance_id.to_string(), BTreeSet::from([node_id.to_string()]));
-            }
-        }
+    pub fn leave_eligible(&mut self, names: &Names, at: u32, node: u16, reason: Reason) {
+        self.set_reason(names, at, node, reason);
+        insert_sorted(self.dirty_nodes.entry(at).or_default(), node);
     }
 
     /// Why each node of each running instance was left unselected when the scheduler last evaluated it, in instance
-    /// and node order.
-    pub fn unselected<'a>(&'a self, instances: &'a SharedMap<String, GraphInstance>) -> impl Iterator<Item = (&'a String, &'a String, &'a String)> + 'a {
-        self.reasons
-            .iter()
-            .filter(|(iid, _)| instances.get(*iid).map_or(false, |i| i.status == InstanceStatus::Running))
-            .flat_map(|(iid, nodes)| nodes.iter().map(move |(nid, reason)| (iid, nid, reason)))
+    /// and node order: `(instance row, node row, reason)`.
+    pub fn unselected<'a>(&'a self, instances: &'a InstanceTable) -> Vec<(u32, u16, &'a str)> {
+        let mut rows: Vec<u32> = self.reasons.iter().filter(|(at, nodes)| !nodes.is_empty() && instances.row(**at).status == InstanceStatus::Running).map(|(at, _)| *at).collect();
+        let names = &instances.names;
+        rows.sort_by(|a, b| names.cmp(instances.row(*a).id, instances.row(*b).id));
+        rows.into_iter().flat_map(|at| self.reasons[&at].iter().map(move |(node, _, text)| (at, *node, text.as_str()))).collect()
     }
 }

@@ -6,7 +6,13 @@ use crate::decision::{reason, source, DecisionAnswer, DecisionPoint, DecisionReq
 use crate::logic::CondExpr;
 use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBool};
 use crate::provider::WorldView;
-use crate::routing::{EventIndex, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
+use crate::compiled::Compiled;
+use crate::eval::{Sched, Verdict};
+use crate::names::Names;
+use crate::program::Bound;
+use crate::routing::{EventIndex, Reason, EXCLUSION_RESERVED, WORK_LIMIT_REACHED};
+use crate::table::InstanceTable;
+use nexus::Label;
 use crate::schema::{
     ArchivedReferencePolicy, AssertionKind, BindingCorrelation, BindingScope, ContentPack, ControlPolicy, EdgeDef, EdgeKind, EdgeScope, FailurePolicy, GraphDef, LateResultPolicy, NarrativeEffect, NodeDef, RepeatScope,
     RetentionLimits, RoleMode, SuspensionPolicy,
@@ -291,7 +297,7 @@ impl ScorePolicy {
     }
 
     /// One term: `input` times `weight`, in range, clamped, or the reason the candidate is refused.
-    fn term(&self, name: &str, input: i64, weight: i64) -> std::result::Result<i64, String> {
+    pub(crate) fn term(&self, name: &str, input: i64, weight: i64) -> std::result::Result<i64, String> {
         let v = i128::from(input) * i128::from(weight);
         let limit = i128::from(self.term_limit);
         if (-limit..=limit).contains(&v) {
@@ -702,6 +708,34 @@ impl StoredInputReceipt {
     }
 }
 
+/// A candidate of a round: the instance's row, the node's row in its graph, and what selecting it needs.
+struct Candidate {
+    score: i64,
+    at: u32,
+    node: u16,
+    bindings: Bound,
+    keys: Vec<String>,
+    roles: Vec<RoleChoice>,
+    terms: ScoreTerms,
+}
+
+/// Takes the next event of the run `kind` of `inst` into its records, `following` becoming the run's next; the run
+/// ends with its last.
+fn take_paged_text(inst: &mut GraphInstance, kind: &str, following: Option<crate::state::MatchedEvent>) {
+    let Some(run) = inst.paged_events.get_mut(kind) else { return };
+    let taken = match following {
+        Some(next) if run.count > 1 => {
+            run.count -= 1;
+            std::mem::replace(&mut run.next, next)
+        }
+        _ => match inst.paged_events.remove(kind) {
+            Some(run) => run.next,
+            None => return,
+        },
+    };
+    inst.matched_events.push(taken);
+}
+
 /// What the scheduler finds for one node of one instance at a frontier.
 enum NodeVerdict {
     /// Eligible, with a valid provisional binding set (spec 4, "Candidate") and the terms of its score.
@@ -724,7 +758,9 @@ pub struct OmenDomain {
     world_provider_id: Option<String>,
     /// What grows with the story is kept in [`SharedMap`]s: an epoch that may have to be taken back (spec 20) keeps a
     /// copy of the domain, which costs what the epoch writes and not what the story holds (spec 28).
-    pub instances: SharedMap<String, GraphInstance>,
+    pub instances: InstanceTable,
+    /// What NEXUS's typed form reads a world event by: the schemas of the event types, declared or met.
+    schemas: std::sync::Arc<nexus::Schemas>,
     pub outbox: SharedMap<String, ExternalRequest>,
     /// Shared exclusion reservations: exclusion_key -> occurrence_id (AT-09).
     pub reservations: SharedMap<String, String>,
@@ -781,6 +817,7 @@ impl Clone for OmenDomain {
             world_revision: self.world_revision.clone(),
             world_provider_id: self.world_provider_id.clone(),
             instances: self.instances.clone(),
+            schemas: self.schemas.clone(),
             outbox: self.outbox.clone(),
             reservations: self.reservations.clone(),
             holds: self.holds.clone(),
@@ -1745,7 +1782,9 @@ impl OmenDomain {
                 ));
             }
         }
-        let event_index = EventIndex::from_pack(&content);
+        let mut names = Names::new(nexus::Labels::new(nexus::LabelSpace::new()));
+        let compiled = std::sync::Arc::new(Compiled::new(&content, &mut names));
+        let event_index = EventIndex::default();
         let execution_epoch = cfg.execution_epoch;
         Ok(OmenDomain {
             cfg,
@@ -1755,7 +1794,8 @@ impl OmenDomain {
             world_cursor: 0,
             world_revision: None,
             world_provider_id: None,
-            instances: SharedMap::new(),
+            instances: InstanceTable::new(names, compiled),
+            schemas: std::sync::Arc::new(nexus::Schemas::new()),
             outbox: SharedMap::new(),
             reservations: SharedMap::new(),
             holds: BTreeMap::new(),
@@ -1808,6 +1848,91 @@ impl OmenDomain {
         let id = format!("{prefix}:{}", self.next_id);
         self.next_id += 1;
         id
+    }
+
+    /// The label space the domain's names are numbered in: its own, or the one a composition shares between its
+    /// engines ([`Self::share_labels`]).
+    pub fn labels(&self) -> &nexus::Labels {
+        self.instances.names.labels()
+    }
+
+    /// Names things in `labels` from here on: the space a composition shares between its engines, so a label is the
+    /// same number in each. The content is compiled again in the new space and what the domain holds is read into
+    /// it. Done at load, before play.
+    pub fn share_labels(&mut self, labels: nexus::Labels) {
+        let records: Vec<(String, GraphInstance)> = self.instances.iter().map(|(id, inst)| (id.clone(), inst.clone())).collect();
+        let mut names = Names::new(labels);
+        let compiled = std::sync::Arc::new(Compiled::new(&self.content, &mut names));
+        self.instances = InstanceTable::new(names, compiled);
+        self.schemas = std::sync::Arc::new(nexus::Schemas::new());
+        for (id, inst) in records {
+            self.instances.insert(id, inst);
+        }
+        self.rebuild_index();
+    }
+
+    /// The schemas NEXUS's typed form reads world events by, from a composition's vocabulary: a declared field of
+    /// an event is read into the slot its schema gives it. With none, every event type is read as it is met.
+    pub fn set_schemas(&mut self, schemas: nexus::Schemas) {
+        self.schemas = std::sync::Arc::new(schemas);
+    }
+
+    /// Builds the index again from the rows: every candidate is stale (spec 27.3 step 4: "Rebuild derived indexes").
+    fn rebuild_index(&mut self) {
+        self.instances.sync();
+        self.event_index = EventIndex::default();
+        let compiled = self.instances.compiled.clone();
+        for at in 0..self.instances.row_count() {
+            self.event_index.add_instance(&compiled, at, self.instances.row(at));
+        }
+    }
+
+    /// Takes a new instance into the index.
+    fn index_instance(&mut self, iid: &str) {
+        self.instances.sync();
+        if let Some(at) = self.instances.row_of_text(iid) {
+            let compiled = self.instances.compiled.clone();
+            self.event_index.add_instance(&compiled, at, self.instances.row(at));
+        }
+    }
+
+    /// Takes an instance that has ended out of the index.
+    fn drop_from_index(&mut self, iid: &str) {
+        self.instances.sync();
+        if let Some(at) = self.instances.row_of_text(iid) {
+            let compiled = self.instances.compiled.clone();
+            self.event_index.drop_instance(&compiled, at, self.instances.row(at));
+        }
+    }
+
+    /// The instance's own state changed: every candidate of it and its completion are stale.
+    fn touch_instance(&mut self, iid: &str) {
+        if let Some(at) = self.instances.row_of_text(iid) {
+            self.event_index.touch(at);
+        }
+    }
+
+    /// Reads committed world events at the domain's edge and puts them to the instances (spec 9.3, 19.2). Returns
+    /// how many times an event was put to an instance.
+    fn route_events(&mut self, events: &[nexus::Event], indexed: bool) -> usize {
+        let compiled = self.instances.compiled.clone();
+        let arrived = crate::routing::arrive(events, &compiled, &mut self.schemas, &mut self.instances.names);
+        self.event_index.route(&mut self.instances, &arrived, indexed)
+    }
+
+    /// Why each node of each running instance was left unselected when the scheduler last evaluated it, in instance
+    /// and node order: `(instance, node, reason)`.
+    fn unselected(&self) -> Vec<(String, String, String)> {
+        let names = &self.instances.names;
+        self.event_index
+            .unselected(&self.instances)
+            .into_iter()
+            .filter_map(|(at, node, reason)| {
+                let row = self.instances.row(at);
+                let graph = self.instances.compiled.graph(row.graph_row)?;
+                Some((names.text(row.id), names.text(graph.nodes[node as usize].label), reason.to_string()))
+            })
+            .collect()
     }
 
     fn emit_event(
@@ -1876,9 +2001,9 @@ impl OmenDomain {
         }
         let inst_id = self.alloc_id("instance");
         let inst = GraphInstance::new(&inst_id, graph_id, context);
-        self.event_index.add_instance(&self.content, &inst);
         let vis = self.content.graphs.get(graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
         self.instances.insert(inst_id.clone(), inst);
+        self.index_instance(&inst_id);
         self.revision += 1;
         self.emit_event(JournalEventType::GraphInstantiated, &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], &vis);
         Ok(inst_id)
@@ -2397,7 +2522,7 @@ impl OmenDomain {
                     }
                     (req.instance_id.clone(), req.occurrence_id.clone(), was_term, was_cancel_req)
                 };
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 let occ_terminal = !occ_id.is_empty()
                     && self
                         .instances
@@ -2495,7 +2620,7 @@ impl OmenDomain {
                         perspective,
                     )
                 };
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 let did = self.alloc_id("disclosure");
                 let tick = self.tick;
                 if let Some(inst) = self.instances.get_mut(&inst_id) {
@@ -2551,7 +2676,7 @@ impl OmenDomain {
                 ob.status = st;
                 ob.disposition = Some(disp.clone());
                 let ob_id = ob.obligation_id.clone();
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 self.emit_event(JournalEventType::ObligationDisposed, &inst_id, None, None, Value::map([("obligation_id", ob_id.as_str().into()), ("disposition", disp.as_str().into())]), vec![], PUBLIC_POLICY);
             }
             Some(t @ (InputType::SuspendObligation | InputType::ResumeObligation)) => {
@@ -2579,7 +2704,7 @@ impl OmenDomain {
                     .ok_or_else(|| NexusError::new(ErrorCode::InvalidTransition, format!("instance {inst_id} has no {} obligation {ob_def}", from.as_str())))?;
                 ob.status = to;
                 let ob_id = ob.obligation_id.clone();
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 self.emit_event(event, &inst_id, None, None, Value::map([("obligation_id", ob_id.as_str().into())]), vec![], PUBLIC_POLICY);
             }
             Some(InputType::SuspendInstance) => {
@@ -2615,7 +2740,7 @@ impl OmenDomain {
                         }
                     }
                 }
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 let vis = self.content.graphs.get(&graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
                 self.emit_event(
                     JournalEventType::GraphSuspended,
@@ -2641,7 +2766,7 @@ impl OmenDomain {
                     inst.status = InstanceStatus::Running;
                     inst.graph_id.clone()
                 };
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 let vis = self.content.graphs.get(&graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
                 self.emit_event(
                     JournalEventType::GraphResumed,
@@ -2699,7 +2824,7 @@ impl OmenDomain {
                 for (r, e) in inst_holds {
                     self.release_hold(&inst_id, &r, &e);
                 }
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 let vis = self.content.graphs.get(&graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
                 self.emit_event(
                     JournalEventType::GraphCancelled,
@@ -2730,7 +2855,7 @@ impl OmenDomain {
                     (occ.node_id.clone(), occ.visibility_policy.clone(), occ.exclusion_keys.clone(), occ.request_ids.clone())
                 };
                 self.end_occurrence_holdings(&occ_id, &keys, &requests, RequestStatus::CancelRequested);
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 self.emit_event(
                     JournalEventType::NodeCancelled,
                     &inst_id,
@@ -2826,7 +2951,7 @@ impl OmenDomain {
                         old
                     }
                 };
-                self.event_index.touch(&inst_id);
+                self.touch_instance(&inst_id);
                 let vis = self.role_event_visibility(&inst_id, &role_id);
                 self.emit_event(
                     JournalEventType::BindingReplaced,
@@ -3015,7 +3140,7 @@ impl OmenDomain {
             LateResultPolicy::SetGate { gate_id } => {
                 if let Some(inst) = self.instances.get_mut(inst_id) {
                     inst.active_gates.insert(gate_id);
-                    self.event_index.touch(inst_id);
+                    self.touch_instance(inst_id);
                 }
             }
             LateResultPolicy::EstablishAssertion { proposition, perspective } => {
@@ -3036,7 +3161,7 @@ impl OmenDomain {
                             supersedes: None,
                         },
                     );
-                    self.event_index.touch(inst_id);
+                    self.touch_instance(inst_id);
                 }
                 let ev_id = self.emit_event(
                     JournalEventType::AssertionEstablished,
@@ -3468,7 +3593,7 @@ impl OmenDomain {
         if !self.instances.get_mut(tid).unwrap().processed_edge_keys.insert(key) {
             return Ok(());
         }
-        self.event_index.touch(tid);
+        self.touch_instance(tid);
         self.revision += 1;
         // The target's occurrences the correlation names: the open ones the edge acts on, and the latest of them that
         // committed an outcome and the event that committed it (what a recontextualization links to).
@@ -3852,7 +3977,7 @@ impl OmenDomain {
         let mut activations_pending = self.evaluate_graph_triggers(world, &world_events, max_sel)?;
 
         // Step 4b: put the committed world events, in provider sequence, to the instances (spec 9.3, 19.2).
-        self.last_epoch_work.routing_checks = self.event_index.route(&self.content, &mut self.instances, &world_events, indexed);
+        self.last_epoch_work.routing_checks = self.route_events(&world_events, indexed);
 
         // Step 4b1: Merge rule (spec 19.2): at one frontier, apply world events in provider sequence (above),
         // then queued host inputs (and ingested external events) in durable gateway sequence, then deadlines (below).
@@ -3886,7 +4011,7 @@ impl OmenDomain {
                     let ev = self.build_ingested_event(&q)?;
                     let slice = [ev];
                     activations_pending |= self.evaluate_graph_triggers(world, &slice, max_sel)?;
-                    self.last_epoch_work.routing_checks += self.event_index.route(&self.content, &mut self.instances, &slice, indexed);
+                    self.last_epoch_work.routing_checks += self.route_events(&slice, indexed);
                     events_processed += 1;
                     self.revision += 1;
                     let mut receipt = Receipt::new(&q.command_id, Status::Completed);
@@ -3953,7 +4078,7 @@ impl OmenDomain {
         }
         for (iid, oid, req_id, req_status) in pending_resolutions {
             self.resolve_occurrence_from_request_at(&iid, &oid, &req_id, &req_status, Some(world))?;
-            self.event_index.touch(&iid);
+            self.touch_instance(&iid);
             self.revision += 1;
         }
 
@@ -3986,7 +4111,7 @@ impl OmenDomain {
                 (occ.node_id.clone(), occ.visibility_policy.clone(), occ.exclusion_keys.clone(), occ.request_ids.clone())
             };
             self.end_occurrence_holdings(&oid, &keys, &requests, RequestStatus::CancelRequested);
-            self.event_index.touch(&iid);
+            self.touch_instance(&iid);
             self.revision += 1;
             self.emit_event(JournalEventType::NodeInvalidated, &iid, Some(&node_id), Some(&oid), Value::map([("occurrence_id", oid.as_str().into()), ("condition", Value::List(leaves)), ("edge_id", Value::Null)]), vec![], &visibility);
         }
@@ -4047,7 +4172,7 @@ impl OmenDomain {
                 if ob.status == ObligationStatus::Open {
                     ob.status = st;
                     ob.disposition = Some(disposition.clone());
-                    self.event_index.touch(&iid);
+                    self.touch_instance(&iid);
                     self.revision += 1;
                     self.emit_event(
                         JournalEventType::ObligationDisposed,
@@ -4096,7 +4221,7 @@ impl OmenDomain {
             }
         }
         for (iid, escalations, past_deadline, expired) in &due {
-            self.event_index.touch(iid);
+            self.touch_instance(iid);
             for (ob_id, step_id, delta, target_node, gate) in escalations {
                 if let Some(inst) = self.instances.get_mut(iid) {
                     if let Some(ob) = inst.obligations.get_mut(ob_id) {
@@ -4224,173 +4349,116 @@ impl OmenDomain {
             // frontier." With the index, the round evaluates the candidates that are stale and those that depend on
             // the world or the clock; without, every node of every running instance. A node that is not evaluated
             // keeps the reason it was last left unselected for.
+            self.instances.sync();
             let plan = self.event_index.take_plan(&self.instances, indexed);
             stale = false;
             // Which candidates have begun or stopped waiting (spec 15.1 age_adjustment), applied after the round's
-            // evaluation: `(instance, node, still a candidate)`.
-            let mut waiting: Vec<(String, String, bool)> = Vec::new();
-            let mut candidates: Vec<(i64, String, String, BTreeMap<String, Vec<String>>, Vec<String>, Vec<RoleChoice>, ScoreTerms)> = Vec::new();
-            let content = self.content.clone();
-            for (iid, stale_nodes) in &plan {
-                let inst = self.instances.get_shared(iid).expect("the plan names instances the domain holds");
-                let Some(graph) = content.graphs.get(&inst.graph_id) else { continue };
-                let instances_snapshot = self.instances.clone();
-                let reservations_snapshot = self.reservations.clone();
-                let nodes: Vec<(&String, &NodeDef)> = match stale_nodes {
-                    None => graph.nodes.iter().collect(),
-                    Some(ids) => ids.iter().filter_map(|nid| graph.nodes.get_key_value(nid)).collect(),
+            // evaluation: `(instance row, node, still a candidate)`.
+            let mut waiting: Vec<(u32, Label, bool)> = Vec::new();
+            let mut candidates: Vec<Candidate> = Vec::new();
+            let compiled = self.instances.compiled.clone();
+            for (at, stale_nodes) in &plan {
+                let at = *at;
+                // The instance as the round finds it: what the evaluation of each of its nodes reads.
+                let inst = self.instances.shared(at);
+                let Some(graph) = compiled.graph(inst.graph_row) else { continue };
+                let every_node: Vec<u16>;
+                let node_rows: &[u16] = match stale_nodes {
+                    Some(rows) => rows,
+                    None => {
+                        every_node = (0..graph.nodes.len() as u16).collect();
+                        &every_node
+                    }
                 };
-                for (nid, node) in nodes {
+                for node_row in node_rows.iter().copied() {
+                    let node = &graph.nodes[node_row as usize];
                     self.last_epoch_work.nodes_evaluated += 1;
-                    // A dynamic role is a choice: put to the decision point when the domain has one, else taken in
-                    // fixed order (spec 11; rule 3; D5).
-                    let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
-                    match Self::evaluate_node(&self.cfg, self.tick, &reservations_snapshot, &instances_snapshot, point, world, graph, &inst, node, &mut self.last_epoch_work.predicates_evaluated) {
-                        NodeVerdict::Candidate { terms, bindings, roles, keys } => {
-                            let domain_refusal = self.content.graphs.values()
-                                .flat_map(|dg| dg.constraints.iter())
-                                .find(|c| c.scope == crate::schema::ConstraintScope::Domain
-                                    && c.evaluation_phase == crate::schema::ConstraintPhase::Candidate
-                                    && c.hard
-                                    && c.is_active_at(self.tick)
-                                    && c.applies_to(Some(nid.as_str()), Some(node.arc_id.as_str()))
-                                    && evaluate_cond(&c.condition, world, &inst, &bindings, None).value == TriBool::True)
-                                .map(|c| c.reason_code.clone());
-                            if let Some(reason) = domain_refusal {
-                                self.event_index.set_reason(iid, nid, reason);
-                                waiting.push((iid.clone(), nid.clone(), false));
-                                continue;
-                            }
-                            for c in &graph.constraints {
-                                if c.severity == crate::schema::ConstraintSeverity::Informational
-                                    && c.evaluation_phase == crate::schema::ConstraintPhase::Candidate
-                                    && c.is_active_at(self.tick)
-                                    && c.applies_to(Some(nid.as_str()), Some(node.arc_id.as_str()))
-                                    && evaluate_cond(&c.condition, world, &inst, &bindings, None).value == TriBool::True
-                                {
-                                    self.emit_event(
-                                        JournalEventType::ConstraintDiagnostic,
-                                        iid,
-                                        Some(nid),
-                                        None,
-                                        Value::map([
-                                            ("constraint_id", c.id.as_str().into()),
-                                            ("phase", "candidate".into()),
-                                            ("scope", c.scope.as_str().into()),
-                                            ("reason_code", c.reason_code.as_str().into()),
-                                            ("target", nid.as_str().into()),
-                                        ]),
-                                        vec![],
-                                        PUBLIC_POLICY,
-                                    );
+                    // The verdict on the node; for a candidate, the constraint on the whole domain that refuses it and
+                    // the informational constraints that hold for it; for a node left, the hard constraints that hold.
+                    let asked = self.decision_point.is_some();
+                    let leaves_before = self.last_epoch_work.predicates_evaluated;
+                    let (verdict, refusal, noted, conflicts) = {
+                        // A dynamic role is a choice: put to the decision point when the domain has one, else taken
+                        // in fixed order (spec 11; rule 3; D5).
+                        let point = self.decision_point.as_mut().map(|p| &mut **p as &mut dyn DecisionPoint);
+                        let (rows, names) = self.instances.split();
+                        let sched = Sched { cfg: &self.cfg, tick: self.tick, reservations: &self.reservations, rows, world };
+                        let verdict = sched.evaluate_node(names, point, graph, &inst, node, &mut self.last_epoch_work.predicates_evaluated);
+                        let (mut refusal, mut noted, mut conflicts) = (None, Vec::new(), Vec::new());
+                        match &verdict {
+                            Verdict::Candidate { bindings, .. } => {
+                                refusal = compiled
+                                    .domain_constraints
+                                    .iter()
+                                    .map(|(g, c)| &compiled.graphs[*g as usize].constraints[*c as usize])
+                                    .find(|c| c.is_active_at(self.tick) && c.applies_to(Some(node.label), Some(node.arc)) && sched.holds(names, &c.condition, &inst, bindings))
+                                    .map(|c| c.reason_code.clone());
+                                if refusal.is_none() {
+                                    noted = node
+                                        .constraints
+                                        .iter()
+                                        .copied()
+                                        .filter(|c_at| {
+                                            let c = &graph.constraints[*c_at as usize];
+                                            c.severity == crate::schema::ConstraintSeverity::Informational
+                                                && c.phase == crate::schema::ConstraintPhase::Candidate
+                                                && c.is_active_at(self.tick)
+                                                && sched.holds(names, &c.condition, &inst, bindings)
+                                        })
+                                        .collect();
                                 }
                             }
-                            self.event_index.clear_reason(iid, nid);
-                            candidates.push((terms.score(), iid.clone(), nid.clone(), bindings, keys, roles, terms));
-                            waiting.push((iid.clone(), nid.clone(), true));
+                            Verdict::Left(reason) if !reason.is(EXCLUSION_RESERVED) => conflicts = sched.held_conflicts(names, graph, &inst, node),
+                            Verdict::Left(_) => {}
+                        }
+                        (verdict, refusal, noted, conflicts)
+                    };
+                    if cfg!(debug_assertions) && !asked {
+                        self.check_verdict(world, &inst, node.label, &verdict, self.last_epoch_work.predicates_evaluated - leaves_before);
+                    }
+                    match verdict {
+                        Verdict::Candidate { terms, bindings, roles, keys } => {
+                            if let Some(reason) = refusal {
+                                self.event_index.set_reason(&self.instances.names, at, node_row, Reason::Text(reason));
+                                waiting.push((at, node.label, false));
+                                continue;
+                            }
+                            for c_at in noted {
+                                let c = &graph.constraints[c_at as usize];
+                                let (iid, nid) = self.candidate_ids(at, node_row);
+                                let payload = Value::map([
+                                    ("constraint_id", self.instances.names.name(c.label).into()),
+                                    ("phase", "candidate".into()),
+                                    ("scope", c.scope.as_str().into()),
+                                    ("reason_code", c.reason_code.as_str().into()),
+                                    ("target", nid.as_str().into()),
+                                ]);
+                                self.emit_event(JournalEventType::ConstraintDiagnostic, &iid, Some(&nid), None, payload, vec![], PUBLIC_POLICY);
+                            }
+                            self.event_index.clear_reason(at, node_row);
+                            candidates.push(Candidate { score: terms.score(), at, node: node_row, bindings, keys, roles, terms });
+                            waiting.push((at, node.label, true));
                         }
                         // Another occurrence holds the key: the node is eligible, and is looked at again whenever
                         // a round is, since nothing in its own instance changes when the key is released.
-                        NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => {
-                            self.event_index.leave_eligible(iid, nid, EXCLUSION_RESERVED);
-                            waiting.push((iid.clone(), nid.clone(), true));
+                        Verdict::Left(reason) if reason.is(EXCLUSION_RESERVED) => {
+                            self.event_index.leave_eligible(&self.instances.names, at, node_row, reason);
+                            waiting.push((at, node.label, true));
                         }
-                        NodeVerdict::Left(reason) => {
-                            let held_conflicts: Vec<_> = graph
-                                .constraints
-                                .iter()
-                                .filter(|c| c.hard
-                                    && c.evaluation_phase == crate::schema::ConstraintPhase::Candidate
-                                    && c.is_active_at(self.tick)
-                                    && c.applies_to(Some(nid.as_str()), Some(node.arc_id.as_str()))
-                                    && evaluate_cond(&c.condition, world, &inst, &BTreeMap::new(), None).value == TriBool::True)
-                                .collect();
-                            if held_conflicts.len() >= 2 {
-                                let already_recorded = self.journal.iter().any(|e|
-                                    e.event_type == JournalEventType::ConstraintConflict.as_str()
-                                        && e.instance_id == *iid
-                                        && e.node_id.as_deref() == Some(nid.as_str()));
-                                if !already_recorded {
-                                    self.emit_event(
-                                        JournalEventType::ConstraintConflict,
-                                        iid,
-                                        Some(nid),
-                                        None,
-                                        Value::map([
-                                            ("constraints", Value::List(held_conflicts.iter().map(|c| c.id.as_str().into()).collect())),
-                                            ("reason_codes", Value::List(held_conflicts.iter().map(|c| c.reason_code.as_str().into()).collect())),
-                                            ("phase", "candidate".into()),
-                                            ("target", nid.as_str().into()),
-                                            ("fallback", graph.constraint_fallback.as_str().into()),
-                                        ]),
-                                        vec![],
-                                        PUBLIC_POLICY,
-                                    );
-                                }
-                                if let crate::schema::MilestoneFallback::SetGate { gate_id } = &graph.constraint_fallback {
-                                    self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
-                                    let fallback_nodes = graph.nodes.values()
-                                        .filter(|n| n.eligibility == crate::logic::CondExpr::GateActive { gate_id: gate_id.clone() })
-                                        .cloned()
-                                        .collect::<Vec<NodeDef>>();
-                                    for fallback in fallback_nodes {
-                                        let inst = &self.instances[iid];
-                                        if inst.occurrences.values().any(|o| o.node_id == fallback.id) {
-                                            continue;
-                                        }
-                                        let outcome = fallback.outcomes.iter().find(|o| {
-                                            evaluate_cond(&o.when, world, inst, &BTreeMap::new(), None).value == TriBool::True
-                                        }).cloned();
-                                        if let Some(outcome) = outcome {
-                                            let occ_id = self.alloc_id("occurrence");
-                                            let repeat_key = fallback.id.clone();
-                                            self.instances.get_mut(iid).unwrap().occurrences.insert(
-                                                occ_id.clone(),
-                                                Occurrence {
-                                                    occurrence_id: occ_id.clone(),
-                                                    instance_id: iid.to_string(),
-                                                    node_id: fallback.id.clone(),
-                                                    status: OccurrenceStatus::Resolved,
-                                                    bindings: BTreeMap::new(),
-                                                    selected_tick: self.tick,
-                                                    deadline_tick: None,
-                                                    outcome_id: Some(outcome.id.clone()),
-                                                    exclusion_keys: Vec::new(),
-                                                    request_ids: Vec::new(),
-                                                    suspension_tokens: BTreeSet::new(),
-                                                    visibility_policy: fallback.visibility_policy.clone(),
-                                                    repeat_key,
-                                                },
-                                            );
-                                            let inst_mut = self.instances.get_mut(iid).unwrap();
-                                            *inst_mut.node_terminal_counts.entry(fallback.id.clone()).or_insert(0) += 1;
-                                            *inst_mut.repeat_terminal_counts.entry(fallback.id.clone()).or_insert(0) += 1;
-                                            *inst_mut.repeat_selected_counts.entry(fallback.id.clone()).or_insert(0) += 1;
-                                            self.revision += 1;
-                                            self.emit_event(
-                                                JournalEventType::NodeSelected,
-                                                iid,
-                                                Some(&fallback.id),
-                                                Some(&occ_id),
-                                                Value::map([("occurrence_id", occ_id.as_str().into())]),
-                                                vec![],
-                                                &fallback.visibility_policy,
-                                            );
-                                            self.emit_event(
-                                                JournalEventType::NodeResolved,
-                                                iid,
-                                                Some(&fallback.id),
-                                                Some(&occ_id),
-                                                Value::map([("outcome", outcome.id.as_str().into())]),
-                                                vec![],
-                                                &fallback.visibility_policy,
-                                            );
-                                        }
-                                    }
-                                }
+                        Verdict::Left(reason) => {
+                            if conflicts.len() >= 2 {
+                                let (iid, nid) = self.candidate_ids(at, node_row);
+                                let held: Vec<(String, String)> = conflicts
+                                    .iter()
+                                    .map(|c_at| {
+                                        let c = &graph.constraints[*c_at as usize];
+                                        (self.instances.names.text(c.label), c.reason_code.to_string())
+                                    })
+                                    .collect();
+                                self.constraint_conflict(&iid, &nid, &held, world);
                             }
-                            self.event_index.set_reason(iid, nid, reason);
-                            waiting.push((iid.clone(), nid.clone(), false));
+                            self.event_index.set_reason(&self.instances.names, at, node_row, reason);
+                            waiting.push((at, node.label, false));
                         }
                     }
                 }
@@ -4400,29 +4468,44 @@ impl OmenDomain {
             if candidates.is_empty() {
                 break;
             }
-            // Deterministic sort: descending score, then instance_id, node_id (spec 15.2, AT-13)
-            candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+            // Deterministic sort: descending score, then instance_id, node_id (spec 15.2, AT-13). The nodes of a
+            // graph are numbered in the order of their ids.
+            {
+                let table = &self.instances;
+                candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| table.id_text(a.at).cmp(table.id_text(b.at))).then(a.node.cmp(&b.node)));
+            }
             let total_cands = candidates.len();
-            let ranking: Vec<RankedCandidate> =
-                candidates.iter().map(|(score, iid, nid, _, _, _, terms)| RankedCandidate { instance_id: iid.clone(), node_id: nid.clone(), score: *score, terms: *terms }).collect();
-            let deferred_reasons: Vec<(String, String)> = self.event_index.unselected(&self.instances).map(|(_, nid, reason)| (nid.clone(), reason.clone())).collect();
+            let ranking: Vec<RankedCandidate> = candidates
+                .iter()
+                .map(|c| {
+                    let (instance_id, node_id) = self.candidate_ids(c.at, c.node);
+                    RankedCandidate { instance_id, node_id, score: c.score, terms: c.terms }
+                })
+                .collect();
+            let deferred_reasons: Vec<(String, String)> = self.unselected().into_iter().map(|(_, nid, reason)| (nid, reason)).collect();
 
             let mut selected_any_this_round = false;
             let mut ranked = candidates.into_iter();
-            while let Some((score, iid, nid, bindings, excl_keys, roles, _)) = ranked.next() {
+            while let Some(cand) = ranked.next() {
+                // A selection earlier in the round wrote its instance's record: the rows say so before they are read.
+                self.instances.sync();
+                let (c_at, c_node, score) = (cand.at, cand.node, cand.score);
+                let (iid, nid) = self.candidate_ids(c_at, c_node);
+                let bindings = crate::table::bound_to(&cand.bindings, &self.instances.names);
+                let (excl_keys, roles) = (cand.keys, cand.roles);
                 if selected_count >= max_sel {
                     // Spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED` and preserve pending work."
                     // This candidate and those ranked after it stay eligible for the next epoch.
                     work_limit_reached = true;
-                    self.event_index.leave_eligible(&iid, &nid, WORK_LIMIT_REACHED);
-                    for (_, i, n, _, _, _, _) in ranked.by_ref() {
-                        self.event_index.leave_eligible(&i, &n, WORK_LIMIT_REACHED);
+                    self.leave(c_at, c_node, Reason::Code(WORK_LIMIT_REACHED));
+                    for rest in ranked.by_ref() {
+                        self.leave(rest.at, rest.node, Reason::Code(WORK_LIMIT_REACHED));
                     }
                     break;
                 }
                 if excl_keys.iter().any(|k| self.reservations.contains_key(k)) {
                     // A candidate ranked above it took the key in this round (spec 15.2 step 6).
-                    self.event_index.leave_eligible(&iid, &nid, EXCLUSION_RESERVED);
+                    self.leave(c_at, c_node, Reason::Code(EXCLUSION_RESERVED));
                     continue;
                 }
                 // Spec 28: "Define configurable limits for ... active occurrences ... requests per epoch ... Return a
@@ -4442,9 +4525,9 @@ impl OmenDomain {
                         vec![],
                         PUBLIC_POLICY,
                     );
-                    self.event_index.leave_eligible(&iid, &nid, WORK_LIMIT_REACHED);
-                    for (_, i, n, _, _, _, _) in ranked.by_ref() {
-                        self.event_index.leave_eligible(&i, &n, WORK_LIMIT_REACHED);
+                    self.leave(c_at, c_node, Reason::Code(WORK_LIMIT_REACHED));
+                    for rest in ranked.by_ref() {
+                        self.leave(rest.at, rest.node, Reason::Code(WORK_LIMIT_REACHED));
                     }
                     break;
                 }
@@ -4473,9 +4556,9 @@ impl OmenDomain {
                         vec![],
                         PUBLIC_POLICY,
                     );
-                    self.event_index.leave_eligible(&iid, &nid, WORK_LIMIT_REACHED);
-                    for (_, i, n, _, _, _, _) in ranked.by_ref() {
-                        self.event_index.leave_eligible(&i, &n, WORK_LIMIT_REACHED);
+                    self.leave(c_at, c_node, Reason::Code(WORK_LIMIT_REACHED));
+                    for rest in ranked.by_ref() {
+                        self.leave(rest.at, rest.node, Reason::Code(WORK_LIMIT_REACHED));
                     }
                     break;
                 }
@@ -4483,7 +4566,7 @@ impl OmenDomain {
                 // stays eligible and waits for the budget.
                 let graph_of = self.instances[&iid].graph_id.clone();
                 if let Some(why) = self.budget_refusal(&iid, &self.content.graphs[&graph_of].nodes[&nid]) {
-                    self.event_index.leave_eligible(&iid, &nid, &why);
+                    self.leave(c_at, c_node, Reason::from(why));
                     continue;
                 }
                 // The historical events this selection answers (spec 9.3, AT-07), and, for one that is the next of a
@@ -4494,13 +4577,17 @@ impl OmenDomain {
                 let mut page_ins: Vec<(String, Option<crate::state::MatchedEvent>)> = Vec::new();
                 let mut gap = None;
                 for (_, event_id) in &consumption {
-                    let inst = &self.instances[&iid];
-                    let Some(kind) = crate::routing::EventIndex::run_of(inst, event_id) else { continue };
-                    if page_ins.iter().any(|(k, _)| k == kind) {
+                    let Some(run) = EventIndex::run_of(self.instances.row(c_at), event_id) else { continue };
+                    let kind = self.instances.row(c_at).paged[run].key.to_string();
+                    if page_ins.iter().any(|(k, _)| *k == kind) {
                         continue;
                     }
-                    match self.event_index.following(&self.content, inst, kind, world) {
-                        Ok(next) => page_ins.push((kind.clone(), next)),
+                    let following = {
+                        let (rows, names) = self.instances.split();
+                        EventIndex::following(&compiled, &mut self.schemas, names, rows.row(c_at), run, world).map(|next| next.map(|m| m.to_text(names)))
+                    };
+                    match following {
+                        Ok(next) => page_ins.push((kind, next)),
                         Err(e) if e.code == ErrorCode::HistoryGap => {
                             gap = Some(e.message);
                             break;
@@ -4510,13 +4597,13 @@ impl OmenDomain {
                 }
                 if let Some(why) = gap {
                     history_gap = true;
-                    self.event_index.leave_eligible(&iid, &nid, &format!("HISTORY_GAP: {why}"));
-                    for (_, i, n, _, _, _, _) in ranked.by_ref() {
-                        self.event_index.leave_eligible(&i, &n, "HISTORY_GAP");
+                    self.leave(c_at, c_node, Reason::from(format!("HISTORY_GAP: {why}")));
+                    for rest in ranked.by_ref() {
+                        self.leave(rest.at, rest.node, Reason::Code("HISTORY_GAP"));
                     }
                     break;
                 }
-                self.event_index.touch(&iid);
+                self.touch_instance(&iid);
                 let occ_id = self.alloc_id("occurrence");
                 let graph_id = self.instances[&iid].graph_id.clone();
                 let node = self.content.graphs[&graph_id].nodes[&nid].clone();
@@ -4569,7 +4656,7 @@ impl OmenDomain {
                             self.reservations.remove(k);
                         }
                     }
-                    self.event_index.leave_eligible(&iid, &nid, &format!("BINDING_UNAVAILABLE: role {r} has an in-flight dispatched request"));
+                    self.leave(c_at, c_node, Reason::from(format!("BINDING_UNAVAILABLE: role {r} has an in-flight dispatched request")));
                     continue;
                 }
                 for (r, scope, old, ents) in &changed {
@@ -4661,7 +4748,7 @@ impl OmenDomain {
                 let consumed = {
                     let inst = self.instances.get_mut(&iid).unwrap();
                     for (kind, next) in page_ins {
-                        self.event_index.take_paged(inst, &kind, next);
+                        take_paged_text(inst, &kind, next);
                     }
                     let consumed = consumption;
                     for (scope, event_id) in &consumed {
@@ -4732,34 +4819,45 @@ impl OmenDomain {
         // and preserve pending work"). No choice is put to the host for a role of a candidate this epoch cannot
         // select: the fixed-order binding answers whether there is one.
         if stale && !history_gap {
-            let mut waiting: Vec<(String, String, bool)> = Vec::new();
-            for (iid, stale_nodes) in self.event_index.take_plan(&self.instances, indexed) {
-                let inst = &self.instances[&iid];
-                let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
-                let nodes: Vec<(&String, &NodeDef)> = match &stale_nodes {
-                    None => graph.nodes.iter().collect(),
-                    Some(ids) => ids.iter().filter_map(|nid| graph.nodes.get_key_value(nid)).collect(),
-                };
-                for (nid, node) in nodes {
+            self.instances.sync();
+            let mut waiting: Vec<(u32, Label, bool)> = Vec::new();
+            let compiled = self.instances.compiled.clone();
+            for (at, stale_nodes) in self.event_index.take_plan(&self.instances, indexed) {
+                let inst = self.instances.shared(at);
+                let Some(graph) = compiled.graph(inst.graph_row) else { continue };
+                let node_rows: Vec<u16> = stale_nodes.unwrap_or_else(|| (0..graph.nodes.len() as u16).collect());
+                for node_row in node_rows {
+                    let node = &graph.nodes[node_row as usize];
                     self.last_epoch_work.nodes_evaluated += 1;
-                    match Self::evaluate_node(&self.cfg, self.tick, &self.reservations, &self.instances, None, world, graph, inst, node, &mut self.last_epoch_work.predicates_evaluated) {
-                        NodeVerdict::Candidate { .. } => {
-                            match self.budget_refusal(&iid, node) {
-                                Some(why) => self.event_index.leave_eligible(&iid, nid, &why),
+                    let leaves_before = self.last_epoch_work.predicates_evaluated;
+                    let verdict = {
+                        let (rows, names) = self.instances.split();
+                        let sched = Sched { cfg: &self.cfg, tick: self.tick, reservations: &self.reservations, rows, world };
+                        sched.evaluate_node(names, None, graph, &inst, node, &mut self.last_epoch_work.predicates_evaluated)
+                    };
+                    if cfg!(debug_assertions) {
+                        self.check_verdict(world, &inst, node.label, &verdict, self.last_epoch_work.predicates_evaluated - leaves_before);
+                    }
+                    match verdict {
+                        Verdict::Candidate { .. } => {
+                            let (iid, nid) = self.candidate_ids(at, node_row);
+                            let refusal = self.content.graphs.get(self.instances.names.name(inst.graph)).and_then(|g| g.nodes.get(&nid)).and_then(|def| self.budget_refusal(&iid, def));
+                            match refusal {
+                                Some(why) => self.leave(at, node_row, Reason::from(why)),
                                 None => {
                                     work_limit_reached = true;
-                                    self.event_index.leave_eligible(&iid, nid, WORK_LIMIT_REACHED);
+                                    self.leave(at, node_row, Reason::Code(WORK_LIMIT_REACHED));
                                 }
                             }
-                            waiting.push((iid.clone(), nid.clone(), true));
+                            waiting.push((at, node.label, true));
                         }
-                        NodeVerdict::Left(reason) if reason == EXCLUSION_RESERVED => {
-                            self.event_index.leave_eligible(&iid, nid, EXCLUSION_RESERVED);
-                            waiting.push((iid.clone(), nid.clone(), true));
+                        Verdict::Left(reason) if reason.is(EXCLUSION_RESERVED) => {
+                            self.leave(at, node_row, reason);
+                            waiting.push((at, node.label, true));
                         }
-                        NodeVerdict::Left(reason) => {
-                            self.event_index.set_reason(&iid, nid, reason);
-                            waiting.push((iid.clone(), nid.clone(), false));
+                        Verdict::Left(reason) => {
+                            self.event_index.set_reason(&self.instances.names, at, node_row, reason);
+                            waiting.push((at, node.label, false));
                         }
                     }
                 }
@@ -4769,7 +4867,9 @@ impl OmenDomain {
         // Step 9: Evaluate graph completion conditions (AT-27, AT-29: required open obligations block completion).
         // With the index, of the instances something happened to and of those whose completion the world or the
         // clock decides; without, of every running instance.
-        for iid in self.event_index.take_completions(&self.instances, indexed) {
+        self.instances.sync();
+        let completions: Vec<String> = self.event_index.take_completions(&self.instances, indexed).into_iter().map(|at| self.instances.id_text(at).to_string()).collect();
+        for iid in completions {
             // Spec 13: a required outcome group nothing can resolve any more is recorded as `MILESTONE_BLOCKED`.
             self.evaluate_milestones(&iid, world)?;
             if self.instances[&iid].status != InstanceStatus::Running {
@@ -4803,7 +4903,7 @@ impl OmenDomain {
                 let graph_id = self.instances[&iid].graph_id.clone();
                 self.instances.get_mut(&iid).unwrap().status = InstanceStatus::Resolved;
                 self.revision += 1;
-                self.event_index.drop_instance(&self.content, &self.instances[&iid]);
+                self.drop_from_index(&iid);
                 // The story no longer needs them: give the world's holds back.
                 let held: Vec<(String, String)> = self.holds.values().filter(|(i, _, _)| *i == iid).map(|(_, r, e)| (r.clone(), e.clone())).collect();
                 for (r, e) in held {
@@ -4814,7 +4914,8 @@ impl OmenDomain {
         }
 
         // What the epoch left unselected, of the instances still running after it.
-        let deferred: Vec<(String, String, String)> = self.event_index.unselected(&self.instances).map(|(iid, nid, reason)| (iid.clone(), nid.clone(), reason.clone())).collect();
+        self.instances.sync();
+        let deferred = self.unselected();
         // Work the limit left keeps a continuation token, deterministic from the frontier and the narrative revision.
         self.continuation = work_limit_reached.then(|| Continuation {
             token: format!("continuation:{}:{}:{}:{}", world.tick(), world.revision(), world.cursor(), self.revision),
@@ -4918,7 +5019,7 @@ impl OmenDomain {
                 break;
             }
             self.instances.get_mut(iid).unwrap().blocked_milestones.insert(grp.id.clone());
-            self.event_index.touch(iid);
+            self.touch_instance(iid);
             self.revision += 1;
             let payload = Value::map([
                 ("group_id", grp.id.as_str().into()),
@@ -4934,7 +5035,7 @@ impl OmenDomain {
                 crate::schema::MilestoneFallback::Record => {}
                 crate::schema::MilestoneFallback::SetGate { gate_id } => {
                     self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
-                    self.event_index.touch(iid);
+                    self.touch_instance(iid);
                     // Apply the authored fallback immediately at the boundary. It is a node with an eligibility gate,
                     // not a second name for the missing milestone. Resolve matching lit-true outcomes now so the
                     // completion pass can observe the same frontier as an uninterrupted run.
@@ -5034,7 +5135,7 @@ impl OmenDomain {
         for (r, e) in held {
             self.release_hold(iid, &r, &e);
         }
-        self.event_index.drop_instance(&self.content, &self.instances[iid]);
+        self.drop_from_index(iid);
         self.revision += 1;
         self.emit_event(JournalEventType::GraphFailed, iid, None, None, Value::map([("graph_id", graph_id.as_str().into()), ("reason", reason.into())]), vec![cause.to_string()], PUBLIC_POLICY);
     }
@@ -5076,16 +5177,120 @@ impl OmenDomain {
 
     /// Records which candidates are waiting (spec 15.1 `age_adjustment`): one still a candidate, or eligible and
     /// deferred for a held key, waits from the tick it was first found so; one that is not is no longer waiting.
-    fn note_waiting(&mut self, waiting: Vec<(String, String, bool)>) {
+    fn note_waiting(&mut self, waiting: Vec<(u32, Label, bool)>) {
         let tick = self.tick;
-        for (iid, nid, candidate) in waiting {
-            let Some(inst) = self.instances.get_mut(&iid) else { continue };
-            if candidate {
-                inst.eligible_since.entry(nid).or_insert(tick);
-            } else {
-                inst.eligible_since.remove(&nid);
+        self.instances.sync();
+        for (at, node, candidate) in waiting {
+            let has = self.instances.row(at).eligible_since.contains(node);
+            if candidate && !has {
+                self.instances.row_mut(at).eligible_since.insert(node, tick);
+            } else if !candidate && has {
+                self.instances.row_mut(at).eligible_since.remove(node);
             }
         }
+    }
+
+    /// The ids of the instance in row `at` and of the node in row `node` of its graph.
+    fn candidate_ids(&self, at: u32, node: u16) -> (String, String) {
+        let names = &self.instances.names;
+        let nid = self.instances.compiled.graph(self.instances.graph_row_of(at)).map_or_else(String::new, |g| names.text(g.nodes[node as usize].label));
+        (self.instances.id_text(at).to_string(), nid)
+    }
+
+    /// The node passed every check of its own and is left unselected for `reason`: evaluated again in the next round.
+    fn leave(&mut self, at: u32, node: u16, reason: Reason) {
+        self.event_index.leave_eligible(&self.instances.names, at, node, reason);
+    }
+
+    /// Two or more hard candidate constraints hold for a node at once (spec 14): the conflict is recorded, once for
+    /// the node, and the graph's declared fallback is taken. `held` is the constraints, each with its reason code.
+    fn constraint_conflict(&mut self, iid: &str, nid: &str, held: &[(String, String)], world: &dyn WorldView) {
+        let content = self.content.clone();
+        let Some(graph) = self.instances.get(iid).and_then(|i| content.graphs.get(&i.graph_id)) else { return };
+        let already_recorded = self.journal.iter().any(|e| e.event_type == JournalEventType::ConstraintConflict.as_str() && e.instance_id == iid && e.node_id.as_deref() == Some(nid));
+        if !already_recorded {
+            self.emit_event(
+                JournalEventType::ConstraintConflict,
+                iid,
+                Some(nid),
+                None,
+                Value::map([
+                    ("constraints", Value::List(held.iter().map(|(id, _)| id.as_str().into()).collect())),
+                    ("reason_codes", Value::List(held.iter().map(|(_, code)| code.as_str().into()).collect())),
+                    ("phase", "candidate".into()),
+                    ("target", nid.into()),
+                    ("fallback", graph.constraint_fallback.as_str().into()),
+                ]),
+                vec![],
+                PUBLIC_POLICY,
+            );
+        }
+        let crate::schema::MilestoneFallback::SetGate { gate_id } = &graph.constraint_fallback else { return };
+        self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
+        let fallback_nodes = graph.nodes.values().filter(|n| n.eligibility == crate::logic::CondExpr::GateActive { gate_id: gate_id.clone() }).cloned().collect::<Vec<NodeDef>>();
+        for fallback in fallback_nodes {
+            let inst = &self.instances[iid];
+            if inst.occurrences.values().any(|o| o.node_id == fallback.id) {
+                continue;
+            }
+            let outcome = fallback.outcomes.iter().find(|o| evaluate_cond(&o.when, world, inst, &BTreeMap::new(), None).value == TriBool::True).cloned();
+            let Some(outcome) = outcome else { continue };
+            let occ_id = self.alloc_id("occurrence");
+            let repeat_key = fallback.id.clone();
+            self.instances.get_mut(iid).unwrap().occurrences.insert(
+                occ_id.clone(),
+                Occurrence {
+                    occurrence_id: occ_id.clone(),
+                    instance_id: iid.to_string(),
+                    node_id: fallback.id.clone(),
+                    status: OccurrenceStatus::Resolved,
+                    bindings: BTreeMap::new(),
+                    selected_tick: self.tick,
+                    deadline_tick: None,
+                    outcome_id: Some(outcome.id.clone()),
+                    exclusion_keys: Vec::new(),
+                    request_ids: Vec::new(),
+                    suspension_tokens: BTreeSet::new(),
+                    visibility_policy: fallback.visibility_policy.clone(),
+                    repeat_key,
+                },
+            );
+            let inst_mut = self.instances.get_mut(iid).unwrap();
+            *inst_mut.node_terminal_counts.entry(fallback.id.clone()).or_insert(0) += 1;
+            *inst_mut.repeat_terminal_counts.entry(fallback.id.clone()).or_insert(0) += 1;
+            *inst_mut.repeat_selected_counts.entry(fallback.id.clone()).or_insert(0) += 1;
+            self.revision += 1;
+            self.emit_event(JournalEventType::NodeSelected, iid, Some(&fallback.id), Some(&occ_id), Value::map([("occurrence_id", occ_id.as_str().into())]), vec![], &fallback.visibility_policy);
+            self.emit_event(JournalEventType::NodeResolved, iid, Some(&fallback.id), Some(&occ_id), Value::map([("outcome", outcome.id.as_str().into())]), vec![], &fallback.visibility_policy);
+        }
+    }
+
+    /// Holds the verdict the scheduler reached on rows to the one the same procedure reaches on the text records: a
+    /// development build's check that the compiled form says what the declared form does.
+    fn check_verdict(&self, world: &dyn WorldView, inst: &crate::table::InstanceRow, node: Label, verdict: &Verdict, leaves: usize) {
+        let names = &self.instances.names;
+        let text = inst.to_text(names);
+        let Some(graph) = self.content.graphs.get(&text.graph_id) else { return };
+        let Some(def) = graph.nodes.get(names.name(node)) else { return };
+        let mut text_leaves = 0usize;
+        let by_text = Self::evaluate_node(&self.cfg, self.tick, &self.reservations, &self.instances, None, world, graph, &text, def, &mut text_leaves);
+        let same = match (verdict, &by_text) {
+            (Verdict::Left(a), NodeVerdict::Left(b)) => a.text(names) == *b,
+            (Verdict::Candidate { terms, bindings, keys, roles }, NodeVerdict::Candidate { terms: t, bindings: b, keys: k, roles: r }) => {
+                terms.score() == t.score() && crate::table::bound_to(bindings, names) == *b && keys == k && roles == r
+            }
+            _ => false,
+        };
+        let shown = |v: &NodeVerdict| match v {
+            NodeVerdict::Left(why) => why.clone(),
+            NodeVerdict::Candidate { terms, .. } => format!("candidate {}", terms.score()),
+        };
+        let on_rows = match verdict {
+            Verdict::Left(why) => why.text(names),
+            Verdict::Candidate { terms, .. } => format!("candidate {}", terms.score()),
+        };
+        assert!(same, "node {} of {}: on rows {on_rows}, on the text records {}", names.name(node), text.instance_id, shown(&by_text));
+        assert_eq!(leaves, text_leaves, "node {} of {}: the compiled conditions read a different number of leaves", names.name(node), text.instance_id);
     }
 
     /// One node of one running instance at the current frontier (spec 15.2 steps 2 to 4): a candidate with its
@@ -5096,7 +5301,7 @@ impl OmenDomain {
         cfg: &DomainConfig,
         tick: Tick,
         reservations: &SharedMap<String, String>,
-        instances: &SharedMap<String, GraphInstance>,
+        instances: &InstanceTable,
         point: Option<&mut dyn DecisionPoint>,
         world: &dyn WorldView,
         graph: &GraphDef,
@@ -6088,7 +6293,7 @@ impl OmenDomain {
     /// Which occurrences of a source an edge reads is the edge's own instance scope and binding correlation
     /// ([`Self::edge_sources`]); a `same_binding_key` edge is read once the target's roles are bound (`bindings`),
     /// and counts as met until then.
-    fn requires_met(graph: &GraphDef, instances: &SharedMap<String, GraphInstance>, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> bool {
+    fn requires_met(graph: &GraphDef, instances: &InstanceTable, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> bool {
         let achieved = |e: &EdgeDef, resolved_only: bool| match Self::edge_sources(graph, instances, inst, e, bindings) {
             None => true,
             Some(sources) => sources.iter().any(|o| {
@@ -6108,7 +6313,7 @@ impl OmenDomain {
     /// achieve specified outcomes within the same scope"): one into the node whose source has achieved the outcome
     /// the edge names (any outcome, when it names none). While neither has, the edge's key keeps the two from running
     /// at once (`exclusion_keys_of`). Content that excludes both ways writes an edge each way.
-    fn excluded_by<'g>(graph: &'g GraphDef, instances: &SharedMap<String, GraphInstance>, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<&'g str> {
+    fn excluded_by<'g>(graph: &'g GraphDef, instances: &InstanceTable, inst: &GraphInstance, node_id: &str, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<&'g str> {
         graph
             .edges
             .iter()
@@ -6123,7 +6328,7 @@ impl OmenDomain {
 
     /// The instances an edge reads or acts on from `inst` (spec 10 "instance scope"; AT-42): the instance itself, or
     /// for a graph-scoped edge every instance of the graph definition.
-    fn scope_instances<'a>(instances: &'a SharedMap<String, GraphInstance>, inst: &'a GraphInstance, scope: EdgeScope) -> Vec<&'a GraphInstance> {
+    fn scope_instances<'a>(instances: &'a InstanceTable, inst: &'a GraphInstance, scope: EdgeScope) -> Vec<&'a GraphInstance> {
         match scope {
             EdgeScope::Instance => vec![inst],
             EdgeScope::Graph => instances.values().filter(|i| i.graph_id == inst.graph_id).collect(),
@@ -6134,7 +6339,7 @@ impl OmenDomain {
     /// 10: "Use an explicit correlation rule for repeated nodes"), in selection order: all of them (`any`), the
     /// latest one that ended with an outcome (`latest`), those bound as the target is (`same_binding_key`), or the
     /// specified one (`occurrence`). `None` when the rule is the binding key and the target's roles are not bound yet.
-    fn edge_sources<'a>(graph: &GraphDef, instances: &'a SharedMap<String, GraphInstance>, inst: &'a GraphInstance, e: &EdgeDef, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<Vec<&'a Occurrence>> {
+    fn edge_sources<'a>(graph: &GraphDef, instances: &'a InstanceTable, inst: &'a GraphInstance, e: &EdgeDef, bindings: Option<&BTreeMap<String, Vec<String>>>) -> Option<Vec<&'a Occurrence>> {
         let mut all: Vec<&Occurrence> = Self::scope_instances(instances, inst, e.instance_scope).into_iter().flat_map(|i| i.occurrences.values()).filter(|o| o.node_id == e.source_node).collect();
         all.sort_by_key(|o| (o.selected_tick, id_number(&o.occurrence_id)));
         Some(match e.effective_correlation() {
@@ -6688,11 +6893,12 @@ impl OmenDomain {
         if self.cfg.indexed_routing {
             // The triggers on each event's type, from the index; the order below does not depend on how they were found.
             for ev in world_events {
-                for (priority, gid, tid) in self.event_index.triggers_by_type.get(&ev.event_type).into_iter().flatten() {
+                let on_type = self.instances.names.find(&ev.event_type).and_then(|event| self.instances.compiled.triggers_by_type.get(&event));
+                for (priority, gid, tid) in on_type.into_iter().flatten() {
                     candidates.push((*priority, gid.clone(), tid.clone(), ev.sequence, Some(ev.clone()), false));
                 }
             }
-            for (priority, gid, tid) in &self.event_index.condition_triggers {
+            for (priority, gid, tid) in &self.instances.compiled.condition_triggers {
                 candidates.push((*priority, gid.clone(), tid.clone(), 0, None, false));
             }
         } else {
@@ -6876,13 +7082,10 @@ impl OmenDomain {
                     // An instance receives the batch that starts it. The event of a firing kept from an earlier
                     // epoch was put to the instances of that epoch: the one it starts now is given it here.
                     if refused_before {
-                        if let (Some(ev), Some(inst)) = (&ev_opt, self.instances.remove(&inst_id)) {
-                            let mut alone = SharedMap::new();
-                            alone.insert(inst_id.clone(), inst);
-                            self.event_index.route(&self.content, &mut alone, std::slice::from_ref(ev), false);
-                            if let Some(inst) = alone.remove(&inst_id) {
-                                self.instances.insert(inst_id.clone(), inst);
-                            }
+                        if let (Some(ev), Some(at)) = (&ev_opt, self.instances.row_of_text(&inst_id)) {
+                            let compiled = self.instances.compiled.clone();
+                            let arrived = crate::routing::arrive(std::slice::from_ref(ev), &compiled, &mut self.schemas, &mut self.instances.names);
+                            self.event_index.route_to(&mut self.instances, at, &arrived);
                         }
                     }
                     *self.trigger_counts.entry(repeat_key.clone()).or_insert(0) += 1;
@@ -7354,7 +7557,15 @@ impl OmenDomain {
                 Some(Value::Str(s)) => Some(s.to_string()),
                 Some(_) => return Err(bad("field \"world_provider_id\" must be a string".into())),
             },
-            instances: crate::state::record_map(state, "instances", GraphInstance::from_value)?,
+            instances: {
+                let records: BTreeMap<String, GraphInstance> = crate::state::record_map(state, "instances", GraphInstance::from_value)?;
+                let mut table = InstanceTable::new(self.instances.names.clone(), self.instances.compiled.clone());
+                for (id, inst) in records {
+                    table.insert(id, inst);
+                }
+                table
+            },
+            schemas: self.schemas.clone(),
             outbox: crate::state::record_map(state, "outbox", ExternalRequest::from_value)?,
             reservations: crate::state::record_map(state, "reservations", |x| x.as_str().map(str::to_string).ok_or_else(|| bad("a reservation must name its occurrence".into())))?,
             holds: match state.get("holds") {
@@ -7459,7 +7670,7 @@ impl OmenDomain {
             },
             unshortened: None,
             decision_point: None,
-            event_index: EventIndex::from_pack(&self.content),
+            event_index: EventIndex::default(),
             last_epoch_work: EpochWork::default(),
             budget_use: match state.get("budget_use") {
                 None => BTreeMap::new(),
@@ -7568,11 +7779,7 @@ impl OmenDomain {
                     .collect();
             }
         }
-        for inst in restored.instances.values() {
-            if restored.content.graphs.contains_key(&inst.graph_id) {
-                restored.event_index.add_instance(&restored.content, inst);
-            }
-        }
+        restored.rebuild_index();
         // Spec 27.3 steps 4-5: verify the state hash when the schema and content are unchanged,
         // the journal cursor is the journal's head, and the invariants hold.
         // ... under the content hash the checkpoint records its state with: the receiver's own, or an earlier one it
