@@ -1,6 +1,7 @@
 [package]
 name = "blackaxiom-omen"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 description = "OMEN: Conditional Narrative Graph Engine (predicates, role binding, scheduling, obligations, disclosures, reachability, counterfactuals)"
 
