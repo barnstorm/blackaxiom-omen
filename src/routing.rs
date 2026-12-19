@@ -350,21 +350,80 @@ pub(crate) struct EventIndex {
     reasons: KeyMap<u32, RowReasons>,
     /// The instances whose reasons have changed since the list was last brought up to date.
     relist: Vec<u32>,
-    /// What was left unselected, as a host reads it: instance id -> the nodes of the instance, for each running
-    /// instance with a node left. In the order of the ids; a copy shares all of it.
-    listed: nexus::SharedMap<String, Vec<(String, String, String)>>,
-    listed_len: usize,
+    listed: Listing,
 }
-
-/// One instance's part of the list of what an epoch left unselected: `(instance, node, reason)` for each node.
-pub(crate) type Listed = Arc<Vec<(String, String, String)>>;
 
 #[derive(Clone, Debug, Default)]
 struct RowReasons {
-    /// Node row -> the reason, and the reason as text; in node order.
-    nodes: Vec<(u16, Reason, String)>,
-    /// The nodes as they are listed for a host, made when asked for and kept until one of them changes.
-    listed: Option<Listed>,
+    nodes: Vec<(u16, Reason)>,
+    listed: Option<Arc<Part>>,
+}
+
+// The scheduler writes a row only when its list changes. Snapshots kept by
+// selection explanations share the table. Strings are made on inspection.
+const LIST_PAGE: usize = 32;
+type Page = [Option<Arc<Part>>; LIST_PAGE];
+type Explanation = (String, String, String);
+
+#[derive(Debug)]
+struct Part {
+    instance: Label,
+    nodes: Vec<(Label, Reason)>,
+    display: std::sync::OnceLock<Vec<Explanation>>,
+}
+
+impl Part {
+    fn display(&self, names: &Names) -> &[Explanation] {
+        self.display.get_or_init(|| {
+            self.nodes.iter().map(|(node, why)| {
+                (names.text(self.instance), names.text(*node), why.text(names))
+            }).collect()
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Listing {
+    pages: Arc<Vec<Option<Arc<Page>>>>,
+    len: usize,
+}
+
+impl Listing {
+    fn replace(&mut self, at: u32, part: Option<Arc<Part>>) {
+        let (page, slot) = (at as usize / LIST_PAGE, at as usize % LIST_PAGE);
+        let old = self.pages.get(page).and_then(Option::as_ref).and_then(|p| p[slot].as_ref());
+        match (old, &part) {
+            (None, None) => return,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return,
+            _ => {}
+        }
+        self.len -= old.map_or(0, |p| p.nodes.len());
+        self.len += part.as_ref().map_or(0, |p| p.nodes.len());
+        let pages = Arc::make_mut(&mut self.pages);
+        if pages.len() <= page {
+            pages.resize_with(page + 1, || None);
+        }
+        let entries = pages[page].get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
+        Arc::make_mut(entries)[slot] = part;
+    }
+}
+
+pub(crate) struct Listed {
+    listing: Listing,
+    names: Names,
+    order: std::sync::OnceLock<Vec<Arc<Part>>>,
+}
+
+impl Listed {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Explanation> {
+        let order = self.order.get_or_init(|| {
+            let mut parts: Vec<_> = self.listing.pages.iter().flatten()
+                .flat_map(|p| p.iter().flatten().cloned()).collect();
+            parts.sort_unstable_by(|a, b| self.names.cmp(a.instance, b.instance));
+            parts
+        });
+        order.iter().flat_map(|p| p.display(&self.names))
+    }
 }
 
 impl EventIndex {
@@ -729,20 +788,17 @@ impl EventIndex {
     }
 
     /// The scheduler evaluated the node and did not make it a candidate: why.
-    pub fn set_reason(&mut self, instances: &InstanceTable, at: u32, node: u16, reason: Reason) {
-        let names = &instances.names;
+    pub fn set_reason(&mut self, at: u32, node: u16, reason: Reason) {
         let row = self.reasons.entry(at).or_default();
         match row.nodes.binary_search_by_key(&node, |entry| entry.0) {
             Ok(i) => {
                 if row.nodes[i].1 == reason {
                     return;
                 }
-                row.nodes[i].2 = reason.text(names);
                 row.nodes[i].1 = reason;
             }
             Err(i) => {
-                let text = reason.text(names);
-                row.nodes.insert(i, (node, reason, text));
+                row.nodes.insert(i, (node, reason));
             }
         }
         row.listed = None;
@@ -762,42 +818,67 @@ impl EventIndex {
 
     /// The node passed every check of its own and was left unselected for `reason`, which another instance's
     /// outcome or a later budget can lift: it is evaluated again in the next round, whatever else changes.
-    pub fn leave_eligible(&mut self, instances: &InstanceTable, at: u32, node: u16, reason: Reason) {
-        self.set_reason(instances, at, node, reason);
+    pub fn leave_eligible(&mut self, at: u32, node: u16, reason: Reason) {
+        self.set_reason(at, node, reason);
         insert_sorted(self.dirty_nodes.entry(at).or_default(), node);
     }
 
     /// Why each node of each running instance was left unselected when the scheduler last evaluated it, in instance
     /// and node order, and how many nodes that is. The list is kept and brought up to date for the instances whose
     /// reasons or whose rows have changed since it was last asked for; nothing else is read.
-    pub fn unselected(&mut self, instances: &mut InstanceTable) -> (nexus::SharedMap<String, Vec<(String, String, String)>>, usize) {
+    pub fn unselected(&mut self, instances: &mut InstanceTable) -> (Option<Arc<Listed>>, usize) {
         let mut rows = instances.take_changed(crate::table::LISTING);
         rows.append(&mut self.relist);
         rows.sort_unstable();
         rows.dedup();
-        let names = &instances.names;
         for at in rows {
             let inst = instances.row(at);
-            let id = instances.id_text(at);
-            let part: Option<Listed> = match (self.reasons.get_mut(&at), instances.compiled.graph(inst.graph_row)) {
-                (Some(row), Some(graph)) if !row.nodes.is_empty() && inst.status == InstanceStatus::Running => {
-                    Some(row.listed.get_or_insert_with(|| Arc::new(row.nodes.iter().map(|(node, _, text)| (names.text(inst.id), names.text(graph.nodes[*node as usize].label), text.clone())).collect())).clone())
+            let part = match (self.reasons.get_mut(&at), instances.compiled.graph(inst.graph_row)) {
+                (Some(row), Some(graph)) if !row.nodes.is_empty() && inst.is_running() => {
+                    Some(row.listed.get_or_insert_with(|| Arc::new(Part {
+                        instance: inst.id,
+                        nodes: row.nodes.iter().map(|(node, reason)| {
+                            (graph.nodes[*node as usize].label, reason.clone())
+                        }).collect(),
+                        display: Default::default(),
+                    })).clone())
                 }
                 _ => None,
             };
-            match (self.listed.get_shared(id), part) {
-                (Some(held), Some(part)) if Arc::ptr_eq(&held, &part) => {}
-                (held, Some(part)) => {
-                    self.listed_len = self.listed_len - held.map_or(0, |h| h.len()) + part.len();
-                    self.listed.insert(id.to_string(), part);
-                }
-                (Some(held), None) => {
-                    self.listed_len -= held.len();
-                    self.listed.remove(id);
-                }
-                (None, None) => {}
-            }
+            self.listed.replace(at, part);
         }
-        (self.listed.clone(), self.listed_len)
+        let snapshot = (self.listed.len != 0).then(|| Arc::new(Listed {
+            listing: self.listed.clone(),
+            names: instances.names.clone(),
+            order: Default::default(),
+        }));
+        (snapshot, self.listed.len)
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_keep_old_reasons_in_instance_order_across_page_writes() {
+        let mut names = Names::default();
+        let a = names.intern("instance:2");
+        let b = names.intern("instance:10");
+        let node = names.intern("node");
+        let part = |instance, why| Some(Arc::new(Part {
+            instance, nodes: vec![(node, Reason::Code(why))], display: Default::default(),
+        }));
+        let mut listing = Listing::default();
+        listing.replace(0, part(a, "held"));
+        listing.replace(32, part(b, "waiting"));
+        let first = Listed { names: names.clone(), listing: listing.clone(), order: Default::default() };
+        listing.replace(32, part(b, "blocked"));
+        assert!(Arc::ptr_eq(first.listing.pages[0].as_ref().unwrap(), listing.pages[0].as_ref().unwrap()));
+        listing.replace(0, None);
+        assert_eq!(listing.len, 1);
+        let next = Listed { names, listing, order: Default::default() };
+        assert_eq!(first.iter().map(|p| p.2.as_str()).collect::<Vec<_>>(), ["waiting", "held"]);
+        assert_eq!(next.iter().map(|p| p.2.as_str()).collect::<Vec<_>>(), ["blocked"]);
     }
 }

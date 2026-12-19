@@ -690,14 +690,13 @@ impl Eq for DeferredReasons {}
 /// reasons changes, so an epoch does not write the whole list again.
 #[derive(Clone, Default)]
 pub struct Deferred {
-    /// Instance id -> the nodes of the instance, in the order of the ids.
-    parts: SharedMap<String, Vec<(String, String, String)>>,
+    parts: Option<std::sync::Arc<crate::routing::Listed>>,
     len: usize,
 }
 
 impl Deferred {
     pub fn iter(&self) -> impl Iterator<Item = &(String, String, String)> + '_ {
-        self.parts.values().flat_map(|part| part.iter())
+        self.parts.iter().flat_map(|part| part.iter())
     }
 
     pub fn len(&self) -> usize {
@@ -4613,7 +4612,7 @@ impl OmenDomain {
                     match verdict {
                         Verdict::Candidate { terms, bindings, roles, keys } => {
                             if let Some(reason) = refusal {
-                                self.event_index.set_reason(&self.instances, at, node_row, Reason::Text(reason));
+                                self.event_index.set_reason(at, node_row, Reason::Text(reason));
                                 waiting.push((at, node.label, false));
                                 continue;
                             }
@@ -4636,7 +4635,7 @@ impl OmenDomain {
                         // Another occurrence holds the key: the node is eligible, and is looked at again whenever
                         // a round is, since nothing in its own instance changes when the key is released.
                         Verdict::Left(reason) if reason.is(EXCLUSION_RESERVED) => {
-                            self.event_index.leave_eligible(&self.instances, at, node_row, reason);
+                            self.event_index.leave_eligible(at, node_row, reason);
                             waiting.push((at, node.label, true));
                         }
                         Verdict::Left(reason) => {
@@ -4651,7 +4650,7 @@ impl OmenDomain {
                                     .collect();
                                 self.constraint_conflict(&iid, &nid, &held, world);
                             }
-                            self.event_index.set_reason(&self.instances, at, node_row, reason);
+                            self.event_index.set_reason(at, node_row, reason);
                             waiting.push((at, node.label, false));
                         }
                     }
@@ -5047,7 +5046,7 @@ impl OmenDomain {
                             waiting.push((at, node.label, true));
                         }
                         Verdict::Left(reason) => {
-                            self.event_index.set_reason(&self.instances, at, node_row, reason);
+                            self.event_index.set_reason(at, node_row, reason);
                             waiting.push((at, node.label, false));
                         }
                     }
@@ -5472,7 +5471,7 @@ impl OmenDomain {
 
     /// The node passed every check of its own and is left unselected for `reason`: evaluated again in the next round.
     fn leave(&mut self, at: u32, node: u16, reason: Reason) {
-        self.event_index.leave_eligible(&self.instances, at, node, reason);
+        self.event_index.leave_eligible(at, node, reason);
     }
 
     fn gate_nodes<'a>(&self, iid: &str, gate: &str, definition: &'a GraphDef) -> Vec<&'a NodeDef> {

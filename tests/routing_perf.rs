@@ -850,14 +850,17 @@ fn a_tick_for_ten_thousand_waiting_stories_costs_what_happens_in_it() {
     let quiet = run_stories(STORIES, 0, 200, false);
     let busy = run_stories(STORIES, 100, 500, false);
     // Exercise the same routing with a pinned world dependency on every node.
-    let asking = run_stories(STORIES, 100, 20, true);
+    // Use the same number of samples for each active case. On a short run
+    // the percentile calculation picked the single worst tick for p95.
+    let asking = run_stories(STORIES, 100, 500, true);
     for (name, r) in [("nothing happening", &quiet), ("100 events a tick", &busy), ("100 events a tick, every node watching its entity", &asking)] {
         println!(
-            "{STORIES} waiting stories, {} waiting nodes, {name}: epoch median {} us, p95 {} us, worst {} us; selected {}; nodes evaluated {}; events put to instances {}",
+            "{STORIES} waiting stories, {} waiting nodes, {name}: epoch median {} us, p95 {} us, worst {} us at measured tick {}; selected {}; nodes evaluated {}; events put to instances {}",
             STORIES * NODES_PER_INSTANCE,
             r.percentile(50),
             r.percentile(95),
             r.latencies_us.iter().max().unwrap(),
+            r.latencies_us.iter().enumerate().max_by_key(|(_, t)| **t).unwrap().0 + 1,
             r.selected,
             r.work.nodes,
             r.work.routing,
@@ -865,6 +868,9 @@ fn a_tick_for_ten_thousand_waiting_stories_costs_what_happens_in_it() {
     }
     assert_eq!(quiet.work.nodes, 0, "a story nothing happens to is not evaluated");
     assert!(busy.selected > 0, "the stories move: {}", busy.selected);
+    assert_eq!(asking.selected, busy.selected, "valid pinned bindings preserve selections");
+    assert_eq!(asking.work.routing, busy.work.routing, "the same events reach the same stories");
+    assert_eq!(asking.work.nodes, busy.work.nodes, "a stable subject does not wake its watchers");
     assert!(quiet.percentile(50) <= 1_000, "a quiet tick: median {} us", quiet.percentile(50));
     assert!(busy.percentile(50) <= 1_000, "a tick with a hundred events: median {} us", busy.percentile(50));
 }
