@@ -691,15 +691,62 @@ struct Entry {
     written: bool,
 }
 
+// Cloning a rollback snapshot takes one reference. The first write touches
+// the page directory and one short run of handles instead of every instance.
+const INSTANCES_PER_PAGE: usize = 32;
+type InstancePage = Arc<Vec<Arc<Entry>>>;
+
+#[derive(Clone, Debug, Default)]
+struct InstancePages {
+    pages: Arc<Vec<InstancePage>>,
+    len: usize,
+}
+
+impl InstancePages {
+    fn len(&self) -> usize { self.len }
+
+    fn push(&mut self, entry: Arc<Entry>) {
+        let pages = Arc::make_mut(&mut self.pages);
+        if self.len % INSTANCES_PER_PAGE == 0 {
+            pages.push(Arc::new(Vec::with_capacity(INSTANCES_PER_PAGE)));
+        }
+        Arc::make_mut(pages.last_mut().unwrap()).push(entry);
+        self.len += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Arc<Entry>> {
+        self.pages.iter().flat_map(|page| page.iter())
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Arc<Entry>> {
+        Arc::make_mut(&mut self.pages).iter_mut().flat_map(|page| Arc::make_mut(page).iter_mut())
+    }
+}
+
+impl std::ops::Index<usize> for InstancePages {
+    type Output = Arc<Entry>;
+
+    fn index(&self, at: usize) -> &Self::Output {
+        &self.pages[at / INSTANCES_PER_PAGE][at % INSTANCES_PER_PAGE]
+    }
+}
+
+impl std::ops::IndexMut<usize> for InstancePages {
+    fn index_mut(&mut self, at: usize) -> &mut Self::Output {
+        let page = &mut Arc::make_mut(&mut self.pages)[at / INSTANCES_PER_PAGE];
+        &mut Arc::make_mut(page)[at % INSTANCES_PER_PAGE]
+    }
+}
+
 /// The entry in row `at`, to be written: its own, whatever copy of the table shared it.
-fn slot(entries: &mut Arc<Vec<Arc<Entry>>>, at: u32) -> &mut Entry {
-    Arc::make_mut(&mut Arc::make_mut(entries)[at as usize])
+fn slot(entries: &mut InstancePages, at: u32) -> &mut Entry {
+    Arc::make_mut(&mut entries[at as usize])
 }
 
 /// The entry in row `at` with no text record, for its row to be written: the record, if one was made, would no
 /// longer say what the row does.
-fn fresh(entries: &mut Arc<Vec<Arc<Entry>>>, at: u32) -> &mut Entry {
-    let entry = &mut Arc::make_mut(entries)[at as usize];
+fn fresh(entries: &mut InstancePages, at: u32) -> &mut Entry {
+    let entry = &mut entries[at as usize];
     if Arc::get_mut(entry).is_none() {
         *entry = Arc::new(Entry { row: entry.row.clone(), text: OnceLock::new(), written: false });
     }
@@ -719,7 +766,7 @@ pub struct InstanceTable {
     in_flight: usize,
     /// A copy of the table shares every row with it until one of them writes the row (an epoch that may be taken
     /// back, spec 20, keeps a copy: it costs what the epoch writes).
-    entries: Arc<Vec<Arc<Entry>>>,
+    entries: InstancePages,
     by_label: Arc<KeyMap<Label, u32>>,
     /// The instances by the text of their ids: canonical order (spec 6), and the way in for an id given as text.
     by_text: Arc<BTreeMap<String, u32>>,
@@ -732,7 +779,7 @@ pub struct InstanceTable {
     /// Kept twice over, for two watchers that each take the rows in their own time: the epoch's housekeeping
     /// ([`HOUSEKEEPING`]) and the list of what was left unselected ([`LISTING`]).
     changed: [Vec<u32>; 2],
-    changed_marks: [Vec<bool>; 2],
+    changed_marks: [Vec<u64>; 2],
 }
 
 /// The watchers of written rows ([`InstanceTable::take_changed`]).
@@ -753,7 +800,7 @@ impl std::ops::Deref for RowRef {
 /// The rows of a table, to read.
 #[derive(Clone, Copy)]
 pub(crate) struct Rows<'a> {
-    entries: &'a [Arc<Entry>],
+    entries: &'a InstancePages,
     members: &'a [Vec<u32>],
 }
 
@@ -771,7 +818,7 @@ impl<'a> Rows<'a> {
 
 impl InstanceTable {
     pub(crate) fn new(names: Names, compiled: Arc<Compiled>) -> InstanceTable {
-        InstanceTable { names, compiled, live: 0, in_flight: 0, entries: Arc::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Default::default(), changed_marks: Default::default() }
+        InstanceTable { names, compiled, live: 0, in_flight: 0, entries: InstancePages::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Default::default(), changed_marks: Default::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -833,7 +880,7 @@ impl InstanceTable {
         for row in &rows {
             self.record_mut(*row);
         }
-        let mut by_row: BTreeMap<u32, &mut GraphInstance> = Arc::make_mut(&mut self.entries)
+        let mut by_row: BTreeMap<u32, &mut GraphInstance> = self.entries
             .iter_mut()
             .enumerate()
             .filter_map(|(row, entry)| Arc::get_mut(entry).and_then(|e| e.text.get_mut()).map(|text| (row as u32, &mut **text)))
@@ -863,14 +910,14 @@ impl InstanceTable {
                     rows.retain(|r| *r != at);
                 }
                 Arc::make_mut(&mut self.by_label).insert(entry.row.id, at);
-                Arc::make_mut(&mut self.entries)[at as usize] = entry;
+                self.entries[at as usize] = entry;
                 at
             }
             None => {
                 let at = self.entries.len() as u32;
                 Arc::make_mut(&mut self.by_label).insert(entry.row.id, at);
                 Arc::make_mut(&mut self.by_text).insert(id, at);
-                Arc::make_mut(&mut self.entries).push(entry);
+                self.entries.push(entry);
                 at
             }
         };
@@ -891,11 +938,13 @@ impl InstanceTable {
 
     fn mark_changed(&mut self, at: u32) {
         for (marks, changed) in self.changed_marks.iter_mut().zip(&mut self.changed) {
-            if marks.len() <= at as usize {
-                marks.resize(at as usize + 1, false);
+            let word = at as usize / 64;
+            let bit = 1u64 << (at % 64);
+            if marks.len() <= word {
+                marks.resize(word + 1, 0);
             }
-            if !marks[at as usize] {
-                marks[at as usize] = true;
+            if marks[word] & bit == 0 {
+                marks[word] |= bit;
                 changed.push(at);
             }
         }
@@ -917,7 +966,7 @@ impl InstanceTable {
     /// The rows written since `watcher` last asked, in no order; they are no longer marked for it.
     pub(crate) fn take_changed(&mut self, watcher: usize) -> Vec<u32> {
         for at in &self.changed[watcher] {
-            self.changed_marks[watcher][*at as usize] = false;
+            self.changed_marks[watcher][*at as usize / 64] &= !(1u64 << (*at % 64));
         }
         std::mem::take(&mut self.changed[watcher])
     }
@@ -1038,7 +1087,7 @@ impl InstanceTable {
 
     /// Drops the records made from rows that nothing is writing: they are made again when asked for.
     pub(crate) fn drop_records(&mut self) {
-        for entry in Arc::make_mut(&mut self.entries) {
+        for entry in self.entries.iter_mut() {
             if entry.text.get().is_some() && !entry.written {
                 if let Some(e) = Arc::get_mut(entry) {
                     e.text = OnceLock::new();
