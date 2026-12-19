@@ -24,7 +24,7 @@ mod table;
 pub mod vocabulary;
 
 pub use domain::{
-    ActivationDecision, CandidateExplanation, Deferred, CandidateStatus, DomainConfig, EpochResult, EpochWork,
+    ActivationDecision, CandidateExplanation, Deferred, DeferredReasons, CandidateStatus, DomainConfig, EpochResult, EpochWork,
     BudgetScope, BudgetUnit, NarrativeBudget, BUDGET_EXHAUSTED, OmenDomain, RankedCandidate, ReachabilityClass, ReachabilityReport, ScoreOverflow, ScorePolicy, ScoreTerms, SCORE_OVERFLOW, SelectionExplanation, ValidationDiagnostic,
     BINDING_SEARCH_LIMIT, REBOUND_UNAVAILABLE, LIMIT_EXCEEDED, ExpiredDetail, CheckpointMigration, registered_checkpoint_migrations, LEGACY_CHECKPOINT_FORMAT_VERSION,
     CHECKPOINT_FORMAT_VERSION, CHECKPOINT_MIGRATION_1_TO_2, INPUT_MERGE_RULE,

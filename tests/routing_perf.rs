@@ -785,3 +785,87 @@ fn the_section_28_workload_with_a_consuming_condition_never_selected_stays_bound
         assert!(peak <= BUDGET_PEAK_10000_BYTES, "peak working set {peak} bytes exceeds the budget {BUDGET_PEAK_10000_BYTES} bytes");
     }
 }
+
+// ------------------------------------------------------------------------------------------- ten thousand stories
+
+/// Ten thousand stories of the workload's templates (a hundred thousand waiting nodes), each about its own entity;
+/// every tick `events_per_tick` events, each about one story's subject for one of its nodes (one in a hundred is the
+/// phase the node waits for), then one epoch.
+fn run_stories(stories: usize, events_per_tick: usize, ticks: usize, world_roles: bool) -> Run {
+    let mut world = ReferenceNarrativeWorld::new("world:workload");
+    for i in 0..stories {
+        world.add_entity(&format!("ent:{i}"), "thing", true);
+    }
+    let mut cfg = DomainConfig::new("dom:workload", "world:workload", 1);
+    set_path(&mut cfg, true);
+    let mut pack = workload_pack();
+    if world_roles {
+        // Every node has a role the world is asked about (who it is, and whether it is available): the domain is
+        // not told when the world's answer changes, so such a node is read again in every epoch (spec 9.3).
+        for g in pack.graphs.values_mut() {
+            let mut subject = RoleDef::dynamic("example:subject", "thing");
+            subject.mode = RoleMode::Context("subject".into());
+            subject.replacement_allowed = false;
+            g.add_role(subject);
+            for n in g.nodes.values_mut() {
+                n.roles = vec!["example:subject".into()];
+            }
+        }
+    }
+    let mut dom = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
+    for i in 0..stories {
+        dom.instantiate_graph(&format!("example:watch_{}", i % 10), BTreeMap::from([("subject".into(), Value::from(format!("ent:{i}")))]), &format!("start:{i}")).unwrap();
+    }
+    // The first epoch evaluates every node of every new story once; it is not what a tick costs.
+    world.advance_tick(1);
+    dom.process_epoch(&world, 64).unwrap();
+    let mut rng = Lcg(28);
+    let mut run = Run { latencies_us: Vec::with_capacity(ticks), state_bytes: Vec::new(), selected: 0, work: Work::default(), journal_len: 0, state_hash: String::new(), total_ms: 0.0 };
+    let started = Instant::now();
+    for _ in 0..ticks {
+        world.advance_tick(1);
+        world.events.clear();
+        for _ in 0..events_per_tick {
+            let (i, k) = (rng.next(stories as u64), rng.next(NODES_PER_INSTANCE as u64));
+            let phase = if rng.next(100) == 0 { "ready" } else { "pending" };
+            world.emit_event_with(&format!("example:signal_{k}"), None, vec![format!("ent:{i}")], Value::map([("phase", phase.into())]));
+        }
+        let t0 = Instant::now();
+        let r = dom.process_epoch(&world, 64).unwrap();
+        run.latencies_us.push(t0.elapsed().as_micros() as u64);
+        run.selected += r.occurrences_selected;
+        run.work.add(work_of(&dom));
+    }
+    run.total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    run.journal_len = dom.journal.len();
+    run
+}
+
+/// A tick for ten thousand waiting stories costs what happens in it, not what waits: with nothing happening, and
+/// with a hundred events about a hundred of the stories. Speed is part of the product: the budget is a millisecond.
+#[test]
+#[ignore = "a release measurement; run with --release -- --ignored"]
+fn a_tick_for_ten_thousand_waiting_stories_costs_what_happens_in_it() {
+    const STORIES: usize = 10_000;
+    let quiet = run_stories(STORIES, 0, 200, false);
+    let busy = run_stories(STORIES, 100, 500, false);
+    // Not held to the budget: what a tick costs while every node asks the world and the world does not say what
+    // has changed. The measure of what watching the world's changes by key would save.
+    let asking = run_stories(STORIES, 100, 20, true);
+    for (name, r) in [("nothing happening", &quiet), ("100 events a tick", &busy), ("100 events a tick, every node asking the world", &asking)] {
+        println!(
+            "{STORIES} waiting stories, {} waiting nodes, {name}: epoch median {} us, p95 {} us, worst {} us; selected {}; nodes evaluated {}; events put to instances {}",
+            STORIES * NODES_PER_INSTANCE,
+            r.percentile(50),
+            r.percentile(95),
+            r.latencies_us.iter().max().unwrap(),
+            r.selected,
+            r.work.nodes,
+            r.work.routing,
+        );
+    }
+    assert_eq!(quiet.work.nodes, 0, "a story nothing happens to is not evaluated");
+    assert!(busy.selected > 0, "the stories move: {}", busy.selected);
+    assert!(quiet.percentile(50) <= 1_000, "a quiet tick: median {} us", quiet.percentile(50));
+    assert!(busy.percentile(50) <= 1_000, "a tick with a hundred events: median {} us", busy.percentile(50));
+}

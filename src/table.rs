@@ -652,11 +652,15 @@ pub struct InstanceTable {
     members: Arc<Vec<Vec<u32>>>,
     /// The rows written since they were last taken ([`Self::take_changed`]): what a watcher of an instance's own
     /// state is woken by.
-    changed: Vec<u32>,
-    changed_marks: Vec<bool>,
-    /// Counts the writes to the table: what was derived from the rows stands while this does.
-    writes: u64,
+    /// Kept twice over, for two watchers that each take the rows in their own time: the epoch's housekeeping
+    /// ([`HOUSEKEEPING`]) and the list of what was left unselected ([`LISTING`]).
+    changed: [Vec<u32>; 2],
+    changed_marks: [Vec<bool>; 2],
 }
+
+/// The watchers of written rows ([`InstanceTable::take_changed`]).
+pub(crate) const HOUSEKEEPING: usize = 0;
+pub(crate) const LISTING: usize = 1;
 
 /// A row as it was when it was asked for.
 pub(crate) struct RowRef(Arc<Entry>);
@@ -690,7 +694,7 @@ impl<'a> Rows<'a> {
 
 impl InstanceTable {
     pub(crate) fn new(names: Names, compiled: Arc<Compiled>) -> InstanceTable {
-        InstanceTable { names, compiled, entries: Arc::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Vec::new(), changed_marks: Vec::new(), writes: 0 }
+        InstanceTable { names, compiled, entries: Arc::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Default::default(), changed_marks: Default::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -804,19 +808,15 @@ impl InstanceTable {
         at
     }
 
-    /// How many times the table has been written.
-    pub(crate) fn writes(&self) -> u64 {
-        self.writes
-    }
-
     fn mark_changed(&mut self, at: u32) {
-        self.writes += 1;
-        if self.changed_marks.len() <= at as usize {
-            self.changed_marks.resize(at as usize + 1, false);
-        }
-        if !self.changed_marks[at as usize] {
-            self.changed_marks[at as usize] = true;
-            self.changed.push(at);
+        for (marks, changed) in self.changed_marks.iter_mut().zip(&mut self.changed) {
+            if marks.len() <= at as usize {
+                marks.resize(at as usize + 1, false);
+            }
+            if !marks[at as usize] {
+                marks[at as usize] = true;
+                changed.push(at);
+            }
         }
     }
 
@@ -833,12 +833,12 @@ impl InstanceTable {
         }
     }
 
-    /// The rows written since this was last asked, in no order; they are no longer marked.
-    pub(crate) fn take_changed(&mut self) -> Vec<u32> {
-        for at in &self.changed {
-            self.changed_marks[*at as usize] = false;
+    /// The rows written since `watcher` last asked, in no order; they are no longer marked for it.
+    pub(crate) fn take_changed(&mut self, watcher: usize) -> Vec<u32> {
+        for at in &self.changed[watcher] {
+            self.changed_marks[watcher][*at as usize] = false;
         }
-        std::mem::take(&mut self.changed)
+        std::mem::take(&mut self.changed[watcher])
     }
 
     /// The rows to read, and the names to write: for an evaluation that reads rows and makes labels for what it

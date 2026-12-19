@@ -340,10 +340,12 @@ pub(crate) struct EventIndex {
     /// Instance -> why each of its nodes was not selected when the scheduler last evaluated it. A node that was
     /// selected, or has not been evaluated, has no entry.
     reasons: KeyMap<u32, RowReasons>,
-    /// The instances with an entry in `reasons`, in the order of their ids.
-    reason_order: Vec<u32>,
-    /// Counts the changes to `reasons`: what was listed from them stands while this does.
-    pub reasons_version: u64,
+    /// The instances whose reasons have changed since the list was last brought up to date.
+    relist: Vec<u32>,
+    /// What was left unselected, as a host reads it: instance id -> the nodes of the instance, for each running
+    /// instance with a node left. In the order of the ids; a copy shares all of it.
+    listed: nexus::SharedMap<String, Vec<(String, String, String)>>,
+    listed_len: usize,
 }
 
 /// One instance's part of the list of what an epoch left unselected: `(instance, node, reason)` for each node.
@@ -432,8 +434,7 @@ impl EventIndex {
         self.dirty_nodes.remove(&at);
         self.completion_dirty.remove(at);
         if self.reasons.remove(&at).is_some() {
-            self.reason_order.retain(|row| *row != at);
-            self.reasons_version += 1;
+            self.relist.push(at);
         }
     }
 
@@ -685,10 +686,6 @@ impl EventIndex {
     /// The scheduler evaluated the node and did not make it a candidate: why.
     pub fn set_reason(&mut self, instances: &InstanceTable, at: u32, node: u16, reason: Reason) {
         let names = &instances.names;
-        if !self.reasons.contains_key(&at) {
-            let before = self.reason_order.partition_point(|row| instances.id_text(*row) < instances.id_text(at));
-            self.reason_order.insert(before, at);
-        }
         let row = self.reasons.entry(at).or_default();
         match row.nodes.binary_search_by_key(&node, |entry| entry.0) {
             Ok(i) => {
@@ -704,7 +701,7 @@ impl EventIndex {
             }
         }
         row.listed = None;
-        self.reasons_version += 1;
+        self.relist.push(at);
     }
 
     /// The node is a candidate, or was selected: it has no reason for being left.
@@ -713,7 +710,7 @@ impl EventIndex {
             if let Ok(i) = row.nodes.binary_search_by_key(&node, |entry| entry.0) {
                 row.nodes.remove(i);
                 row.listed = None;
-                self.reasons_version += 1;
+                self.relist.push(at);
             }
         }
     }
@@ -726,20 +723,36 @@ impl EventIndex {
     }
 
     /// Why each node of each running instance was left unselected when the scheduler last evaluated it, in instance
-    /// and node order: each instance's part, made again only when one of its reasons has changed.
-    pub fn unselected(&mut self, instances: &InstanceTable) -> Vec<Listed> {
+    /// and node order, and how many nodes that is. The list is kept and brought up to date for the instances whose
+    /// reasons or whose rows have changed since it was last asked for; nothing else is read.
+    pub fn unselected(&mut self, instances: &mut InstanceTable) -> (nexus::SharedMap<String, Vec<(String, String, String)>>, usize) {
+        let mut rows = instances.take_changed(crate::table::LISTING);
+        rows.append(&mut self.relist);
+        rows.sort_unstable();
+        rows.dedup();
         let names = &instances.names;
-        let mut parts = Vec::new();
-        for at in &self.reason_order {
-            let inst = instances.row(*at);
-            let Some(row) = self.reasons.get_mut(at) else { continue };
-            if row.nodes.is_empty() || inst.status != InstanceStatus::Running {
-                continue;
+        for at in rows {
+            let inst = instances.row(at);
+            let id = instances.id_text(at);
+            let part: Option<Listed> = match (self.reasons.get_mut(&at), instances.compiled.graph(inst.graph_row)) {
+                (Some(row), Some(graph)) if !row.nodes.is_empty() && inst.status == InstanceStatus::Running => {
+                    Some(row.listed.get_or_insert_with(|| Arc::new(row.nodes.iter().map(|(node, _, text)| (names.text(inst.id), names.text(graph.nodes[*node as usize].label), text.clone())).collect())).clone())
+                }
+                _ => None,
+            };
+            match (self.listed.get_shared(id), part) {
+                (Some(held), Some(part)) if Arc::ptr_eq(&held, &part) => {}
+                (held, Some(part)) => {
+                    self.listed_len = self.listed_len - held.map_or(0, |h| h.len()) + part.len();
+                    self.listed.insert(id.to_string(), part);
+                }
+                (Some(held), None) => {
+                    self.listed_len -= held.len();
+                    self.listed.remove(id);
+                }
+                (None, None) => {}
             }
-            let Some(graph) = instances.compiled.graph(inst.graph_row) else { continue };
-            let listed = row.listed.get_or_insert_with(|| Arc::new(row.nodes.iter().map(|(node, _, text)| (names.text(inst.id), names.text(graph.nodes[*node as usize].label), text.clone())).collect()));
-            parts.push(listed.clone());
         }
-        parts
+        (self.listed.clone(), self.listed_len)
     }
 }
