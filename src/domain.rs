@@ -1955,9 +1955,9 @@ impl OmenDomain {
             world_cursor: 0,
             world_revision: None,
             world_provider_id: None,
-            instances: InstanceTable::new(names, compiled),
+            instances: InstanceTable::new(names.clone(), compiled),
             schemas: std::sync::Arc::new(nexus::Schemas::new()),
-            outbox: Outbox::new(),
+            outbox: Outbox::from_rows(names.labels().clone(), []),
             reservations: SharedMap::new(),
             holds: BTreeMap::new(),
             journal: Vec::new(),
@@ -2023,6 +2023,7 @@ impl OmenDomain {
     /// it. Done at load, before play.
     pub fn share_labels(&mut self, labels: nexus::Labels) {
         let records: Vec<(String, GraphInstance)> = self.instances.iter().map(|(id, inst)| (id.clone(), inst.clone())).collect();
+        self.outbox = Outbox::from_rows(labels.clone(), self.outbox.iter().map(|(id,r)| (id.clone(),r.clone())));
         let mut names = Names::new(labels);
         let compiled = std::sync::Arc::new(Compiled::new(&self.content, &mut names));
         self.instances = InstanceTable::new(names, compiled);
@@ -3444,7 +3445,7 @@ impl OmenDomain {
     fn in_flight_dispatched_request_for_role(&self, inst_id: &str, role_id: &str, arc_id: Option<&str>) -> Option<String> {
         let inst = self.instances.get(inst_id)?;
         let graph = self.content.graphs.get(&inst.graph_id);
-        for req in self.outbox.values() {
+        for req in self.outbox.pending() {
             if req.instance_id != inst_id {
                 continue;
             }
@@ -5417,7 +5418,7 @@ impl OmenDomain {
             None => self.instances.wake_all(),
             Some(ids) => {
                 for id in ids {
-                    if let Some(at) = self.outbox.get(&id).and_then(|r| self.instances.row_of_text(&r.instance_id)) {
+                    if let Some(at) = self.outbox.instance(id).and_then(|instance| self.instances.row_of_text(instance)) {
                         self.instances.wake(at);
                     }
                 }
@@ -6511,8 +6512,8 @@ impl OmenDomain {
 
     pub fn read_pending_requests(&self, adapter_filter: Option<&str>) -> Vec<ExternalRequest> {
         self.outbox
-            .values()
-            .filter(|r| !r.status.is_terminal() && adapter_filter.map_or(true, |a| r.target_adapter == a))
+            .pending()
+            .filter(|r| adapter_filter.map_or(true, |a| r.target_adapter == a))
             .cloned()
             .collect()
     }
@@ -7899,7 +7900,7 @@ impl OmenDomain {
                 table
             },
             schemas: self.schemas.clone(),
-            outbox: crate::state::record_map(state, "outbox", ExternalRequest::from_value)?,
+            outbox: Outbox::from_rows(self.labels().clone(), crate::state::record_map::<_, Vec<_>>(state, "outbox", ExternalRequest::from_value)?),
             reservations: crate::state::record_map(state, "reservations", |x| x.as_str().map(str::to_string).ok_or_else(|| bad("a reservation must name its occurrence".into())))?,
             holds: match state.get("holds") {
                 None => BTreeMap::new(),

@@ -24,7 +24,7 @@ use crate::state::{
     AssertionRecord, BindingRecord, DisclosureRecord, GraphInstance, InstanceStatus, MatchedEvent, ObligationRecord, ObligationStatus, Occurrence, OccurrenceStatus, PagedRun,
 };
 use crate::state::ExternalRequest;
-use nexus::{Cell, KeyMap, KeySet, Label, SharedMap, Text, Tick, Value};
+use nexus::{Cell, KeyMap, KeySet, Label, Text, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -989,79 +989,165 @@ impl PartialEq for InstanceTable {
 
 impl Eq for InstanceTable {}
 
-/// The durable outbox (spec 16): the requests by id. Read as the map it is; a write goes through here, which notes
-/// the request written, so the occurrence waiting on a request is looked at when the request changes and not in
-/// every epoch.
+/// Request rows are addressed by the request label. The sparse page
+/// directory skips labels used only by the provider. Rollback shares all
+/// unchanged pages. Polling and role checks touch only the live frontier.
+const REQUEST_PAGE: usize = 64;
+type RequestPage = [Option<Arc<RequestRow>>; REQUEST_PAGE];
+
+#[derive(Clone, Debug)]
+struct RequestRow {
+    id: String,
+    request: Arc<ExternalRequest>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Outbox {
-    requests: SharedMap<String, ExternalRequest>,
-    /// The requests written since they were last taken.
-    changed: Vec<String>,
-    /// Every request may have been written.
+    labels: nexus::Labels,
+    pages: Arc<BTreeMap<usize, Arc<RequestPage>>>,
+    count: usize,
+    live: Arc<KeySet<Label>>,
+    changed: Vec<Label>,
     all_changed: bool,
 }
 
 impl Outbox {
-    pub fn new() -> Outbox {
-        Outbox::default()
+    pub fn new() -> Self { Self::default() }
+
+    pub(crate) fn from_rows(labels: nexus::Labels, rows: impl IntoIterator<Item=(String, ExternalRequest)>) -> Self {
+        let mut table = Self { labels, ..Self::default() };
+        for (id, request) in rows { table.insert(id, request); }
+        table.changed.clear();
+        table.all_changed = true;
+        table
+    }
+
+    fn row(&self, label: Label) -> Option<&RequestRow> {
+        let i = label.index();
+        self.pages.get(&(i / REQUEST_PAGE))?[i % REQUEST_PAGE].as_deref()
+    }
+
+    fn slot(&mut self, label: Label) -> &mut Option<Arc<RequestRow>> {
+        let i = label.index();
+        let page = Arc::make_mut(&mut self.pages).entry(i / REQUEST_PAGE)
+            .or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
+        &mut Arc::make_mut(page)[i % REQUEST_PAGE]
+    }
+
+    pub fn len(&self) -> usize { self.count }
+    pub fn is_empty(&self) -> bool { self.count == 0 }
+    pub fn contains_key(&self, id: &str) -> bool { self.get(id).is_some() }
+
+    pub fn get(&self, id: &str) -> Option<&ExternalRequest> {
+        Some(&self.row(self.labels.find(id)?)?.request)
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut ExternalRequest> {
-        let request = self.requests.get_mut(id)?;
-        self.changed.push(id.to_string());
-        Some(request)
+        let label = self.labels.find(id)?;
+        self.row(label)?;
+        self.changed.push(label);
+        Arc::make_mut(&mut self.live).insert(label);
+        let row = Arc::make_mut(self.slot(label).as_mut()?);
+        Some(Arc::make_mut(&mut row.request))
     }
 
     pub fn values_mut(&mut self) -> std::vec::IntoIter<&mut ExternalRequest> {
         self.all_changed = true;
-        self.requests.values_mut()
+        let mut rows = Vec::with_capacity(self.count);
+        let live = Arc::make_mut(&mut self.live);
+        for (&page, block) in Arc::make_mut(&mut self.pages) {
+            for (i, slot) in Arc::make_mut(block).iter_mut().enumerate() {
+                if let Some(row) = slot {
+                    live.insert(Label::from_index(page * REQUEST_PAGE + i));
+                    let row = Arc::make_mut(row);
+                    rows.push((&row.id, Arc::make_mut(&mut row.request)));
+                }
+            }
+        }
+        rows.sort_unstable_by_key(|(id,_)| *id);
+        rows.into_iter().map(|(_,r)| r).collect::<Vec<_>>().into_iter()
     }
 
     pub fn insert(&mut self, id: String, request: impl Into<Arc<ExternalRequest>>) -> Option<Arc<ExternalRequest>> {
-        self.changed.push(id.clone());
-        self.requests.insert(id, request)
+        let request = request.into();
+        let label = self.labels.intern(&id);
+        self.changed.push(label);
+        let live = Arc::make_mut(&mut self.live);
+        if request.status.is_terminal() { live.remove(&label); } else { live.insert(label); }
+        let old = self.slot(label).replace(Arc::new(RequestRow { id, request }));
+        if old.is_none() { self.count += 1; }
+        old.map(|r| r.request.clone())
     }
 
     pub fn remove(&mut self, id: &str) -> Option<Arc<ExternalRequest>> {
-        self.requests.remove(id)
+        let label = self.labels.find(id)?;
+        self.row(label)?;
+        let old = self.slot(label).take()?;
+        self.count -= 1;
+        Arc::make_mut(&mut self.live).remove(&label);
+        self.all_changed = true;
+        Some(old.request.clone())
     }
 
-    /// The requests written since this was last asked (`None`: any of them may have been).
-    pub(crate) fn take_changed(&mut self) -> Option<Vec<String>> {
+    /// A mutable borrow may have just closed a request. Filter it immediately,
+    /// even before the epoch consumes its write notification.
+    pub(crate) fn pending(&self) -> impl Iterator<Item=&ExternalRequest> {
+        let mut rows: Vec<_> = self.live.iter().filter_map(|key| self.row(*key))
+            .filter(|r| !r.request.status.is_terminal()).collect();
+        rows.sort_unstable_by_key(|r| &r.id);
+        rows.into_iter().map(|r| &*r.request)
+    }
+
+    pub fn iter(&self) -> std::vec::IntoIter<(&String, &ExternalRequest)> {
+        let mut rows: Vec<_> = self.pages.values().flat_map(|page| page.iter().flatten())
+            .map(|row| (&row.id, &*row.request)).collect();
+        rows.sort_unstable_by_key(|(id,_)| *id);
+        rows.into_iter()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item=&ExternalRequest> { self.iter().map(|(_,r)| r) }
+    pub fn keys(&self) -> impl Iterator<Item=&String> { self.iter().map(|(id,_)| id) }
+
+    pub(crate) fn take_changed(&mut self) -> Option<Vec<Label>> {
         let changed = std::mem::take(&mut self.changed);
-        if std::mem::take(&mut self.all_changed) {
-            None
-        } else {
-            Some(changed)
+        let all = std::mem::take(&mut self.all_changed);
+        if all {
+            self.live = Arc::new(self.live.iter().copied().filter(|key| {
+                self.row(*key).is_some_and(|r| !r.request.status.is_terminal())
+            }).collect());
+            return None;
         }
+        for &key in &changed {
+            if self.row(key).is_some_and(|r| r.request.status.is_terminal()) {
+                Arc::make_mut(&mut self.live).remove(&key);
+            }
+        }
+        Some(changed)
     }
-}
 
-impl std::ops::Deref for Outbox {
-    type Target = SharedMap<String, ExternalRequest>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.requests
+    pub(crate) fn instance(&self, key: Label) -> Option<&str> {
+        Some(&self.row(key)?.request.instance_id)
     }
 }
 
 impl PartialEq for Outbox {
-    fn eq(&self, other: &Self) -> bool {
-        self.requests == other.requests
-    }
+    fn eq(&self, other: &Self) -> bool { self.iter().eq(other.iter()) }
+}
+impl Eq for Outbox {}
+
+impl std::ops::Index<&str> for Outbox {
+    type Output = ExternalRequest;
+    fn index(&self, id: &str) -> &Self::Output { self.get(id).expect("unknown request") }
 }
 
 impl FromIterator<(String, ExternalRequest)> for Outbox {
     fn from_iter<I: IntoIterator<Item = (String, ExternalRequest)>>(iter: I) -> Self {
-        Outbox { requests: iter.into_iter().collect(), changed: Vec::new(), all_changed: true }
+        Self::from_rows(nexus::Labels::default(), iter)
     }
 }
 
 impl<'a> IntoIterator for &'a Outbox {
-    type Item = <&'a SharedMap<String, ExternalRequest> as IntoIterator>::Item;
-    type IntoIter = <&'a SharedMap<String, ExternalRequest> as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        (&self.requests).into_iter()
-    }
+    type Item = (&'a String, &'a ExternalRequest);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
 }

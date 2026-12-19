@@ -267,6 +267,13 @@ impl WorldView for ProviderView<'_> {
 }
 
 impl nexus::NarrativeRunner for crate::domain::OmenDomain {
+    fn join_wire(&mut self, wire: &nexus::Wire) {
+        if !self.labels().same_space(wire.labels()) {
+            self.share_labels(wire.labels().clone());
+        }
+        self.set_schemas(wire.schemas(Clone::clone));
+    }
+
     /// One narrative epoch against the committed world frontier (B5). Never advances world time (I-10). A gap in the
     /// world's event stream is `history_gap`, and `code` names it `HISTORY_GAP` as the specification's result does
     /// (spec 22.2); what a caller does on it is the caller's (NEXUS §10). An epoch that left a candidate it could
