@@ -323,6 +323,7 @@ impl RowSet {
 /// looked at was left unselected. Instances are named by their rows, nodes by theirs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EventIndex {
+    due: Due,
     /// Event type -> the live instances every event of the type reaches.
     by_type: KeyMap<Label, Vec<u32>>,
     /// Event type and entity -> the live instances an event of the type about that entity reaches.
@@ -422,6 +423,38 @@ impl Listed {
     }
 }
 
+// A clock dependency is either an absolute boundary or the expiry
+// of a specific event window. Rescheduling removes its old queue entry.
+// Overlapping windows and absolute boundaries must not cancel each other.
+#[derive(Clone, Debug, Default)]
+struct Due(std::collections::BTreeSet<(nexus::Tick, u32, LeafTarget, Label, nexus::Tick)>);
+
+impl Due {
+    fn windows(&mut self, at: u32, row: &InstanceRow, graph: &CGraph, kind: Label, next: Option<nexus::Tick>) {
+        let Some(windows) = graph.subs.windows.get(&kind) else { return };
+        let old = row.event_last_tick.get(kind).copied();
+        for &(width, target) in windows {
+            let item = |last: nexus::Tick| {
+                let end = last.checked_add(width)?.checked_add(1)?;
+                Some((end, at, target, kind, width))
+            };
+            if let Some(prev) = old.and_then(item) { self.0.remove(&prev); }
+            if let Some(due) = next.and_then(item) { self.0.insert(due); }
+        }
+    }
+
+    fn register(&mut self, at: u32, row: &InstanceRow, graph: &CGraph, active: bool) {
+        for &(tick, target) in &graph.subs.boundaries {
+            let key = (tick, at, target, Label::NONE, 0);
+            if active { self.0.insert(key); } else { self.0.remove(&key); }
+        }
+        for &event in graph.subs.windows.keys() {
+            let last = if active { row.event_last_tick.get(event).copied() } else { None };
+            self.windows(at, row, graph, event, last);
+        }
+    }
+}
+
 impl EventIndex {
     /// The index keys an instance is reached by: `(event type, None)` for every event of the type,
     /// `(event type, Some(entity))` for the events of the type about the entity.
@@ -454,6 +487,7 @@ impl EventIndex {
         let Some(graph) = compiled.graph(inst.graph_row) else {
             return;
         };
+        self.due.register(at, inst, graph, true);
         for (event_type, entity) in Self::keys(graph, inst) {
             match entity {
                 None => insert_sorted(self.by_type.entry(event_type).or_default(), at),
@@ -480,6 +514,7 @@ impl EventIndex {
     /// Takes an instance that has ended out of everything but the record that it exists.
     pub fn drop_instance(&mut self, compiled: &Compiled, at: u32, inst: &InstanceRow) {
         if let Some(graph) = compiled.graph(inst.graph_row) {
+            self.due.register(at, inst, graph, false);
             for &(role, node) in &graph.subs.pinned {
                 if let RoleReach::Pinned(Some(id)) = role_reach(graph, inst, role) {
                     let key = nexus::HookKey::subject(id).raw();
@@ -590,7 +625,7 @@ impl EventIndex {
     pub fn route(&mut self, instances: &mut InstanceTable, events: &[Arrived], indexed: bool) -> usize {
         instances.sync();
         let compiled = instances.compiled.clone();
-        let EventIndex { by_type, by_type_entity, entity_types, dirty_all, dirty_nodes, completion_dirty, .. } = self;
+        let EventIndex { due, by_type, by_type_entity, entity_types, dirty_all, dirty_nodes, completion_dirty, .. } = self;
         let mut checks = 0usize;
         let mut put = |instances: &mut InstanceTable, at: u32, ev: &Arrived| {
             let Some(graph) = compiled.graph(instances.row(at).graph_row) else {
@@ -600,6 +635,7 @@ impl EventIndex {
                 return;
             }
             let (row, names) = instances.row_and_names(at);
+            due.windows(at, row, graph, ev.event_type, Some(ev.text.tick));
             deliver(row, graph, ev, names, |target| match target {
                 LeafTarget::Node(node) => {
                     if !dirty_all.contains(at) {
@@ -678,6 +714,7 @@ impl EventIndex {
                 continue;
             }
             let (row, names) = instances.row_and_names(at);
+            self.due.windows(at, row, graph, ev.event_type, Some(ev.text.tick));
             deliver(row, graph, ev, names, |_| {});
         }
         self.touch(at);
@@ -720,6 +757,20 @@ impl EventIndex {
                 }
             }
             return plan;
+        }
+        let now = world.tick();
+        while self.due.0.first().is_some_and(|entry| entry.0 <= now) {
+            let (_, at, target, _, _) = self.due.0.pop_first().unwrap();
+            match target {
+                LeafTarget::Node(node) => {
+                    if !self.dirty_all.contains(at) {
+                        insert_sorted(self.dirty_nodes.entry(at).or_default(), node);
+                    }
+                }
+                LeafTarget::AllNodes => self.dirty_all.insert(at),
+                LeafTarget::Completion => self.completion_dirty.insert(at),
+                LeafTarget::StateOnly => {}
+            }
         }
         self.poll_entities(world, &instances.names);
         let mut rows: Vec<u32> = self.dirty_all.rows.iter().chain(self.dirty_nodes.keys()).chain(self.volatile_instances.iter()).copied().collect();

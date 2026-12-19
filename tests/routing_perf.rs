@@ -935,3 +935,42 @@ fn global_history_covers_existing_rows_and_invalidates_cached_views() {
     dom.process_epoch(&world, 64).unwrap();
     assert!(dom.instances[&second].seen_event_types.contains(kind));
 }
+
+#[test]
+fn absolute_and_renewed_window_boundaries_sleep_until_due() {
+    let mut world = ReferenceNarrativeWorld::new("world:clock");
+    let mut pack = ContentPack::new("example:timer", "1");
+    let mut graph = GraphDef::new("example:wait", 1);
+    let event = "example:signal";
+    for (id, condition) in [
+        ("example:later", CondExpr::TickAtLeast(20)),
+        ("example:quiet", CondExpr::Not(Box::new(CondExpr::EventWithin { event_type: event.into(), ticks: 3 }))),
+    ] {
+        let mut node = NodeDef::new(id, "arc", NodeKind::Observe);
+        node.eligibility = condition;
+        node.outcomes = vec![outcome("done", CondExpr::Lit(TriBool::True), 1, vec![])];
+        graph.add_node(node);
+    }
+    graph.completion_condition = CondExpr::TickAtLeast(30);
+    pack.add_graph(graph);
+    let mut cfg = DomainConfig::new("dom:clock", "world:clock", 1);
+    set_path(&mut cfg, true);
+    let mut dom = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
+    let id = dom.instantiate_graph("example:wait", BTreeMap::new(), "start").unwrap();
+    for t in 1..=6 {
+        world.advance_tick(1);
+        if t == 1 || t == 3 { world.emit_event(event, Value::Null); }
+        assert_eq!(dom.process_epoch(&world, 64).unwrap().occurrences_selected, 0);
+        if t != 1 && t != 3 {
+            assert_eq!(dom.last_epoch_work().nodes_evaluated, 0, "unnecessary evaluation at tick {t}");
+        }
+    }
+    // The second signal replaces the first expiry. Tick 6 is still in range.
+    world.advance_tick(1);
+    assert_eq!(dom.process_epoch(&world, 64).unwrap().occurrences_selected, 1);
+    world.advance_tick(14);
+    assert_eq!(dom.process_epoch(&world, 64).unwrap().occurrences_selected, 1);
+    world.advance_tick(9);
+    dom.process_epoch(&world, 64).unwrap();
+    assert!(dom.instances[&id].status.is_terminal());
+}
