@@ -128,55 +128,52 @@ impl PartialEq for Reservations {
 }
 impl Eq for Reservations {}
 
-// Sparse pages indexed by the command label. Cloning a branch shares
-// committed receipts. Replacing a queued receipt detaches only its page.
-const WIDTH: usize = 64;
-type Page = [Option<Arc<StoredInputReceipt>>; WIDTH];
+// Gateway command ids are opaque input, not vocabulary. A shard owns a
+// dense row vector and a separate index. Epoch rollback shares all unaffected
+// shards. The checkpoint projection supplies canonical order.
+#[derive(Clone, Default)]
+struct ReceiptShard {
+    index: std::collections::HashMap<Arc<str>, usize>,
+    rows: Vec<Arc<StoredInputReceipt>>,
+}
 
 #[derive(Clone)]
 pub(super) struct InputReceipts {
-    names: Labels,
-    pages: Arc<Vec<Option<Arc<Page>>>>,
+    hash: std::collections::hash_map::RandomState,
+    shards: Arc<[Option<Arc<ReceiptShard>>; 256]>,
 }
 
 impl InputReceipts {
-    pub(super) fn load(names: Labels, rows: impl IntoIterator<Item = (String, StoredInputReceipt)>) -> Self {
-        let mut receipts = Self {
-            names,
-            pages: Default::default(),
-        };
-        for (id, receipt) in rows {
-            receipts.insert(&id, receipt);
-        }
+    pub(super) fn load(_names: Labels, rows: impl IntoIterator<Item = (String, StoredInputReceipt)>) -> Self {
+        let mut receipts = Self { hash: Default::default(), shards: Arc::new(std::array::from_fn(|_| None)) };
+        for (id, receipt) in rows { receipts.insert(&id, receipt); }
         receipts
     }
 
+    fn bucket(&self, id: &str) -> usize {
+        use std::hash::BuildHasher;
+        self.hash.hash_one(id) as usize & 255
+    }
+
     pub(super) fn get(&self, id: &str) -> Option<&StoredInputReceipt> {
-        let n = self.names.find(id)?.index();
-        self.pages.get(n / WIDTH)?.as_ref()?[n % WIDTH].as_deref()
+        let shard = self.shards[self.bucket(id)].as_ref()?;
+        Some(&shard.rows[*shard.index.get(id)?])
     }
 
     pub(super) fn insert(&mut self, id: &str, receipt: StoredInputReceipt) {
-        let n = self.names.intern(id).index();
-        let pages = Arc::make_mut(&mut self.pages);
-        if n / WIDTH >= pages.len() {
-            pages.resize_with(n / WIDTH + 1, || None);
+        let n = self.bucket(id);
+        let shard = Arc::make_mut(Arc::make_mut(&mut self.shards)[n].get_or_insert_with(Default::default));
+        if let Some(&row) = shard.index.get(id) {
+            shard.rows[row] = Arc::new(receipt);
+        } else {
+            shard.index.insert(id.into(), shard.rows.len());
+            shard.rows.push(Arc::new(receipt));
         }
-        let page = pages[n / WIDTH].get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
-        Arc::make_mut(page)[n % WIDTH] = Some(Arc::new(receipt));
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (String, &StoredInputReceipt)> {
-        self.pages
-            .iter()
-            .enumerate()
-            .filter_map(|(p, page)| page.as_ref().map(|page| (p, page)))
-            .flat_map(move |(p, page)| {
-                page.iter().enumerate().filter_map(move |(i, item)| {
-                    let receipt = item.as_deref()?;
-                    let id = self.names.read().name(Label::from_index(p * WIDTH + i)).to_owned();
-                    Some((id, receipt))
-                })
-            })
+        self.shards.iter().flatten().flat_map(|shard| {
+            shard.index.iter().map(|(id, &at)| (id.to_string(), shard.rows[at].as_ref()))
+        })
     }
 }

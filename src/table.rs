@@ -1019,8 +1019,8 @@ impl PartialEq for InstanceTable {
 
 impl Eq for InstanceTable {}
 
-/// Request rows are addressed by the request label. The sparse page
-/// directory skips labels used only by the provider. Rollback shares all
+/// The numeric part of an allocated request is its row. External ids
+/// have their own index at the opposite end of the directory. Rollback shares all
 /// unchanged pages. Polling and role checks touch only the live frontier.
 const REQUEST_PAGE: usize = 64;
 type RequestPage = [Option<Arc<RequestRow>>; REQUEST_PAGE];
@@ -1033,32 +1033,40 @@ struct RequestRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct Outbox {
-    labels: nexus::Labels,
+    external: Arc<std::collections::HashMap<String, usize>>,
     pages: Arc<BTreeMap<usize, Arc<RequestPage>>>,
     count: usize,
-    live: Arc<KeySet<Label>>,
-    changed: Vec<Label>,
+    live: Arc<KeySet<usize>>,
+    changed: Vec<usize>,
     all_changed: bool,
 }
 
 impl Outbox {
     pub fn new() -> Self { Self::default() }
 
-    pub(crate) fn from_rows(labels: nexus::Labels, rows: impl IntoIterator<Item=(String, ExternalRequest)>) -> Self {
-        let mut table = Self { labels, ..Self::default() };
+    pub(crate) fn from_rows(_labels: nexus::Labels, rows: impl IntoIterator<Item=(String, ExternalRequest)>) -> Self {
+        let mut table = Self::default();
         for (id, request) in rows { table.insert(id, request); }
         table.changed.clear();
         table.all_changed = true;
         table
     }
 
-    fn row(&self, label: Label) -> Option<&RequestRow> {
-        let i = label.index();
+    fn allocated(id: &str) -> Option<usize> {
+        let n = id.strip_prefix("request:")?;
+        if n.starts_with('+') || (n.len() > 1 && n.starts_with('0')) { return None; }
+        n.parse::<usize>().ok().filter(|v| *v <= usize::MAX / 2)
+    }
+
+    fn address(&self, id: &str) -> Option<usize> {
+        Self::allocated(id).or_else(|| self.external.get(id).copied())
+    }
+
+    fn row(&self, i: usize) -> Option<&RequestRow> {
         self.pages.get(&(i / REQUEST_PAGE))?[i % REQUEST_PAGE].as_deref()
     }
 
-    fn slot(&mut self, label: Label) -> &mut Option<Arc<RequestRow>> {
-        let i = label.index();
+    fn slot(&mut self, i: usize) -> &mut Option<Arc<RequestRow>> {
         let page = Arc::make_mut(&mut self.pages).entry(i / REQUEST_PAGE)
             .or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
         &mut Arc::make_mut(page)[i % REQUEST_PAGE]
@@ -1069,11 +1077,11 @@ impl Outbox {
     pub fn contains_key(&self, id: &str) -> bool { self.get(id).is_some() }
 
     pub fn get(&self, id: &str) -> Option<&ExternalRequest> {
-        Some(&self.row(self.labels.find(id)?)?.request)
+        Some(&self.row(self.address(id)?)?.request)
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut ExternalRequest> {
-        let label = self.labels.find(id)?;
+        let label = self.address(id)?;
         self.row(label)?;
         self.changed.push(label);
         Arc::make_mut(&mut self.live).insert(label);
@@ -1088,7 +1096,7 @@ impl Outbox {
         for (&page, block) in Arc::make_mut(&mut self.pages) {
             for (i, slot) in Arc::make_mut(block).iter_mut().enumerate() {
                 if let Some(row) = slot {
-                    live.insert(Label::from_index(page * REQUEST_PAGE + i));
+                    live.insert(page * REQUEST_PAGE + i);
                     let row = Arc::make_mut(row);
                     rows.push((&row.id, Arc::make_mut(&mut row.request)));
                 }
@@ -1100,7 +1108,11 @@ impl Outbox {
 
     pub fn insert(&mut self, id: String, request: impl Into<Arc<ExternalRequest>>) -> Option<Arc<ExternalRequest>> {
         let request = request.into();
-        let label = self.labels.intern(&id);
+        let label = self.address(&id).unwrap_or_else(|| {
+            let row = usize::MAX - self.external.len();
+            Arc::make_mut(&mut self.external).insert(id.clone(), row);
+            row
+        });
         self.changed.push(label);
         let live = Arc::make_mut(&mut self.live);
         if request.status.is_terminal() { live.remove(&label); } else { live.insert(label); }
@@ -1110,7 +1122,7 @@ impl Outbox {
     }
 
     pub fn remove(&mut self, id: &str) -> Option<Arc<ExternalRequest>> {
-        let label = self.labels.find(id)?;
+        let label = self.address(id)?;
         self.row(label)?;
         let old = self.slot(label).take()?;
         self.count -= 1;
@@ -1138,7 +1150,7 @@ impl Outbox {
     pub fn values(&self) -> impl Iterator<Item=&ExternalRequest> { self.iter().map(|(_,r)| r) }
     pub fn keys(&self) -> impl Iterator<Item=&String> { self.iter().map(|(id,_)| id) }
 
-    pub(crate) fn take_changed(&mut self) -> Option<Vec<Label>> {
+    pub(crate) fn take_changed(&mut self) -> Option<Vec<usize>> {
         let changed = std::mem::take(&mut self.changed);
         let all = std::mem::take(&mut self.all_changed);
         if all {
@@ -1155,7 +1167,7 @@ impl Outbox {
         Some(changed)
     }
 
-    pub(crate) fn instance(&self, key: Label) -> Option<&str> {
+    pub(crate) fn instance(&self, key: usize) -> Option<&str> {
         Some(&self.row(key)?.request.instance_id)
     }
 }
