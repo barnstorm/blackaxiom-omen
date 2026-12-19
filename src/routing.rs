@@ -423,11 +423,17 @@ impl Listed {
     }
 }
 
-// A clock dependency is either an absolute boundary or the expiry
-// of a specific event window. Rescheduling removes its old queue entry.
-// Overlapping windows and absolute boundaries must not cancel each other.
+// Distinguish dependencies even when their wake times and targets coincide.
+// Renewing an event window must leave independent wakeups in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ClockKey {
+    Boundary,
+    Cooldown,
+    Window(Label, nexus::Tick),
+}
+
 #[derive(Clone, Debug, Default)]
-struct Due(std::collections::BTreeSet<(nexus::Tick, u32, LeafTarget, Label, nexus::Tick)>);
+struct Due(std::collections::BTreeSet<(nexus::Tick, u32, LeafTarget, ClockKey)>);
 
 impl Due {
     fn windows(&mut self, at: u32, row: &InstanceRow, graph: &CGraph, kind: Label, next: Option<nexus::Tick>) {
@@ -436,7 +442,7 @@ impl Due {
         for &(width, target) in windows {
             let item = |last: nexus::Tick| {
                 let end = last.checked_add(width)?.checked_add(1)?;
-                Some((end, at, target, kind, width))
+                Some((end, at, target, ClockKey::Window(kind, width)))
             };
             if let Some(prev) = old.and_then(item) { self.0.remove(&prev); }
             if let Some(due) = next.and_then(item) { self.0.insert(due); }
@@ -445,8 +451,20 @@ impl Due {
 
     fn register(&mut self, at: u32, row: &InstanceRow, graph: &CGraph, active: bool) {
         for &(tick, target) in &graph.subs.boundaries {
-            let key = (tick, at, target, Label::NONE, 0);
+            let key = (tick, at, target, ClockKey::Boundary);
             if active { self.0.insert(key); } else { self.0.remove(&key); }
+        }
+        // Rebuild pending cooldowns when restoring an instance. Several
+        // binding keys can share a node and expire on different ticks.
+        for occurrence in &row.occurrences {
+            let Some(node) = graph.node_row(occurrence.node) else { continue };
+            let duration = graph.nodes[node as usize].cooldown_ticks;
+            if duration <= 0 { continue; }
+            let Some(last) = row.repeat_last_tick.get(occurrence.repeat_key) else { continue };
+            if let Some(end) = last.checked_add(duration) {
+                let key = (end, at, LeafTarget::Node(node), ClockKey::Cooldown);
+                if active { self.0.insert(key); } else { self.0.remove(&key); }
+            }
         }
         for &event in graph.subs.windows.keys() {
             let last = if active { row.event_last_tick.get(event).copied() } else { None };
@@ -612,6 +630,14 @@ impl EventIndex {
         Some(id)
     }
 
+    pub fn cooldown(&mut self, at: u32, node: u16, tick: nexus::Tick, duration: nexus::Tick) {
+        if duration > 0 {
+            if let Some(end) = tick.checked_add(duration) {
+                self.due.0.insert((end, at, LeafTarget::Node(node), ClockKey::Cooldown));
+            }
+        }
+    }
+
     /// The instance's own state changed (a selection, an outcome, an input, an escalation, a deadline): every
     /// candidate of it and its completion are stale.
     pub fn touch(&mut self, at: u32) {
@@ -749,6 +775,7 @@ impl EventIndex {
     pub fn take_plan(&mut self, instances: &InstanceTable, indexed: bool, world: &dyn WorldView) -> RoundPlan {
         let mut plan = Vec::new();
         if !indexed {
+            self.due.0.clear();
             for at in instances.rows_in_order() {
                 if instances.row(at).status == InstanceStatus::Running {
                     self.dirty_all.remove(at);
@@ -760,7 +787,7 @@ impl EventIndex {
         }
         let now = world.tick();
         while self.due.0.first().is_some_and(|entry| entry.0 <= now) {
-            let (_, at, target, _, _) = self.due.0.pop_first().unwrap();
+            let (_, at, target, _) = self.due.0.pop_first().unwrap();
             match target {
                 LeafTarget::Node(node) => {
                     if !self.dirty_all.contains(at) {

@@ -158,8 +158,7 @@ impl Subs {
         let all_rows: Vec<u16> = (0..g.nodes.len() as u16).collect();
         for (at, (_, n)) in g.nodes.iter().enumerate() {
             let at = at as u16;
-            let mut volatile = n.repeat.cooldown_ticks > 0;
-            volatile |= s.scan(&n.eligibility, LeafTarget::Node(at), names);
+            let mut volatile = s.scan(&n.eligibility, LeafTarget::Node(at), names);
             for role_id in &n.roles {
                 if let Some(r) = g.roles.get(role_id) {
                     if !r.replacement_allowed && r.required_fact.is_none() && matches!(r.mode, RoleMode::Fixed(_) | RoleMode::Context(_)) {

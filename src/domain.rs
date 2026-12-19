@@ -4905,6 +4905,7 @@ impl OmenDomain {
                     inst.repeat_last_tick.insert(occ.repeat_key.clone(), self.tick);
                     inst.occurrences.insert(occ_id.clone(), occ);
                 }
+                self.event_index.cooldown(c_at, c_node, self.tick, node.repeat.cooldown_ticks);
                 for (rid, arc_id, old_ents, new_ents) in replaced_records {
                     let vis = self.role_event_visibility(&iid, &rid);
                     self.emit_event(

@@ -974,3 +974,29 @@ fn absolute_and_renewed_window_boundaries_sleep_until_due() {
     dom.process_epoch(&world, 64).unwrap();
     assert!(dom.instances[&id].status.is_terminal());
 }
+
+#[test]
+fn a_cooling_node_does_no_work_between_selections() {
+    let mut world = ReferenceNarrativeWorld::new("world:cool");
+    let mut pack = ContentPack::new("example:cool", "1");
+    let mut graph = GraphDef::new("example:pulse", 1);
+    let mut node = NodeDef::new("example:again", "arc", NodeKind::Observe);
+    node.repeat = RepeatPolicy { scope: RepeatScope::Instance, max_count: 2, cooldown_ticks: 10, count_on_select: true };
+    node.eligibility = CondExpr::Lit(TriBool::True);
+    node.outcomes = vec![outcome("done", CondExpr::Lit(TriBool::True), 1, vec![])];
+    graph.add_node(node);
+    graph.completion_condition = CondExpr::Lit(TriBool::False);
+    pack.add_graph(graph);
+    let mut cfg = DomainConfig::new("dom:cool", "world:cool", 1);
+    set_path(&mut cfg, true);
+    let mut dom = OmenDomain::create_domain(cfg, pack, &world.capabilities).unwrap();
+    dom.instantiate_graph("example:pulse", BTreeMap::new(), "start").unwrap();
+    assert_eq!(dom.process_epoch(&world, 64).unwrap().occurrences_selected, 1);
+    for _ in 0..9 {
+        world.advance_tick(1);
+        assert_eq!(dom.process_epoch(&world, 64).unwrap().occurrences_selected, 0);
+        assert_eq!(dom.last_epoch_work().nodes_evaluated, 0);
+    }
+    world.advance_tick(1);
+    assert_eq!(dom.process_epoch(&world, 64).unwrap().occurrences_selected, 1);
+}
