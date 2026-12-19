@@ -257,6 +257,7 @@ pub(crate) struct PagedRow {
 /// One graph instance (spec 7.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InstanceRow {
+    ordinal: u32,
     pub id: Label,
     pub graph: Label,
     /// The row of the instance's graph in the compiled content; [`NO_GRAPH`] when the content has none.
@@ -499,6 +500,7 @@ impl InstanceRow {
     pub fn new(id: Label, graph: Label, context: &BTreeMap<Text, Value>, names: &mut Names, compiled: &Compiled) -> InstanceRow {
         let context: LabelMap<Cell> = context.iter().map(|(key, value)| (names.intern(key), named_cell(value, names))).collect();
         let mut row = InstanceRow {
+            ordinal: u32::MAX,
             id,
             graph,
             graph_row: compiled.graph_row(graph),
@@ -575,6 +577,7 @@ impl InstanceRow {
             OccurrenceRow::from_text(o, names)
         }).collect();
         let mut row = InstanceRow {
+            ordinal: u32::MAX,
             id: names.intern(&inst.instance_id),
             graph,
             graph_row,
@@ -629,6 +632,11 @@ impl InstanceRow {
         row
     }
 
+    pub fn saw(&self, event: Label, names: &Names) -> bool {
+        names.seen_through.get(&event).is_some_and(|end| self.ordinal < *end)
+            || self.seen_events.contains(event)
+    }
+
     pub fn to_text(&self, names: &Names) -> GraphInstance {
         GraphInstance {
             instance_id: names.text(self.id),
@@ -649,7 +657,13 @@ impl InstanceRow {
             repeat_selected_counts: map_to(&self.repeat_selected, names),
             repeat_terminal_counts: map_to(&self.repeat_terminal, names),
             repeat_last_tick: map_to(&self.repeat_last_tick, names),
-            seen_event_types: set_to(&self.seen_events, names),
+            seen_event_types: {
+                let mut types = set_to(&self.seen_events, names);
+                for (&kind, &end) in names.seen_through.iter() {
+                    if self.ordinal < end { types.insert(names.text(kind)); }
+                }
+                types
+            },
             event_last_tick: map_to(&self.event_last_tick, names),
             matched_events: self.matched.iter().map(|m| m.to_text(names)).collect(),
             paged_events: self.paged.iter().map(|run| (run.key.to_string(), PagedRun { next: run.next.to_text(names), count: run.count, last_sequence: run.last_sequence })).collect(),
@@ -755,6 +769,29 @@ fn fresh(entries: &mut InstancePages, at: u32) -> &mut Entry {
     entry
 }
 
+// Public projections are local to this version of the table. A global
+// delivery can invalidate them without detaching any instance. Only pages
+// requested by a reader are allocated.
+type Projection = OnceLock<Box<GraphInstance>>;
+type ViewPage = OnceLock<Box<[Projection; 64]>>;
+#[derive(Debug, Default)]
+struct Views(OnceLock<Vec<ViewPage>>);
+
+impl Clone for Views {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+impl Views {
+    fn get(&self, at: u32, count: usize) -> &Projection {
+        let pages = self.0.get_or_init(|| (0..count.div_ceil(64)).map(|_| OnceLock::new()).collect());
+        &pages[at as usize / 64].get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())))[at as usize % 64]
+    }
+
+    fn take(&mut self, at: u32) -> Option<Box<GraphInstance>> {
+        self.0.get_mut()?[at as usize / 64].get_mut()?[at as usize % 64].take()
+    }
+}
+
 /// The table of graph instances. Rows are numbered in the order the instances were made; a row is never removed or
 /// renumbered while the domain lives.
 #[derive(Clone, Debug, Default)]
@@ -767,6 +804,7 @@ pub struct InstanceTable {
     /// A copy of the table shares every row with it until one of them writes the row (an epoch that may be taken
     /// back, spec 20, keeps a copy: it costs what the epoch writes).
     entries: InstancePages,
+    views: Views,
     by_label: Arc<KeyMap<Label, u32>>,
     /// The instances by the text of their ids: canonical order (spec 6), and the way in for an id given as text.
     by_text: Arc<BTreeMap<String, u32>>,
@@ -817,8 +855,10 @@ impl<'a> Rows<'a> {
 }
 
 impl InstanceTable {
-    pub(crate) fn new(names: Names, compiled: Arc<Compiled>) -> InstanceTable {
-        InstanceTable { names, compiled, live: 0, in_flight: 0, entries: InstancePages::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Default::default(), changed_marks: Default::default() }
+    pub(crate) fn new(mut names: Names, compiled: Arc<Compiled>) -> InstanceTable {
+        // Restore loads previous sightings from each checkpoint row.
+        names.seen_through = Default::default();
+        InstanceTable { names, compiled, live: 0, in_flight: 0, entries: InstancePages::default(), views: Views::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Default::default(), changed_marks: Default::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -840,7 +880,10 @@ impl InstanceTable {
 
     fn record(&self, row: u32) -> &GraphInstance {
         let entry = &self.entries[row as usize];
-        entry.text.get_or_init(|| Box::new(entry.row.to_text(&self.names)))
+        if entry.written {
+            return entry.text.get().expect("pending edit");
+        }
+        self.views.get(row, self.entries.len()).get_or_init(|| Box::new(entry.row.to_text(&self.names)))
     }
 
     /// The record of an instance: the edge form of its row.
@@ -855,10 +898,11 @@ impl InstanceTable {
     }
 
     pub(crate) fn record_mut(&mut self, row: u32) -> &mut GraphInstance {
-        self.record(row);
         self.mark_changed(row);
         let entry = slot(&mut self.entries, row);
         if !entry.written {
+            let record = self.views.take(row).unwrap_or_else(|| Box::new(entry.row.to_text(&self.names)));
+            entry.text = OnceLock::from(record);
             entry.written = true;
             self.written.push(row);
         }
@@ -894,7 +938,15 @@ impl InstanceTable {
         self.put(id, row);
     }
 
-    pub(crate) fn put(&mut self, id: String, row: InstanceRow) -> u32 {
+    pub(crate) fn put(&mut self, id: String, mut row: InstanceRow) -> u32 {
+        row.ordinal = self.by_text.get(&id).copied().unwrap_or(self.entries.len() as u32);
+        if let Some(pages) = self.views.0.get_mut() {
+            if pages.len() <= row.ordinal as usize / 64 {
+                pages.push(OnceLock::new());
+            } else {
+                self.views.take(row.ordinal);
+            }
+        }
         self.live += usize::from(!row.status.is_terminal());
         self.in_flight += row.in_flight;
         let entry = Arc::new(Entry { row, text: OnceLock::new(), written: false });
@@ -989,6 +1041,7 @@ impl InstanceTable {
             self.sync();
         }
         self.mark_changed(at);
+        self.views.take(at);
         (&mut fresh(&mut self.entries, at).row, &self.names)
     }
 
@@ -997,12 +1050,15 @@ impl InstanceTable {
         if self.written.is_empty() {
             return;
         }
+        let count = self.entries.len();
         for at in std::mem::take(&mut self.written) {
             let entry = slot(&mut self.entries, at);
             entry.written = false;
-            if let Some(text) = entry.text.get() {
+            if let Some(text) = entry.text.take() {
                 let old = entry.row.id;
-                let next = InstanceRow::from_text(text, &mut self.names, &self.compiled);
+                let mut next = InstanceRow::from_text(&text, &mut self.names, &self.compiled);
+                next.ordinal = at;
+                let _ = self.views.get(at, count).set(text);
                 self.live = self.live - usize::from(!entry.row.status.is_terminal()) + usize::from(!next.status.is_terminal());
                 self.in_flight = self.in_flight - entry.row.in_flight + next.in_flight;
                 entry.row = next;
@@ -1049,6 +1105,7 @@ impl InstanceTable {
             self.sync();
         }
         self.mark_changed(at);
+        self.views.take(at);
         &mut fresh(&mut self.entries, at).row
     }
 
@@ -1085,18 +1142,18 @@ impl InstanceTable {
         self.names.name(self.entries[at as usize].row.id)
     }
 
-    /// Drops the records made from rows that nothing is writing: they are made again when asked for.
-    pub(crate) fn drop_records(&mut self) {
-        for entry in self.entries.iter_mut() {
-            if entry.text.get().is_some() && !entry.written {
-                if let Some(e) = Arc::get_mut(entry) {
-                    e.text = OnceLock::new();
-                } else {
-                    let e = Arc::make_mut(entry);
-                    e.text = OnceLock::new();
-                }
+    /// Every extant instance sees the type, even if its graph watches no
+    /// matching payload. Only routing subscribers need a write or a wakeup.
+    pub(crate) fn broadcast(&mut self, events: impl Iterator<Item = Label>) {
+        let end = self.row_count();
+        let mut changed = false;
+        for event in events {
+            if self.names.seen_through.get(&event).copied().unwrap_or(0) < end {
+                Arc::make_mut(&mut self.names.seen_through).insert(event, end);
+                changed = true;
             }
         }
+        if changed { self.views = Views::default(); }
     }
 }
 

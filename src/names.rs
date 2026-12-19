@@ -16,6 +16,9 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(crate) struct Names {
     labels: Labels,
+    /// Domain-local coverage of global event labels. The value is the first
+    /// instance row created after the last delivery. Never shared on the wire.
+    pub(crate) seen_through: Arc<nexus::KeyMap<Label, u32>>,
     /// The text of every label up to the last one this domain was given, by label, in blocks: a copy of the names
     /// shares every block, and a new name copies only the last.
     local: Vec<Arc<Vec<Arc<str>>>>,
@@ -32,7 +35,7 @@ impl Default for Names {
 
 impl Names {
     pub fn new(labels: Labels) -> Names {
-        let mut names = Names { labels, local: Vec::new(), len: 0 };
+        let mut names = Names { labels, seen_through: Default::default(), local: Vec::new(), len: 0 };
         names.sync();
         names
     }

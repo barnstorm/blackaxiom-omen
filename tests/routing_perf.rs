@@ -910,3 +910,28 @@ fn pinned_roles_follow_their_entity_across_quiet_ticks_and_lost_hook_history() {
     world.entities.get_mut("person:c").unwrap().available = true;
     assert_eq!(domain.process_epoch(&world, 64).unwrap().occurrences_selected, 1);
 }
+
+#[test]
+fn global_history_covers_existing_rows_and_invalidates_cached_views() {
+    let mut world = ReferenceNarrativeWorld::new("world:history");
+    let mut cfg = DomainConfig::new("dom:history", "world:history", 1);
+    set_path(&mut cfg, true);
+    let mut dom = OmenDomain::create_domain(cfg, workload_pack(), &world.capabilities).unwrap();
+    let add = |dom: &mut OmenDomain, id: &str| dom.instantiate_graph(
+        "example:watch_0", BTreeMap::from([("subject".into(), id.into())]), id,
+    ).unwrap();
+    let first = add(&mut dom, "first");
+    let kind = "example:unwatched";
+    assert!(!dom.instances[&first].seen_event_types.contains(kind));
+    let before = dom.instances.clone();
+    world.emit_event(kind, Value::Null);
+    dom.process_epoch(&world, 64).unwrap();
+    assert!(dom.instances[&first].seen_event_types.contains(kind));
+    assert!(!before[&first].seen_event_types.contains(kind));
+    let second = add(&mut dom, "second");
+    assert!(!dom.instances[&second].seen_event_types.contains(kind));
+    world.advance_tick(1);
+    world.emit_event(kind, Value::Null);
+    dom.process_epoch(&world, 64).unwrap();
+    assert!(dom.instances[&second].seen_event_types.contains(kind));
+}

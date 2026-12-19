@@ -329,10 +329,6 @@ pub(crate) struct EventIndex {
     by_type_entity: KeyMap<u64, Vec<u32>>,
     /// The event types with an entry in `by_type_entity`.
     entity_types: nexus::KeySet<Label>,
-    /// How many rows the index has been told of: every row below this number.
-    known: u32,
-    /// Event type -> how many of the rows have it among their seen types: all below this number do.
-    type_seen_by: KeyMap<Label, u32>,
     /// Instances all of whose candidates are stale: their own state changed.
     dirty_all: RowSet,
     /// Instance -> the rows of the nodes whose candidates are stale: an event reached a condition of theirs, or they
@@ -452,7 +448,6 @@ impl EventIndex {
     /// Takes an instance into the index: a new one, or each one of a restored domain, in the order of their rows.
     /// All its candidates are stale.
     pub fn add_instance(&mut self, compiled: &Compiled, at: u32, inst: &InstanceRow) {
-        self.known = self.known.max(at + 1);
         if inst.status.is_terminal() {
             return;
         }
@@ -595,7 +590,7 @@ impl EventIndex {
     pub fn route(&mut self, instances: &mut InstanceTable, events: &[Arrived], indexed: bool) -> usize {
         instances.sync();
         let compiled = instances.compiled.clone();
-        let EventIndex { by_type, by_type_entity, entity_types, known, type_seen_by, dirty_all, dirty_nodes, completion_dirty, .. } = self;
+        let EventIndex { by_type, by_type_entity, entity_types, dirty_all, dirty_nodes, completion_dirty, .. } = self;
         let mut checks = 0usize;
         let mut put = |instances: &mut InstanceTable, at: u32, ev: &Arrived| {
             let Some(graph) = compiled.graph(instances.row(at).graph_row) else {
@@ -633,19 +628,9 @@ impl EventIndex {
             return checks;
         }
 
+        instances.broadcast(events.iter().map(|ev| ev.event_type));
         let mut reached: Vec<u32> = Vec::new();
         for ev in events {
-            // The type, to every instance that has not seen it yet: those the index was told of since the type
-            // last occurred.
-            let told = type_seen_by.get(&ev.event_type).copied().unwrap_or(0);
-            if told < *known {
-                for at in told..*known {
-                    if !instances.row(at).seen_events.contains(ev.event_type) {
-                        instances.row_mut(at).seen_events.insert(ev.event_type);
-                    }
-                }
-                type_seen_by.insert(ev.event_type, *known);
-            }
             if !ev.watched {
                 continue;
             }

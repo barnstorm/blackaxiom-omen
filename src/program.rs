@@ -302,13 +302,13 @@ impl EvalCx<'_> {
                 None | Some(Value::Unknown) => TriBool::Unknown,
                 Some(actual) => truth(actual == *value),
             },
-            Op::EventOccurred { event } => truth(self.inst.seen_events.contains(*event)),
+            Op::EventOccurred { event } => truth(self.inst.saw(*event, self.names)),
             Op::EventMatched(m) => match self.matching(m) {
                 None => TriBool::Unknown,
                 Some(mut hits) => {
                     // A seen type stands for an event of it when nothing narrows the match; a consumed scope counts
                     // events by id, so only a record will do.
-                    let seen = m.scope == EventScope::Global && m.payload.is_empty() && m.consume.is_none() && self.inst.seen_events.contains(m.event);
+                    let seen = m.scope == EventScope::Global && m.payload.is_empty() && m.consume.is_none() && self.inst.saw(m.event, self.names);
                     truth(hits.next().is_some() || seen)
                 }
             },
