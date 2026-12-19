@@ -21,6 +21,11 @@ pub trait WorldView {
         None
     }
 
+    /// Optional NEXUS hooks for relationship values, under the same terms.
+    fn relation_hooks(&self, _after: Option<nexus::HookCursor>, _labels: &nexus::Labels) -> Option<nexus::RelationHooks> {
+        None
+    }
+
     fn world_id(&self) -> &str;
     /// The world provider's instance identifier for external entity references (spec 6: "Every external reference
     /// shall include provider ID, world ID, entity type, and entity ID"). Defaults to `world_id()`.
@@ -157,44 +162,47 @@ pub struct RefEntity {
     pub attrs: BTreeMap<nexus::Text, Value>,
 }
 
-/// Standalone provider with a bounded history of availability and type writes.
+/// A table of the standalone provider with a bounded history of the writes that change its public answers.
 /// An arbitrary edit through the public mutable view invalidates the history.
 #[derive(Clone, Debug)]
-pub struct ReferenceEntities {
-    rows: BTreeMap<String, RefEntity>,
+pub struct ReferenceTable<K, V> {
+    rows: BTreeMap<K, V>,
     through: nexus::HookCursor,
-    writes: std::collections::VecDeque<(nexus::HookCursor, String)>,
+    writes: std::collections::VecDeque<(nexus::HookCursor, K)>,
 }
 
-impl Default for ReferenceEntities {
+pub type ReferenceEntities = ReferenceTable<String, RefEntity>;
+/// Keyed `(from, to, dimension)`.
+pub type ReferenceRelationships = ReferenceTable<(String, String, String), i64>;
+
+impl<K, V> Default for ReferenceTable<K, V> {
     fn default() -> Self {
         Self { rows: Default::default(), through: nexus::HookCursor::fresh(), writes: Default::default() }
     }
 }
 
-impl ReferenceEntities {
-    fn changed(&mut self, id: &str) {
+impl<K, V> ReferenceTable<K, V> {
+    fn changed(&mut self, key: K) {
         if self.writes.len() == 256 { self.writes.pop_front(); }
-        self.writes.push_back((self.through, id.into()));
+        self.writes.push_back((self.through, key));
         self.through = nexus::HookCursor::fresh();
     }
 
-    fn hooks(&self, after: Option<nexus::HookCursor>, labels: &nexus::Labels) -> nexus::EntityHooks {
-        let changed = after.and_then(|cursor| {
-            if cursor == self.through { return Some(Vec::new()); }
-            let n = self.writes.iter().rev().position(|(start, _)| *start == cursor)?;
-            Some(self.writes.iter().rev().take(n + 1).filter_map(|(_, id)| labels.find(id).map(nexus::HookKey::subject)).collect())
-        });
-        nexus::EntityHooks { through: self.through, changed }
+    /// What was written since the cursor, as hooks on it; a name the labels do not hold is one nobody watches.
+    fn since<H>(&self, after: Option<nexus::HookCursor>, hook: impl Fn(&K) -> Option<H>) -> Option<Vec<H>> {
+        let cursor = after?;
+        if cursor == self.through { return Some(Vec::new()); }
+        let n = self.writes.iter().rev().position(|(start, _)| *start == cursor)?;
+        Some(self.writes.iter().rev().take(n + 1).filter_map(|(_, key)| hook(key)).collect())
     }
 }
 
-impl std::ops::Deref for ReferenceEntities {
-    type Target = BTreeMap<String, RefEntity>;
+impl<K, V> std::ops::Deref for ReferenceTable<K, V> {
+    type Target = BTreeMap<K, V>;
     fn deref(&self) -> &Self::Target { &self.rows }
 }
 
-impl std::ops::DerefMut for ReferenceEntities {
+impl<K, V> std::ops::DerefMut for ReferenceTable<K, V> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.writes.clear();
         self.through = nexus::HookCursor::fresh();
@@ -211,7 +219,7 @@ pub struct ReferenceNarrativeWorld {
     pub revision: u64,
     pub capabilities: BTreeSet<String>,
     pub entities: ReferenceEntities,
-    pub relationships: BTreeMap<(String, String, String), i64>,
+    pub relationships: ReferenceRelationships,
     pub beliefs: BTreeMap<(String, String), bool>,
     pub facts: BTreeMap<nexus::Text, Value>,
     pub events: Vec<Event>,
@@ -233,7 +241,7 @@ impl ReferenceNarrativeWorld {
                 nexus::cap::PRESENTATION_DISCLOSE.into(),
             ]),
             entities: ReferenceEntities::default(),
-            relationships: BTreeMap::new(),
+            relationships: ReferenceRelationships::default(),
             beliefs: BTreeMap::new(),
             facts: BTreeMap::new(),
             events: Vec::new(),
@@ -243,7 +251,7 @@ impl ReferenceNarrativeWorld {
     }
 
     pub fn add_entity(&mut self, id: &str, etype: &str, available: bool) {
-        self.entities.changed(id);
+        self.entities.changed(id.into());
         self.entities.rows.insert(
             id.into(),
             RefEntity { id: id.into(), etype: etype.into(), available, attrs: BTreeMap::new() },
@@ -254,7 +262,7 @@ impl ReferenceNarrativeWorld {
     pub fn set_available(&mut self, id: &str, available: bool) {
         if let Some(e) = self.entities.rows.get_mut(id) {
             e.available = available;
-            self.entities.changed(id);
+            self.entities.changed(id.into());
             self.revision += 1;
         }
     }
@@ -267,7 +275,9 @@ impl ReferenceNarrativeWorld {
     }
 
     pub fn set_relationship(&mut self, src: &str, dst: &str, dim: &str, val: i64) {
-        self.relationships.insert((src.into(), dst.into(), dim.into()), val);
+        let key: (String, String, String) = (src.into(), dst.into(), dim.into());
+        self.relationships.changed(key.clone());
+        self.relationships.rows.insert(key, val);
         self.revision += 1;
     }
 
@@ -323,7 +333,15 @@ impl ReferenceNarrativeWorld {
 
 impl WorldView for ReferenceNarrativeWorld {
     fn entity_hooks(&self, after: Option<nexus::HookCursor>, labels: &nexus::Labels) -> Option<nexus::EntityHooks> {
-        Some(self.entities.hooks(after, labels))
+        let changed = self.entities.since(after, |id| labels.find(id).map(nexus::HookKey::subject));
+        Some(nexus::EntityHooks { through: self.entities.through, changed })
+    }
+
+    fn relation_hooks(&self, after: Option<nexus::HookCursor>, labels: &nexus::Labels) -> Option<nexus::RelationHooks> {
+        let changed = self.relationships.since(after, |(from, to, dimension)| {
+            Some(nexus::RelationKey { dimension: labels.find(dimension)?, from: labels.find(from)?, to: labels.find(to)? })
+        });
+        Some(nexus::RelationHooks { through: self.relationships.through, changed })
     }
 
     fn world_id(&self) -> &str {

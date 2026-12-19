@@ -73,12 +73,20 @@ pub(crate) struct Subs {
     pub volatile_nodes: Vec<u16>,
     /// Non-replaceable fixed/context roles needing only entity type and availability.
     pub pinned: Vec<(Label, u16)>,
+    /// `(source role, target role, dimension)` of each relationship condition between roles with one possible entity
+    /// each, and what it decides.
+    pub relations: Vec<(Label, Label, Label, LeafTarget)>,
     pub completion_volatile: bool,
     pub boundaries: Vec<(Tick, LeafTarget)>,
     pub windows: KeyMap<Label, Vec<(Tick, LeafTarget)>>,
     /// Event type -> the payload fields an `event_matched` condition on it reads, in the order of their labels: with
     /// the fields that name whom an event is about, what tells two events of the type apart.
     pub payload_keys: KeyMap<Label, Vec<Label>>,
+}
+
+/// Whether the role can only ever be the one entity its instance starts with.
+fn one_entity(r: &crate::schema::RoleDef) -> bool {
+    !r.replacement_allowed && matches!(r.mode, RoleMode::Fixed(_) | RoleMode::Context(_))
 }
 
 impl Subs {
@@ -94,12 +102,12 @@ impl Subs {
         }
     }
 
-    /// Records the event leaves of a condition for `target`. Returns whether the condition reads the world or the
-    /// clock.
-    fn scan(&mut self, c: &CondExpr, target: LeafTarget, names: &mut Names) -> bool {
+    /// Records what wakes a condition for `target`. Returns whether it also reads something of the world that nothing
+    /// recorded here tells of.
+    fn scan(&mut self, g: &GraphDef, c: &CondExpr, target: LeafTarget, names: &mut Names) -> bool {
         match c {
-            CondExpr::All(args) | CondExpr::Any(args) => args.iter().fold(false, |volatile, a| self.scan(a, target, names) || volatile),
-            CondExpr::Not(inner) => self.scan(inner, target, names),
+            CondExpr::All(args) | CondExpr::Any(args) => args.iter().fold(false, |volatile, a| self.scan(g, a, target, names) || volatile),
+            CondExpr::Not(inner) => self.scan(g, inner, target, names),
             CondExpr::EventOccurred { event_type } => {
                 self.leaf(names.intern(event_type), EventLeaf { scope: LeafScope::Global, keeps_record: false, consume_filter: None, target });
                 false
@@ -132,9 +140,18 @@ impl Subs {
             }
             CondExpr::EntityAvailable { .. }
             | CondExpr::EntityAttrEquals { .. }
-            | CondExpr::RelationshipAtLeast { .. }
             | CondExpr::ObserverKnows { .. }
             | CondExpr::WorldFactEquals { .. } => true,
+            CondExpr::RelationshipAtLeast { source_role, target_role, dimension, .. } => {
+                let known = |id: &str| g.roles.get(id).is_some_and(one_entity);
+                if !known(source_role) || !known(target_role) || target == LeafTarget::Completion {
+                    return true;
+                }
+                if target != LeafTarget::StateOnly {
+                    self.relations.push((names.intern(source_role), names.intern(target_role), names.intern(dimension), target));
+                }
+                false
+            }
             CondExpr::TickAtLeast(when) => {
                 self.boundary(Some(*when), target);
                 false
@@ -158,10 +175,10 @@ impl Subs {
         let all_rows: Vec<u16> = (0..g.nodes.len() as u16).collect();
         for (at, (_, n)) in g.nodes.iter().enumerate() {
             let at = at as u16;
-            let mut volatile = s.scan(&n.eligibility, LeafTarget::Node(at), names);
+            let mut volatile = s.scan(g, &n.eligibility, LeafTarget::Node(at), names);
             for role_id in &n.roles {
                 if let Some(r) = g.roles.get(role_id) {
-                    if !r.replacement_allowed && r.required_fact.is_none() && matches!(r.mode, RoleMode::Fixed(_) | RoleMode::Context(_)) {
+                    if one_entity(r) && r.required_fact.is_none() {
                         s.pinned.push((names.intern(role_id), at));
                     } else {
                         volatile = true;
@@ -169,14 +186,14 @@ impl Subs {
                 }
             }
             if let Some(invalidation) = &n.invalidation {
-                s.scan(&invalidation.when, LeafTarget::StateOnly, names);
+                s.scan(g, &invalidation.when, LeafTarget::StateOnly, names);
             }
             // A deadline that counts from an event reads the tick the event was last committed at.
             if let Some(event_type) = &n.timeout_after_event {
                 s.leaf(names.intern(event_type), EventLeaf { scope: LeafScope::Global, keeps_record: false, consume_filter: None, target: LeafTarget::StateOnly });
             }
             for o in &n.outcomes {
-                s.scan(&o.when, LeafTarget::StateOnly, names);
+                s.scan(g, &o.when, LeafTarget::StateOnly, names);
             }
             if volatile {
                 volatile_nodes.push(at);
@@ -195,7 +212,7 @@ impl Subs {
         for c in &g.constraints {
             if c.evaluation_phase == ConstraintPhase::Completion {
                 s.boundary(c.expires_at_tick, LeafTarget::Completion);
-                s.completion_volatile |= s.scan(&c.condition, LeafTarget::Completion, names);
+                s.completion_volatile |= s.scan(g, &c.condition, LeafTarget::Completion, names);
             }
             let on_target = |s: &mut Subs, names: &mut Names, volatile_nodes: &mut Vec<u16>| match &c.target_node {
                 Some(target) => {
@@ -203,13 +220,13 @@ impl Subs {
                     let target_row = row(names, target);
                     let leaf_target = target_row.map_or(LeafTarget::StateOnly, LeafTarget::Node);
                     s.boundary(c.expires_at_tick, leaf_target);
-                    if s.scan(&c.condition, leaf_target, names) {
+                    if s.scan(g, &c.condition, leaf_target, names) {
                         volatile_nodes.extend(target_row);
                     }
                 }
                 None => {
                     s.boundary(c.expires_at_tick, LeafTarget::AllNodes);
-                    if s.scan(&c.condition, LeafTarget::AllNodes, names) {
+                    if s.scan(g, &c.condition, LeafTarget::AllNodes, names) {
                         volatile_nodes.extend(all_rows.iter().copied());
                     }
                 }
@@ -219,7 +236,7 @@ impl Subs {
                 ConstraintScope::Arc => {
                     let targets: Vec<u16> = g.nodes.values().enumerate().filter(|(_, n)| c.target_arc.as_deref().map_or(true, |a| n.arc_id == a)).map(|(at, _)| at as u16).collect();
                     s.boundary(c.expires_at_tick, LeafTarget::AllNodes);
-                    if s.scan(&c.condition, LeafTarget::AllNodes, names) {
+                    if s.scan(g, &c.condition, LeafTarget::AllNodes, names) {
                         volatile_nodes.extend(targets);
                     }
                 }
@@ -228,7 +245,7 @@ impl Subs {
         // A group that counts the outcomes of every instance of the graph, or has an evaluation deadline, is read in
         // every round.
         let shared_groups = g.outcome_groups.iter().any(|grp| grp.resolution_scope == ResolutionScope::Graph || grp.deadline_ticks.is_some());
-        s.completion_volatile |= s.scan(&g.completion_condition, LeafTarget::Completion, names) || shared_groups;
+        s.completion_volatile |= s.scan(g, &g.completion_condition, LeafTarget::Completion, names) || shared_groups;
         s.boundaries.sort_unstable();
         s.boundaries.dedup();
         for targets in s.windows.values_mut() {
@@ -238,6 +255,9 @@ impl Subs {
         volatile_nodes.sort_unstable();
         volatile_nodes.dedup();
         s.pinned.retain(|(_, at)| volatile_nodes.binary_search(at).is_err());
+        s.relations.retain(|r| !matches!(r.3, LeafTarget::Node(at) if volatile_nodes.binary_search(&at).is_ok()));
+        s.relations.sort_unstable();
+        s.relations.dedup();
         s.volatile_nodes = volatile_nodes;
         s.finish();
         s

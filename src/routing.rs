@@ -340,6 +340,9 @@ pub(crate) struct EventIndex {
     entity_cursor: Option<nexus::HookCursor>,
     /// Subject hook -> (instance row, node row) for roles with one possible entity.
     pinned: KeyMap<u64, Vec<(u32, u16)>>,
+    relation_cursor: Option<nexus::HookCursor>,
+    /// Relationship value -> what a condition on it decides, and in which instance.
+    relations: KeyMap<nexus::RelationKey, Vec<(u32, LeafTarget)>>,
     volatile_instances: Vec<u32>,
     volatile_completions: Vec<u32>,
     /// Instance -> why each of its nodes was not selected when the scheduler last evaluated it. A node that was
@@ -473,7 +476,30 @@ impl Due {
     }
 }
 
+/// Marks what `target` names in the instance at `at` as stale.
+fn mark(dirty_all: &mut RowSet, dirty_nodes: &mut KeyMap<u32, Vec<u16>>, completion_dirty: &mut RowSet, at: u32, target: LeafTarget) {
+    match target {
+        LeafTarget::Node(node) => {
+            if !dirty_all.contains(at) {
+                insert_sorted(dirty_nodes.entry(at).or_default(), node);
+            }
+        }
+        LeafTarget::AllNodes => dirty_all.insert(at),
+        LeafTarget::Completion => completion_dirty.insert(at),
+        LeafTarget::StateOnly => {}
+    }
+}
+
 impl EventIndex {
+    /// The relationship values the instance's conditions read, and what each decides. A context that names nobody
+    /// for a role leaves the condition unknown for good.
+    fn relation_keys<'a>(graph: &'a CGraph, inst: &'a InstanceRow) -> impl Iterator<Item = (nexus::RelationKey, LeafTarget)> + 'a {
+        graph.subs.relations.iter().filter_map(|&(source, target, dimension, decides)| match (role_reach(graph, inst, source), role_reach(graph, inst, target)) {
+            (RoleReach::Pinned(Some(from)), RoleReach::Pinned(Some(to))) => Some((nexus::RelationKey { dimension, from, to }, decides)),
+            _ => None,
+        })
+    }
+
     /// The index keys an instance is reached by: `(event type, None)` for every event of the type,
     /// `(event type, Some(entity))` for the events of the type about the entity.
     fn keys(graph: &CGraph, inst: &InstanceRow) -> Vec<(Label, Option<Label>)> {
@@ -520,6 +546,9 @@ impl EventIndex {
                 insert_sorted(self.pinned.entry(nexus::HookKey::subject(id).raw()).or_default(), (at, node));
             }
         }
+        for (key, target) in Self::relation_keys(graph, inst) {
+            insert_sorted(self.relations.entry(key).or_default(), (at, target));
+        }
         if graph.subs.has_volatile_node() {
             insert_sorted(&mut self.volatile_instances, at);
         }
@@ -540,6 +569,12 @@ impl EventIndex {
                         remove_sorted(rows, (at, node));
                         if rows.is_empty() { self.pinned.remove(&key); }
                     }
+                }
+            }
+            for (key, target) in Self::relation_keys(graph, inst) {
+                if let Some(rows) = self.relations.get_mut(&key) {
+                    remove_sorted(rows, (at, target));
+                    if rows.is_empty() { self.relations.remove(&key); }
                 }
             }
             for (event_type, entity) in Self::keys(graph, inst) {
@@ -662,16 +697,7 @@ impl EventIndex {
             }
             let (row, names) = instances.row_and_names(at);
             due.windows(at, row, graph, ev.event_type, Some(ev.text.tick));
-            deliver(row, graph, ev, names, |target| match target {
-                LeafTarget::Node(node) => {
-                    if !dirty_all.contains(at) {
-                        insert_sorted(dirty_nodes.entry(at).or_default(), node);
-                    }
-                }
-                LeafTarget::AllNodes => dirty_all.insert(at),
-                LeafTarget::Completion => completion_dirty.insert(at),
-                LeafTarget::StateOnly => {}
-            });
+            deliver(row, graph, ev, names, |target| mark(dirty_all, dirty_nodes, completion_dirty, at, target));
         };
 
         if !indexed {
@@ -768,6 +794,25 @@ impl EventIndex {
         }
     }
 
+    /// As [`Self::poll_entities`], for the relationship values conditions read.
+    fn poll_relations(&mut self, world: &dyn WorldView, names: &Names) {
+        if self.relations.is_empty() { return; }
+        let hooks = world.relation_hooks(self.relation_cursor, names.labels());
+        self.relation_cursor = hooks.as_ref().map(|h| h.through);
+        let EventIndex { relations, dirty_all, dirty_nodes, completion_dirty, .. } = self;
+        let mut wake = |rows: &Vec<(u32, LeafTarget)>| {
+            for &(at, target) in rows {
+                mark(dirty_all, dirty_nodes, completion_dirty, at, target);
+            }
+        };
+        match hooks.and_then(|h| h.changed) {
+            None => relations.values().for_each(wake),
+            Some(changed) => for key in changed {
+                if let Some(rows) = relations.get(&key) { wake(rows); }
+            },
+        }
+    }
+
     /// What the next round evaluates, in the order of the instances' ids, and takes it off the stale record: with
     /// the index, the stale candidates and the volatile nodes of the running instances; without, every node of every
     /// running instance. An instance that is not running keeps its marks until it is: a suspension and a resumption
@@ -788,18 +833,10 @@ impl EventIndex {
         let now = world.tick();
         while self.due.0.first().is_some_and(|entry| entry.0 <= now) {
             let (_, at, target, _) = self.due.0.pop_first().unwrap();
-            match target {
-                LeafTarget::Node(node) => {
-                    if !self.dirty_all.contains(at) {
-                        insert_sorted(self.dirty_nodes.entry(at).or_default(), node);
-                    }
-                }
-                LeafTarget::AllNodes => self.dirty_all.insert(at),
-                LeafTarget::Completion => self.completion_dirty.insert(at),
-                LeafTarget::StateOnly => {}
-            }
+            mark(&mut self.dirty_all, &mut self.dirty_nodes, &mut self.completion_dirty, at, target);
         }
         self.poll_entities(world, &instances.names);
+        self.poll_relations(world, &instances.names);
         let mut rows: Vec<u32> = self.dirty_all.rows.iter().chain(self.dirty_nodes.keys()).chain(self.volatile_instances.iter()).copied().collect();
         rows.sort_unstable();
         rows.dedup();

@@ -102,6 +102,10 @@ impl WorldView for ProviderView<'_> {
         self.provider.entity_hooks(after, self.frontier.as_ref(), &self.observer, labels)
     }
 
+    fn relation_hooks(&self, after: Option<nexus::HookCursor>, labels: &nexus::Labels) -> Option<nexus::RelationHooks> {
+        self.provider.relation_hooks(after, self.frontier.as_ref(), &self.observer, labels)
+    }
+
     fn world_id(&self) -> &str {
         &self.id
     }

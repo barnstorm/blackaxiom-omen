@@ -637,3 +637,155 @@ fn a_suspended_instance_s_requests_follow_their_suspension_policy() {
     assert_eq!(status_of(&restored, "t:do_cancel"), omen::RequestStatus::CancelRequested);
     restored.check_invariants().unwrap();
 }
+
+// ------------------------------------------------------------------------------------------------- relationships
+
+/// A role with the one entity the instance's context names under its own id.
+fn party(id: &str) -> RoleDef {
+    let mut r = RoleDef::dynamic(id, "person");
+    r.mode = RoleMode::Context(id.into());
+    r.replacement_allowed = false;
+    r
+}
+
+fn trusts(source: &str, target: &str, min_value: i64) -> CondExpr {
+    CondExpr::RelationshipAtLeast { source_role: source.into(), target_role: target.into(), dimension: "example:trust".into(), min_value }
+}
+
+/// Two people: a favor when the giver trusts the receiver enough, forbidden while the receiver's grudge holds.
+fn favor() -> GraphDef {
+    let mut n = node("example:favor", NodeKind::Observe, trusts("example:giver", "example:receiver", 60));
+    n.roles = vec!["example:giver".into(), "example:receiver".into()];
+    let mut g = graph("example:favor", vec![n]);
+    g.add_role(party("example:giver"));
+    g.add_role(party("example:receiver"));
+    let grudge = CondExpr::RelationshipAtLeast { source_role: "example:receiver".into(), target_role: "example:giver".into(), dimension: "example:grudge".into(), min_value: 1 };
+    g.add_constraint(ConstraintDef { id: "example:grudge".into(), target_node: None, condition: grudge, hard: true, soft_penalty: 0, reason_code: "GRUDGE".into(), ..ConstraintDef::default() });
+    g
+}
+
+impl Pair {
+    fn start_between(&mut self, giver: &str, receiver: &str) -> String {
+        let command = self.next_command();
+        let context = BTreeMap::from([("example:giver".into(), Value::from(giver)), ("example:receiver".into(), Value::from(receiver))]);
+        let ids: Vec<String> = self.doms.iter_mut().map(|d| d.instantiate_graph("example:favor", context.clone(), &command).unwrap()).collect();
+        assert_eq!(ids[INDEXED], ids[FULL]);
+        ids[FULL].clone()
+    }
+}
+
+#[test]
+fn a_relationship_wakes_only_the_stories_that_read_that_pair_that_way_round() {
+    let mut p = Pair::new(vec![favor()]);
+    for i in 0..20 {
+        p.world.add_entity(&format!("person:{i}"), "person", true);
+    }
+    // Everyone gives to person:a, so one end is shared by every story; and one story runs the other way round.
+    let stories: Vec<String> = (0..20).map(|i| p.start_between(&format!("person:{i}"), "person:a")).collect();
+    let back = p.start_between("person:a", "person:3");
+    assert!(p.tick().is_empty());
+    assert!(p.tick().is_empty());
+    assert_eq!(p.indexed_evaluations(), 0, "nothing changed, nothing is read");
+
+    p.world.set_relationship("person:3", "person:a", "example:liking", 100);
+    assert!(p.tick().is_empty());
+    assert_eq!(p.indexed_evaluations(), 0, "another dimension of the pair");
+    p.world.set_relationship("person:3", "person:a", "example:trust", 59);
+    assert!(p.tick().is_empty());
+    assert_eq!(p.indexed_evaluations(), 1, "the one story about the pair that way round, and the value falls short");
+    p.world.set_relationship("person:3", "person:a", "example:trust", 60);
+    p.world.set_relationship("person:a", "person:3", "example:grudge", 1);
+    assert!(p.tick().is_empty(), "the grudge, held the other way round, forbids it");
+    p.world.set_relationship("person:a", "person:3", "example:grudge", 0);
+    let select = |instance: &String| vec![(instance.clone(), "example:favor".to_string())];
+    assert_eq!(p.tick_under(64), select(&stories[3]), "lifting the grudge is the only thing that changed");
+    p.world.set_relationship("person:a", "person:3", "example:trust", 90);
+    assert_eq!(p.tick_under(64), select(&back));
+
+    // A party who is away when the value changes: the story is told of it when they are back.
+    p.world.set_available("person:7", false);
+    p.world.set_relationship("person:7", "person:a", "example:trust", 80);
+    assert!(p.tick().is_empty());
+    p.world.set_available("person:7", true);
+    assert_eq!(p.tick_under(64), select(&stories[7]));
+}
+
+#[test]
+fn a_relationship_is_never_missed_when_the_world_cannot_account_for_every_write() {
+    let mut p = Pair::new(vec![favor()]);
+    for i in 0..4 {
+        p.world.add_entity(&format!("person:{i}"), "person", true);
+    }
+    let stories: Vec<String> = (0..4).map(|i| p.start_between(&format!("person:{i}"), "person:a")).collect();
+    let select = |instance: &String| vec![(instance.clone(), "example:favor".to_string())];
+    assert!(p.tick().is_empty());
+    // More writes than the world remembers, the one that matters first.
+    p.world.set_relationship("person:0", "person:a", "example:trust", 60);
+    for n in 0..1000 {
+        p.world.set_relationship("person:b", "person:a", "example:trust", n);
+    }
+    assert_eq!(p.tick_under(64), select(&stories[0]));
+    // A write around the world's own doors.
+    p.world.relationships.insert(("person:1".into(), "person:a".into(), "example:trust".into()), 60);
+    assert_eq!(p.tick_under(64), select(&stories[1]));
+    // A narrative restored from its checkpoint holds no place in the world's history.
+    p.world.set_relationship("person:2", "person:a", "example:trust", 60);
+    for d in &mut p.doms {
+        let saved = d.export_checkpoint();
+        d.restore_checkpoint(&saved).unwrap();
+    }
+    assert_eq!(p.tick_under(64), select(&stories[2]));
+    // Another world in place of the first: the same writes, in a history the narrative has not followed.
+    let mut other = ReferenceNarrativeWorld::new("world:cases");
+    other.tick = p.world.tick;
+    for (id, e) in p.world.entities.iter() {
+        other.add_entity(id, &e.etype, e.available);
+    }
+    for ((from, to, dimension), value) in p.world.relationships.iter() {
+        other.set_relationship(from, to, dimension, *value);
+    }
+    other.set_relationship("person:3", "person:a", "example:trust", 60);
+    p.world = other;
+    assert_eq!(p.tick_under(64), select(&stories[3]));
+}
+
+#[test]
+fn indexed_relationships_follow_the_full_scan_through_random_changes() {
+    for seed in 1..=8u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut roll = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut g = favor();
+        let favor = g.nodes.get_mut("example:favor").unwrap();
+        favor.repeat.max_count = 1000;
+        favor.repeat.cooldown_ticks = 2;
+        let mut p = Pair::new(vec![g]);
+        let who = |n: u64| format!("person:{n}");
+        for n in 0..6 {
+            p.world.add_entity(&who(n), "person", true);
+        }
+        for _ in 0..12 {
+            let (a, b) = (roll(6), roll(6));
+            p.start_between(&who(a), &who(b));
+        }
+        let mut selected = 0;
+        for _ in 0..80 {
+            for _ in 0..roll(4) {
+                let (a, b, v) = (who(roll(6)), who(roll(6)), roll(100) as i64);
+                match roll(6) {
+                    0 => p.world.set_available(&a, v < 70),
+                    1 => p.world.set_relationship(&a, &b, "example:grudge", v % 2),
+                    2 => drop(p.world.relationships.remove(&(a, b, "example:trust".to_string()))),
+                    _ => p.world.set_relationship(&a, &b, "example:trust", v),
+                }
+            }
+            // Holds the index to the full scan: the same result, journal and state hash each tick.
+            selected += p.tick().len();
+        }
+        assert!(selected > 5, "seed {seed}: the walk selects something to compare, {selected}");
+    }
+}
