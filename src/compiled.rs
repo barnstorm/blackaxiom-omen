@@ -366,6 +366,12 @@ pub(crate) struct CNode {
     /// The node's roles, in the order it declares them.
     pub roles: Vec<Label>,
     pub eligibility: Program,
+    /// Outcome programs and static dependency lists in declaration order.
+    pub outcomes: Vec<Program>,
+    pub outcome_world: bool,
+    pub outcome_constraints: Vec<u16>,
+    pub effects: Vec<u16>,
+    pub opens: Vec<Label>,
     pub repeat_scope: CRepeatScope,
     pub max_count: u32,
     pub cooldown_ticks: Tick,
@@ -402,6 +408,8 @@ pub(crate) struct CGraph {
     pub edges: Vec<CEdge>,
     pub constraints: Vec<CConstraint>,
     pub completion: Program,
+    pub triggers: KeyMap<Label, (usize, Option<Program>)>,
+    pub by_gate: KeyMap<Label, Vec<Label>>,
     /// The hard completion-phase constraints on the whole graph, as positions in its constraints.
     pub completion_constraints: Vec<u16>,
     /// The graph declares outcome groups (spec 7.1): its completion counts outcomes as well.
@@ -516,6 +524,13 @@ impl CGraph {
                     arc,
                     roles: n.roles.iter().map(|r| names.intern(r)).collect(),
                     eligibility: Program::compile(&n.eligibility, names),
+                    outcomes: n.outcomes.iter().map(|o| Program::compile(&o.when, names)).collect(),
+                    outcome_world: n.outcomes.iter().any(|o| crate::logic::reads_world(&o.when)),
+                    outcome_constraints: constraints.iter().enumerate()
+                        .filter(|(_, c)| c.phase == ConstraintPhase::Outcome && c.hard && c.applies_to(Some(node), Some(arc)))
+                        .map(|(at, _)| at as u16).collect(),
+                    effects: edges_where(&|e| e.source == node && e.kind.is_effect()),
+                    opens: g.obligations.values().filter(|o| o.open_on == n.id).map(|o| names.intern(&o.id)).collect(),
                     repeat_scope: match &n.repeat.scope {
                         RepeatScope::Instance => CRepeatScope::Instance,
                         RepeatScope::Binding { roles } => CRepeatScope::Binding(roles.iter().map(|r| names.intern(r)).collect()),
@@ -543,6 +558,14 @@ impl CGraph {
                 }
             })
             .collect();
+        let mut by_gate: KeyMap<Label, Vec<Label>> = Default::default();
+        for n in g.nodes.values() {
+            if let CondExpr::GateActive { gate_id } = &n.eligibility {
+                by_gate.entry(names.intern(gate_id)).or_default().push(names.intern(&n.id));
+            }
+        }
+        let triggers = g.activation_triggers.iter().enumerate()
+            .map(|(i,t)| (names.intern(&t.id), (i, t.condition.as_ref().map(|c| Program::compile(c, names))))).collect();
         let subs = Subs::from_graph(g, &node_rows, names);
         let completion_constraints = constraints.iter().enumerate().filter(|(_, c)| c.phase == ConstraintPhase::Completion && c.hard && c.applies_to(None, None)).map(|(at, _)| at as u16).collect();
         let resolutions: LabelMap<Vec<CResolution>> = g
@@ -564,6 +587,8 @@ impl CGraph {
             constraints,
             completion: Program::compile(&g.completion_condition, names),
             completion_constraints,
+            triggers,
+            by_gate,
             has_groups: !g.outcome_groups.is_empty(),
             resolutions,
             escalations,

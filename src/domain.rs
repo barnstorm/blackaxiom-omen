@@ -2149,7 +2149,7 @@ impl OmenDomain {
         // Spec 28: "Define configurable limits for ... concurrent instances ... Return a diagnostic and a continuation
         // token when a runtime limit is reached."
         if self.cfg.limits.max_concurrent_instances > 0 {
-            let live = self.instances.values().filter(|i| !i.status.is_terminal()).count();
+            let live = self.instances.counts().0;
             if live >= self.cfg.limits.max_concurrent_instances {
                 return Err(NexusError::new(
                     ErrorCode::WorkLimitReached,
@@ -2158,9 +2158,10 @@ impl OmenDomain {
             }
         }
         let inst_id = self.alloc_id("instance");
-        let inst = GraphInstance::new(&inst_id, graph_id, context);
+        let table = &mut self.instances;
+        let inst = crate::table::InstanceRow::new(table.names.intern(&inst_id), table.names.intern(graph_id), &context, &mut table.names, &table.compiled);
         let vis = self.content.graphs.get(graph_id).map(Self::graph_event_visibility).unwrap_or_else(|| PUBLIC_POLICY.into());
-        self.instances.insert(inst_id.clone(), inst);
+        self.instances.put(inst_id.clone(), inst);
         self.index_instance(&inst_id);
         self.revision += 1;
         self.emit_event(JournalEventType::GraphInstantiated, &inst_id, None, None, Value::map([("graph_id", graph_id.into())]), vec![], &vis);
@@ -3359,42 +3360,31 @@ impl OmenDomain {
         if self.instances[inst_id].occurrences[occ_id].status == OccurrenceStatus::Suspended {
             return Ok(());
         }
-        let node = self.content.graphs[&graph_id].nodes[&node_id].clone();
-        // Spec 16.1 step 7: Evaluate outcome conditions against the specified result and current frontier.
-        // If no WorldView was supplied with the input and an outcome reads world state, or a Substitute failure
-        // policy may need live world candidates, defer resolution to process_epoch step 4 where the real world
-        // frontier is available.
-        let needs_world_for_sub = matches!(node.failure_policy, FailurePolicy::Substitute { .. }) && req_status != "completed";
-        if world.is_none() && (node.outcomes.iter().any(|o| crate::logic::reads_world(&o.when)) || needs_world_for_sub) {
-            return Ok(());
+        let content = self.content.clone();
+        let node = &content.graphs[&graph_id].nodes[&node_id];
+        // A result may arrive between epochs. Keep it pending when a decision
+        // needs an answer from the next pinned world frontier.
+        if world.is_none() {
+            let (graph, node_row, _) = self.outcome_rows(inst_id, occ_id);
+            if graph.nodes[node_row].outcome_world || (matches!(node.failure_policy, FailurePolicy::Substitute { .. }) && req_status != "completed") {
+                return Ok(());
+            }
         }
-        let mut fallback_world = crate::provider::ReferenceNarrativeWorld::new(&self.cfg.world_id);
-        fallback_world.tick = self.tick;
-        let eval_world: &dyn WorldView = world.unwrap_or(&fallback_world);
-        let outcome_constraint = {
-            let inst_ref = &self.instances[inst_id];
-            let graph = &self.content.graphs[&inst_ref.graph_id];
-            graph.constraints.iter().find(|c| {
-                c.evaluation_phase == crate::schema::ConstraintPhase::Outcome
-                    && c.hard
-                    && c.is_active_at(self.tick)
-                    && c.applies_to(Some(node_id.as_str()), Some(node.arc_id.as_str()))
-                    && evaluate_cond(&c.condition, eval_world, inst_ref, &bindings, Some(req_status)).value == TriBool::True
-            }).cloned()
+        let fallback_world;
+        let eval_world = match world {
+            Some(w) => w,
+            None => {
+                fallback_world = {
+                    let mut w = crate::provider::ReferenceNarrativeWorld::new(&self.cfg.world_id);
+                    w.tick = self.tick;
+                    w
+                };
+                &fallback_world
+            }
         };
-        if let Some(c) = outcome_constraint {
-            let occ = self.instances.get_mut(inst_id).unwrap().occurrences.get_mut(occ_id).unwrap();
-            occ.transition(OccurrenceStatus::Suspended)?;
-            occ.suspension_tokens.insert(c.reason_code.clone());
+        let Some((_, mut matched)) = self.match_outcomes(inst_id, occ_id, eval_world, Some(req_status), node)? else {
             return Ok(());
-        }
-        // Match outcomes against request_status and frontier (AT-19: detect ambiguous matching outcomes without declared order)
-        let inst_ref = &self.instances[inst_id];
-        let mut matched: Vec<&crate::schema::OutcomeDef> = node
-            .outcomes
-            .iter()
-            .filter(|o| evaluate_cond(&o.when, eval_world, inst_ref, &bindings, Some(req_status)).value == TriBool::True)
-            .collect();
+        };
         if matched.len() > 1 {
             if matched.iter().all(|o| o.order.is_some()) {
                 matched.sort_by_key(|o| o.order.unwrap());
@@ -3719,21 +3709,30 @@ impl OmenDomain {
             let occ = &inst.occurrences[occ_id];
             (inst.graph_id.clone(), occ.node_id.clone(), occ.outcome_id.clone())
         };
-        let edges: Vec<EdgeDef> = self.content.graphs[&graph_id]
-            .edges
-            .iter()
-            .filter(|e| e.kind.is_effect() && e.source_node == node_id && e.source_outcome.as_ref().map_or(true, |so| outcome.as_ref() == Some(so)))
-            .cloned()
-            .collect();
-        for e in edges {
-            // The instances the edge acts in (spec 10 "instance scope"; AT-42): this one, or for a declared shared
-            // scope every instance of the graph that has not ended (the source's own, whatever its state).
-            let targets: Vec<String> = match e.instance_scope {
+        let compiled = self.instances.compiled.clone();
+        let content = self.content.clone();
+        let graph_row = self.instances.graph_row_of(self.instances.row_of_text(iid).unwrap());
+        let graph = compiled.graph(graph_row).unwrap();
+        let source = graph.node(self.instances.names.find(&node_id).unwrap()).unwrap();
+        let outcome = outcome.as_deref().and_then(|id| self.instances.names.find(id));
+        for &edge in &source.effects {
+            let required = graph.edges[edge as usize].source_outcome;
+            if required != Label::NONE && Some(required) != outcome { continue; }
+            let e = &content.graphs[&graph_id].edges[edge as usize];
+            let targets = match e.instance_scope {
                 EdgeScope::Instance => vec![iid.to_string()],
-                EdgeScope::Graph => self.instances.iter().filter(|(t, i)| i.graph_id == graph_id && (t.as_str() == iid || !i.status.is_terminal())).map(|(t, _)| t.clone()).collect(),
+                EdgeScope::Graph => {
+                    self.instances.sync();
+                    let names = &self.instances.names;
+                    let mut ids: Vec<_> = self.instances.view().of_graph(graph_row)
+                        .filter(|r| !r.status.is_terminal() || names.name(r.id) == iid)
+                        .map(|r| names.text(r.id)).collect();
+                    ids.sort_unstable();
+                    ids
+                }
             };
             for tid in targets {
-                self.apply_effect_edge(iid, occ_id, &tid, &node_id, &e, cause)?;
+                self.apply_effect_edge(iid, occ_id, &tid, &node_id, e, cause)?;
             }
         }
         Ok(())
@@ -4961,13 +4960,11 @@ impl OmenDomain {
                 self.compact_traces();
 
                 // Open any obligations configured with `open_on == nid`
-                let obs_to_open: Vec<crate::schema::ObligationDef> = self.content.graphs[&graph_id]
-                    .obligations
-                    .values()
-                    .filter(|o| o.open_on == nid)
-                    .cloned()
-                    .collect();
-                for odef in obs_to_open {
+                let content = self.content.clone();
+                let definition = &content.graphs[&graph_id];
+                let graph = compiled.graph(self.instances.graph_row_of(c_at)).unwrap();
+                for &key in &graph.nodes[c_node as usize].opens {
+                    let odef = &definition.obligations[self.instances.names.name(key)];
                     let ob_id = self.alloc_id("obligation");
                     let ob = ObligationRecord {
                         obligation_id: ob_id.clone(),
@@ -5064,62 +5061,35 @@ impl OmenDomain {
         // With the index, of the instances something happened to and of those whose completion the world or the
         // clock decides; without, of every running instance.
         self.instances.sync();
-        let completions: Vec<String> = self.event_index.take_completions(&self.instances, indexed).into_iter().map(|at| self.instances.id_text(at).to_string()).collect();
-        for iid in completions {
-            // A graph with no outcome groups resolves on its completion condition, its completion constraints and
-            // its required obligations alone: read on the row, and nothing more is done unless it resolves.
+        for at in self.event_index.take_completions(&self.instances, indexed) {
             self.instances.sync();
-            if let Some(at) = self.instances.row_of_text(&iid) {
-                let inst = self.instances.row(at);
-                if let Some(graph) = compiled.graph(inst.graph_row).filter(|g| !g.has_groups) {
-                    let none = Bound::new();
-                    let cx = EvalCx { world, names: &self.instances.names, inst, bindings: &none, request_status: None };
-                    let blocked = graph.completion_constraints.iter().map(|c| &graph.constraints[*c as usize]).any(|c| c.is_active_at(self.tick) && cx.run(&c.condition).0 == TriBool::True);
-                    let resolves = !blocked
-                        && inst.status == InstanceStatus::Running
-                        && !inst.obligations.iter().any(|o| o.closure_required && !o.status.is_terminal())
-                        && !inst.occurrences.is_empty()
-                        && cx.run(&graph.completion).0 == TriBool::True;
-                    if !resolves {
-                        if cfg!(debug_assertions) {
-                            self.check_unresolved(&iid, world);
-                        }
-                        continue;
-                    }
-                }
+            let Some(graph) = compiled.graph(self.instances.row(at).graph_row) else { continue };
+            // Milestone fallbacks can write gates, terminal outcomes and obligations.
+            // Evaluate completion once, after those writes, on the resulting row.
+            if graph.has_groups {
+                let iid = self.instances.id_text(at).to_string();
+                self.evaluate_milestones(&iid, world)?;
+                self.instances.sync();
             }
-            // Spec 13: a required outcome group nothing can resolve any more is recorded as `MILESTONE_BLOCKED`.
-            self.evaluate_milestones(&iid, world)?;
-            if self.instances[&iid].status != InstanceStatus::Running {
+            let inst = self.instances.row(at);
+            if inst.status != InstanceStatus::Running { continue; }
+            let none = Bound::new();
+            let cx = EvalCx { world, names: &self.instances.names, inst, bindings: &none, request_status: None };
+            let blocked = graph.completion_constraints.iter().map(|c| &graph.constraints[*c as usize]).any(|c| c.is_active_at(self.tick) && cx.run(&c.condition).0 == TriBool::True);
+            if blocked || inst.obligations.iter().any(|o| o.closure_required && !o.status.is_terminal())
+                || inst.occurrences.is_empty() || cx.run(&graph.completion).0 != TriBool::True {
+                if cfg!(debug_assertions) && !graph.has_groups { self.check_unresolved(self.instances.id_text(at), world); }
                 continue;
             }
-            let completion_blocked = {
-                let inst = &self.instances[&iid];
-                let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
-                graph.constraints.iter().any(|c| {
-                    c.evaluation_phase == crate::schema::ConstraintPhase::Completion
-                        && c.hard
-                        && c.is_active_at(self.tick)
-                        && c.applies_to(None, None)
-                        && evaluate_cond(&c.condition, world, inst, &BTreeMap::new(), None).value == TriBool::True
-                })
-            };
-            if completion_blocked {
-                continue;
-            }
-            let resolves = {
-                let inst = &self.instances[&iid];
-                let Some(graph) = self.content.graphs.get(&inst.graph_id) else { continue };
-                let has_open_required = inst.obligations.values().any(|o| o.closure_required && !o.status.is_terminal());
-                !has_open_required
-                    && !inst.occurrences.is_empty()
-                    && evaluate_cond(&graph.completion_condition, world, inst, &BTreeMap::new(), None).value == TriBool::True
-                    // The required outcome groups (spec 7.1): each has the outcomes its scope counts within its bounds.
-                    && graph.outcome_groups.iter().all(|grp| self.group_satisfied(graph, inst, grp))
+            let iid = self.instances.id_text(at).to_string();
+            let resolves = !graph.has_groups || {
+                let record = &self.instances[&iid];
+                let def = &self.content.graphs[&record.graph_id];
+                def.outcome_groups.iter().all(|grp| self.group_satisfied(def, record, grp))
             };
             if resolves {
-                let graph_id = self.instances[&iid].graph_id.clone();
-                self.instances.get_mut(&iid).unwrap().status = InstanceStatus::Resolved;
+                let graph_id = self.instances.names.text(inst.graph);
+                self.instances.set_status(at, InstanceStatus::Resolved);
                 self.revision += 1;
                 self.drop_from_index(&iid);
                 // The story no longer needs them: give the world's holds back.
@@ -5257,23 +5227,10 @@ impl OmenDomain {
                     // Apply the authored fallback immediately at the boundary. It is a node with an eligibility gate,
                     // not a second name for the missing milestone. Resolve matching lit-true outcomes now so the
                     // completion pass can observe the same frontier as an uninterrupted run.
-                    let (_graph_id, fallback_nodes) = {
-                        let inst = &self.instances[iid];
-                        let graph_id = inst.graph_id.clone();
-                        let nodes = self.content.graphs.get(&graph_id).map(|g| g.nodes.values()
-                            .filter(|n| n.eligibility == crate::logic::CondExpr::GateActive { gate_id: gate_id.clone() })
-                            .cloned()
-                            .collect::<Vec<NodeDef>>()).unwrap_or_default();
-                        (graph_id, nodes)
-                    };
-                    for node in fallback_nodes {
-                        let inst = &self.instances[iid];
-                        if inst.occurrences.values().any(|o| o.node_id == node.id) {
-                            continue;
-                        }
-                        let outcome = node.outcomes.iter().find(|o| {
-                            evaluate_cond(&o.when, world, inst, &BTreeMap::new(), None).value == TriBool::True
-                        }).cloned();
+                    let content = self.content.clone();
+                    let definition = &content.graphs[&self.instances[iid].graph_id];
+                    for node in self.gate_nodes(iid, gate_id, definition) {
+                        let outcome = self.fallback_outcome(iid, node, world);
                         if let Some(outcome) = outcome {
                             let occ_id = self.alloc_id("occurrence");
                             let repeat_key = node.id.clone();
@@ -5520,6 +5477,24 @@ impl OmenDomain {
         self.event_index.leave_eligible(&self.instances, at, node, reason);
     }
 
+    fn gate_nodes<'a>(&self, iid: &str, gate: &str, definition: &'a GraphDef) -> Vec<&'a NodeDef> {
+        let Some(key) = self.instances.names.find(gate) else { return Vec::new() };
+        let at = self.instances.row_of_text(iid).unwrap();
+        let graph = self.instances.compiled.graph(self.instances.graph_row_of(at)).unwrap();
+        graph.by_gate.get(&key).into_iter().flatten().map(|node| &definition.nodes[self.instances.names.name(*node)]).collect()
+    }
+
+    fn fallback_outcome<'a>(&mut self, iid: &str, node: &'a NodeDef, world: &dyn WorldView) -> Option<&'a crate::schema::OutcomeDef> {
+        self.instances.sync();
+        let names = &self.instances.names;
+        let inst = self.instances.row(self.instances.row_of_text(iid)?);
+        let compiled = self.instances.compiled.graph(inst.graph_row)?.node(names.find(&node.id)?)?;
+        if inst.occurrences.iter().any(|o| o.node == compiled.label) { return None; }
+        let none = Bound::new();
+        let cx = EvalCx { world, names, inst, bindings: &none, request_status: None };
+        compiled.outcomes.iter().position(|p| cx.run(p).0 == TriBool::True).map(|at| &node.outcomes[at])
+    }
+
     /// Two or more hard candidate constraints hold for a node at once (spec 14): the conflict is recorded, once for
     /// the node, and the graph's declared fallback is taken. `held` is the constraints, each with its reason code.
     fn constraint_conflict(&mut self, iid: &str, nid: &str, held: &[(String, String)], world: &dyn WorldView) {
@@ -5545,13 +5520,8 @@ impl OmenDomain {
         }
         let crate::schema::MilestoneFallback::SetGate { gate_id } = &graph.constraint_fallback else { return };
         self.instances.get_mut(iid).unwrap().active_gates.insert(gate_id.clone());
-        let fallback_nodes = graph.nodes.values().filter(|n| n.eligibility == crate::logic::CondExpr::GateActive { gate_id: gate_id.clone() }).cloned().collect::<Vec<NodeDef>>();
-        for fallback in fallback_nodes {
-            let inst = &self.instances[iid];
-            if inst.occurrences.values().any(|o| o.node_id == fallback.id) {
-                continue;
-            }
-            let outcome = fallback.outcomes.iter().find(|o| evaluate_cond(&o.when, world, inst, &BTreeMap::new(), None).value == TriBool::True).cloned();
+        for fallback in self.gate_nodes(iid, gate_id, graph) {
+            let outcome = self.fallback_outcome(iid, fallback, world);
             let Some(outcome) = outcome else { continue };
             let occ_id = self.alloc_id("occurrence");
             let repeat_key = fallback.id.clone();
@@ -5746,6 +5716,45 @@ impl OmenDomain {
         })
     }
 
+    fn outcome_rows(&mut self, iid: &str, oid: &str) -> (&crate::compiled::CGraph, usize, usize) {
+        self.instances.sync();
+        let row = self.instances.row(self.instances.row_of_text(iid).expect("live instance"));
+        let names = &self.instances.names;
+        let at = row.occurrences.binary_search_by(|o| names.name(o.id).cmp(oid)).expect("live occurrence");
+        let graph = self.instances.compiled.graph(row.graph_row).expect("instance graph");
+        let node = graph.node_row(row.occurrences[at].node).expect("occurrence node");
+        (graph, node as usize, at)
+    }
+
+    /// Run outcome gates before the outcomes themselves. The declared order
+    /// determines both the first suspension reason and ambiguous-result handling.
+    fn match_outcomes<'a>(
+        &mut self, iid: &str, oid: &str, world: &dyn WorldView, status: Option<&str>, def: &'a NodeDef,
+    ) -> Result<Option<(bool, Vec<&'a crate::schema::OutcomeDef>)>> {
+        let (_, node_at, occ_at) = self.outcome_rows(iid, oid);
+        let at = self.instances.row_of_text(iid).unwrap();
+        let row = self.instances.row(at);
+        let graph = self.instances.compiled.graph(row.graph_row).unwrap();
+        let node = &graph.nodes[node_at];
+        let cx = EvalCx { world, names: &self.instances.names, inst: row, bindings: &row.occurrences[occ_at].bindings, request_status: status };
+        for &index in &node.outcome_constraints {
+            let c = &graph.constraints[index as usize];
+            if c.is_active_at(self.tick) && cx.run(&c.condition).0 == TriBool::True {
+                let reason = c.reason_code.to_string();
+                let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(oid).unwrap();
+                occ.transition(OccurrenceStatus::Suspended)?;
+                occ.suspension_tokens.insert(reason);
+                return Ok(None);
+            }
+        }
+        let alternate = status.is_none() && def.policy == ControlPolicy::Scripted && cx.run(&node.eligibility).0 != TriBool::True;
+        if alternate && matches!(&def.alternate_disposition, Some(crate::schema::ScriptedAlternate::Outcome { outcome }) if def.outcomes.iter().any(|o| o.id == *outcome)) {
+            return Ok(Some((true, Vec::new())));
+        }
+        let matched = node.outcomes.iter().zip(&def.outcomes).filter_map(|(prog, out)| (cx.run(prog).0 == TriBool::True).then_some(out)).collect();
+        Ok(Some((false, matched)))
+    }
+
     fn evaluate_immediate_outcomes(
         &mut self,
         iid: &str,
@@ -5755,26 +5764,8 @@ impl OmenDomain {
         world: &dyn WorldView,
         bindings: &BTreeMap<String, Vec<String>>,
     ) -> Result<()> {
-        let outcome_constraint = {
-            let inst = &self.instances[iid];
-            let graph = &self.content.graphs[&inst.graph_id];
-            graph.constraints.iter().find(|c| {
-                c.evaluation_phase == crate::schema::ConstraintPhase::Outcome
-                    && c.hard
-                    && c.is_active_at(self.tick)
-                    && c.applies_to(Some(nid), Some(node.arc_id.as_str()))
-                    && evaluate_cond(&c.condition, world, inst, bindings, None).value == TriBool::True
-            }).cloned()
-        };
-        if let Some(c) = outcome_constraint {
-            let occ = self.instances.get_mut(iid).unwrap().occurrences.get_mut(occ_id).unwrap();
-            occ.transition(OccurrenceStatus::Suspended)?;
-            occ.suspension_tokens.insert(c.reason_code);
-            return Ok(());
-        }
-        if node.policy == ControlPolicy::Scripted
-            && evaluate_cond(&node.eligibility, world, &self.instances[iid], bindings, None).value != TriBool::True
-        {
+        let Some((alternate, mut matched)) = self.match_outcomes(iid, occ_id, world, None, node)? else { return Ok(()) };
+        if alternate {
             if let Some(crate::schema::ScriptedAlternate::Outcome { outcome }) = node.alternate_disposition.as_ref() {
                 if let Some(out) = node.outcomes.iter().find(|o| o.id == *outcome) {
                     let excl_keys = {
@@ -5802,11 +5793,6 @@ impl OmenDomain {
                 }
             }
         }
-        let mut matched: Vec<&crate::schema::OutcomeDef> = node
-            .outcomes
-            .iter()
-            .filter(|o| evaluate_cond(&o.when, world, &self.instances[iid], bindings, None).value == TriBool::True)
-            .collect();
         if matched.len() > 1 {
             if matched.iter().all(|o| o.order.is_some()) {
                 matched.sort_by_key(|o| o.order.unwrap());
@@ -6785,8 +6771,8 @@ impl OmenDomain {
     }
 
     /// The occurrences in flight domain-wide.
-    fn active_occurrences(&self) -> usize {
-        self.instances.values().flat_map(|i| i.occurrences.values()).filter(|o| !o.status.is_terminal()).count()
+    fn active_occurrences(&mut self) -> usize {
+        self.instances.counts().1
     }
 
     /// Applies the retention limits after a committed change (spec 23: "Record truncation when a diagnostic budget
@@ -7260,11 +7246,14 @@ impl OmenDomain {
 
         let mut activated_this_epoch = 0usize;
         let mut pending = false;
+        let compiled = self.instances.compiled.clone();
+        let content = self.content.clone();
         for (_, gid, tid, _, ev_opt, refused_before) in candidates {
-            let graph = self.content.graphs[&gid].clone();
-            let Some(trig) = graph.activation_triggers.iter().find(|t| t.id == tid).cloned() else {
-                continue;
-            };
+            let graph = &content.graphs[&gid];
+            let Some(gid_label) = self.instances.names.find(&gid) else { continue };
+            let Some(tid_label) = self.instances.names.find(&tid) else { continue };
+            let Some((trigger, condition)) = compiled.graph(compiled.graph_row(gid_label)).and_then(|g| g.triggers.get(&tid_label)) else { continue };
+            let trig = &graph.activation_triggers[*trigger];
             let ev_id = ev_opt.as_ref().map(|e| e.event_id.clone());
             // The decisions of this firing are recorded through `decide`. A trigger on a world condition alone is
             // looked at in every epoch: its decision is recorded when it differs from its last one, and a decision
@@ -7313,19 +7302,20 @@ impl OmenDomain {
 
             // 2. Eligibility condition.
             if refusal.is_none() {
-                if let Some(cond) = &trig.condition {
-                    let provisional_inst = GraphInstance::new("__trigger__", &gid, context.clone());
-                    let mut provisional_bindings: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                    for (rid, rdef) in &graph.roles {
-                        if let RoleMode::Context(ckey) = &rdef.mode {
-                            if let Some(ent) = context.get(ckey.as_str()).and_then(Value::as_str) {
-                                provisional_bindings.insert(rid.clone(), vec![ent.to_string()]);
+                if let Some(program) = condition {
+                    let names = &mut self.instances.names;
+                    let inst = crate::table::InstanceRow::new(Label::NONE, gid_label, &context, names, &compiled);
+                    let mut bindings = Bound::new();
+                    for (rid, def) in &graph.roles {
+                        if let RoleMode::Context(key) = &def.mode {
+                            if let Some(entity) = context.get(key.as_str()).and_then(Value::as_str) {
+                                bindings.insert(names.intern(rid), vec![names.intern(entity)]);
                             }
                         }
                     }
-                    let eval = evaluate_cond(cond, world, &provisional_inst, &provisional_bindings, None);
-                    if eval.value != TriBool::True {
-                        refusal = Some(format!("ELIGIBILITY_{}", eval.value.as_str().to_uppercase()));
+                    let (value, _) = EvalCx { world, names, inst: &inst, bindings: &bindings, request_status: None }.run(program);
+                    if value != TriBool::True {
+                        refusal = Some(format!("ELIGIBILITY_{}", value.as_str().to_uppercase()));
                     }
                 }
             }

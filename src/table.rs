@@ -212,6 +212,7 @@ pub(crate) struct InstanceRow {
     pub arc_bindings: LabelMap<LabelMap<BindingRow>>,
     /// In the order of the text of their ids.
     pub occurrences: Vec<OccurrenceRow>,
+    in_flight: usize,
     /// In the order of the text of their ids.
     pub obligations: Vec<ObligationRow>,
     /// In the order of the text of their ids.
@@ -448,6 +449,7 @@ impl InstanceRow {
             bindings: LabelMap::new(),
             arc_bindings: LabelMap::new(),
             occurrences: Vec::new(),
+            in_flight: 0,
             obligations: Vec::new(),
             assertions: Vec::new(),
             disclosures: Vec::new(),
@@ -507,6 +509,11 @@ impl InstanceRow {
                 PagedRow { key: key.as_str().into(), signature, next, count: run.count, last_sequence: run.last_sequence }
             })
             .collect();
+        let mut in_flight = 0;
+        let occurrences = inst.occurrences.values().map(|o| {
+            in_flight += usize::from(!o.status.is_terminal());
+            OccurrenceRow::from_text(o, names)
+        }).collect();
         let mut row = InstanceRow {
             id: names.intern(&inst.instance_id),
             graph,
@@ -521,7 +528,8 @@ impl InstanceRow {
                 .iter()
                 .map(|(arc, roles)| (names.intern(arc), roles.iter().map(|(role, b)| (names.intern(role), BindingRow::from_text(b, names))).collect()))
                 .collect(),
-            occurrences: inst.occurrences.values().map(|o| OccurrenceRow::from_text(o, names)).collect(),
+            occurrences,
+            in_flight,
             obligations: inst.obligations.values().map(|o| ObligationRow::from_text(o, names)).collect(),
             assertions: inst.assertions.values().map(|a| AssertionRow::from_text(a, names)).collect(),
             disclosures: inst.disclosures.iter().map(|d| DisclosureRow::from_text(d, names)).collect(),
@@ -640,6 +648,9 @@ fn fresh(entries: &mut Arc<Vec<Arc<Entry>>>, at: u32) -> &mut Entry {
 pub struct InstanceTable {
     pub(crate) names: Names,
     pub(crate) compiled: Arc<Compiled>,
+    // Updated at the row write boundary, including replacement and restore.
+    live: usize,
+    in_flight: usize,
     /// A copy of the table shares every row with it until one of them writes the row (an epoch that may be taken
     /// back, spec 20, keeps a copy: it costs what the epoch writes).
     entries: Arc<Vec<Arc<Entry>>>,
@@ -694,7 +705,7 @@ impl<'a> Rows<'a> {
 
 impl InstanceTable {
     pub(crate) fn new(names: Names, compiled: Arc<Compiled>) -> InstanceTable {
-        InstanceTable { names, compiled, entries: Arc::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Default::default(), changed_marks: Default::default() }
+        InstanceTable { names, compiled, live: 0, in_flight: 0, entries: Arc::default(), by_label: Arc::default(), by_text: Arc::default(), written: Vec::new(), members: Arc::default(), changed: Default::default(), changed_marks: Default::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -771,11 +782,15 @@ impl InstanceTable {
     }
 
     pub(crate) fn put(&mut self, id: String, row: InstanceRow) -> u32 {
+        self.live += usize::from(!row.status.is_terminal());
+        self.in_flight += row.in_flight;
         let entry = Arc::new(Entry { row, text: OnceLock::new(), written: false });
         let at = match self.by_text.get(&id) {
             Some(at) => {
                 let at = *at;
                 let old = &self.entries[at as usize].row;
+                self.live -= usize::from(!old.status.is_terminal());
+                self.in_flight -= old.in_flight;
                 let (old_id, old_graph) = (old.id, old.graph_row);
                 Arc::make_mut(&mut self.by_label).remove(&old_id);
                 if let Some(rows) = Arc::make_mut(&mut self.members).get_mut(old_graph as usize) {
@@ -872,7 +887,10 @@ impl InstanceTable {
             entry.written = false;
             if let Some(text) = entry.text.get() {
                 let old = entry.row.id;
-                entry.row = InstanceRow::from_text(text, &mut self.names, &self.compiled);
+                let next = InstanceRow::from_text(text, &mut self.names, &self.compiled);
+                self.live = self.live - usize::from(!entry.row.status.is_terminal()) + usize::from(!next.status.is_terminal());
+                self.in_flight = self.in_flight - entry.row.in_flight + next.in_flight;
+                entry.row = next;
                 if entry.row.id != old {
                     let by_label = Arc::make_mut(&mut self.by_label);
                     by_label.remove(&old);
@@ -880,6 +898,18 @@ impl InstanceTable {
                 }
             }
         }
+    }
+
+    pub(crate) fn counts(&mut self) -> (usize, usize) {
+        self.sync();
+        (self.live, self.in_flight)
+    }
+
+    pub(crate) fn set_status(&mut self, at: u32, status: InstanceStatus) {
+        let row = self.row_mut(at);
+        let was_live = !row.status.is_terminal();
+        row.status = status;
+        self.live = self.live - usize::from(was_live) + usize::from(!status.is_terminal());
     }
 
     pub(crate) fn row_of(&self, id: Label) -> Option<u32> {
