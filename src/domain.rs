@@ -4231,9 +4231,9 @@ impl OmenDomain {
                     continue;
                 }
                 for o in inst.occurrences.iter().filter(|o| o.status == OccurrenceStatus::Active) {
-                    if let Some(req_id) = o.requests.last().map(|r| names.name(*r)) {
-                        if let Some(req) = self.outbox.get(req_id).filter(|r| r.status.is_terminal()) {
-                            pending_resolutions.push((names.text(inst.id), names.text(o.id), req_id.to_string(), req.status.as_str().to_string()));
+                    if let Some(req_id) = o.requests.last() {
+                        if let Some(req) = self.outbox.by_id(req_id).filter(|r| r.status.is_terminal()) {
+                            pending_resolutions.push((names.text(inst.id), o.id.text(), req.request_id.clone(), req.status.as_str().to_string()));
                         }
                     }
                 }
@@ -4268,7 +4268,7 @@ impl OmenDomain {
                     if value == TriBool::True {
                         // The record of an invalidation carries the condition as it was read: made by the tree
                         // evaluator, on the record, for this one occurrence.
-                        let (iid, oid) = (names.text(inst.id), names.text(o.id));
+                        let (iid, oid) = (names.text(inst.id), o.id.text());
                         let record = &self.instances[&iid];
                         let read = self.content.graphs.get(&record.graph_id).and_then(|g| g.nodes.get(&record.occurrences[&oid].node_id)).and_then(|n| n.invalidation.as_ref()).map(|r| evaluate_cond(&r.when, world, record, &record.occurrences[&oid].bindings, None));
                         let leaves = read.map_or_else(Vec::new, |ev| ev.leaves.iter().map(|l| Value::map([("predicate", l.predicate.as_str().into()), ("value", l.value.as_str().into())])).collect());
@@ -4301,7 +4301,7 @@ impl OmenDomain {
                 for o in inst.occurrences.iter().filter(|o| !o.status.is_terminal() && o.deadline_tick.is_none()) {
                     let Some((event_type, ticks)) = graph.node(o.node).and_then(|n| n.timeout_after_event) else { continue };
                     if let Some(&at_tick) = inst.event_last_tick.get(event_type).filter(|at_tick| **at_tick >= o.selected_tick) {
-                        event_deadlines.push((names.text(inst.id), names.text(o.id), at_tick + ticks));
+                        event_deadlines.push((names.text(inst.id), o.id.text(), at_tick + ticks));
                     }
                 }
             }
@@ -4339,7 +4339,7 @@ impl OmenDomain {
                         let (value, leaves) = EvalCx { world, names, inst, bindings: &ob.relevant_bindings, request_status: None }.run(&rc.when);
                         self.last_epoch_work.predicates_evaluated += leaves;
                         if value == TriBool::True {
-                            auto_disposed.push((names.text(inst.id), names.text(ob.id), rc.disposition.to_string(), rc.status));
+                            auto_disposed.push((names.text(inst.id), ob.id.text(), rc.disposition.to_string(), rc.status));
                             break;
                         }
                     }
@@ -4380,19 +4380,19 @@ impl OmenDomain {
                 let mut past_deadline: Vec<String> = Vec::new();
                 for ob in inst.obligations.iter().filter(|ob| ob.status == ObligationStatus::Open) {
                     if tick >= ob.deadline_tick && ob.deadline_expired_tick.is_none() {
-                        past_deadline.push(names.text(ob.id));
+                        past_deadline.push(ob.id.text());
                     }
                     for (i, (step, after_ticks)) in graph.escalations.get(ob.def).into_iter().flatten().enumerate() {
                         if tick - ob.created_tick >= *after_ticks && !ob.applied_escalations.contains(*step) {
                             // What the step does is read from its declaration, the once it falls due.
                             let declared = self.content.graphs.get(names.name(inst.graph)).and_then(|g| g.obligations.get(names.name(ob.def))).and_then(|d| d.escalation.get(i));
                             if let Some(step) = declared {
-                                escalations.push((names.text(ob.id), step.id.clone(), step.urgency_delta, step.target_node.clone(), step.activate_gate.clone()));
+                                escalations.push((ob.id.text(), step.id.clone(), step.urgency_delta, step.target_node.clone(), step.activate_gate.clone()));
                             }
                         }
                     }
                 }
-                let expired: Vec<String> = inst.occurrences.iter().filter(|o| !o.status.is_terminal() && o.deadline_tick.map_or(false, |d| tick >= d)).map(|o| names.text(o.id)).collect();
+                let expired: Vec<String> = inst.occurrences.iter().filter(|o| !o.status.is_terminal() && o.deadline_tick.map_or(false, |d| tick >= d)).map(|o| o.id.text()).collect();
                 if !escalations.is_empty() || !expired.is_empty() || !past_deadline.is_empty() {
                     due.push((names.text(inst.id), escalations, past_deadline, expired));
                 }
@@ -5717,8 +5717,7 @@ impl OmenDomain {
     fn outcome_rows(&mut self, iid: &str, oid: &str) -> (&crate::compiled::CGraph, usize, usize) {
         self.instances.sync();
         let row = self.instances.row(self.instances.row_of_text(iid).expect("live instance"));
-        let names = &self.instances.names;
-        let at = row.occurrences.binary_search_by(|o| names.name(o.id).cmp(oid)).expect("live occurrence");
+        let at = row.occurrence_index(oid).expect("live occurrence");
         let graph = self.instances.compiled.graph(row.graph_row).expect("instance graph");
         let node = graph.node_row(row.occurrences[at].node).expect("occurrence node");
         (graph, node as usize, at)

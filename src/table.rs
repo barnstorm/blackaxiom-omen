@@ -39,9 +39,69 @@ pub(crate) struct BindingRow {
     pub history: Vec<(Vec<Label>, Vec<Label>, Text, Tick)>,
 }
 
+// Runtime records share a counter, not the vocabulary. The prefix belongs
+// to the column type. Only opaque imported ids need backing storage.
+macro_rules! record_id {
+    ($name:ident, $prefix:literal) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub(crate) enum $name {
+            Row(u64),
+            Imported(Arc<str>),
+        }
+        impl $name {
+            pub(crate) fn parse(id: &str) -> Self {
+                if let Some(digits) = id.strip_prefix(concat!($prefix, ":")) {
+                    if !digits.starts_with('+') && (digits.len() == 1 || !digits.starts_with('0')) {
+                        if let Ok(n) = digits.parse() {
+                            return Self::Row(n);
+                        }
+                    }
+                }
+                Self::Imported(id.into())
+            }
+
+            pub(crate) fn text(&self) -> String {
+                match self {
+                    Self::Row(n) => format!(concat!($prefix, ":{}"), n),
+                    Self::Imported(id) => id.to_string(),
+                }
+            }
+        }
+    };
+}
+
+record_id!(OccurrenceId, "occurrence");
+record_id!(RequestId, "request");
+record_id!(ObligationId, "obligation");
+
+impl OccurrenceId {
+    // The public record orders by spelling ("10" precedes "2"). Compare
+    // decimal digits in place, without allocating a string for each probe.
+    fn cmp_text(&self, other: &str) -> std::cmp::Ordering {
+        let mut n = match self {
+            Self::Imported(id) => return id.as_ref().cmp(other),
+            Self::Row(n) => *n,
+        };
+        let Some(digits) = other.strip_prefix("occurrence:") else {
+            return "occurrence:".cmp(other);
+        };
+        let mut buf = [0u8; 20];
+        let mut start = buf.len();
+        loop {
+            start -= 1;
+            buf[start] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 { break; }
+        }
+        buf[start..].cmp(digits.as_bytes())
+    }
+}
+record_id!(AssertionId, "assertion");
+record_id!(DisclosureId, "disclosure");
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OccurrenceRow {
-    pub id: Label,
+    pub id: OccurrenceId,
     /// The number of the id (`occurrence:12` is 12): the order in which occurrences were made.
     pub number: u64,
     pub instance: Label,
@@ -53,7 +113,7 @@ pub(crate) struct OccurrenceRow {
     /// [`Label::NONE`] until the occurrence ends with an outcome.
     pub outcome: Label,
     pub exclusion_keys: Vec<Label>,
-    pub requests: Vec<Label>,
+    pub requests: Vec<RequestId>,
     pub suspension_tokens: LabelSet,
     pub visibility: Label,
     pub repeat_key: Label,
@@ -61,10 +121,10 @@ pub(crate) struct OccurrenceRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ObligationRow {
-    pub id: Label,
+    pub id: ObligationId,
     pub def: Label,
     pub instance: Label,
-    pub opening_occurrence: Label,
+    pub opening_occurrence: OccurrenceId,
     pub opening_event_id: Option<Text>,
     pub relevant_bindings: Bound,
     pub status: ObligationStatus,
@@ -79,7 +139,7 @@ pub(crate) struct ObligationRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AssertionRow {
-    pub id: Label,
+    pub id: AssertionId,
     pub proposition: Label,
     pub perspective: Label,
     pub kind: AssertionKind,
@@ -87,15 +147,15 @@ pub(crate) struct AssertionRow {
     pub creation_event_id: Option<Text>,
     pub active: bool,
     pub created_tick: Tick,
-    pub supersedes: Label,
+    pub supersedes: Option<AssertionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DisclosureRow {
-    pub id: Label,
+    pub id: DisclosureId,
     pub audience: Label,
     pub content_ref: Label,
-    pub request: Label,
+    pub request: RequestId,
     pub acknowledged: bool,
     pub ack_tick: Tick,
     pub permitted_facts: Vec<Label>,
@@ -293,7 +353,7 @@ impl BindingRow {
 impl OccurrenceRow {
     pub fn from_text(o: &Occurrence, names: &mut Names) -> OccurrenceRow {
         OccurrenceRow {
-            id: names.intern(&o.occurrence_id),
+            id: OccurrenceId::parse(&o.occurrence_id),
             number: crate::domain::id_number(&o.occurrence_id),
             instance: names.intern(&o.instance_id),
             node: names.intern(&o.node_id),
@@ -303,7 +363,7 @@ impl OccurrenceRow {
             deadline_tick: o.deadline_tick,
             outcome: opt_label(&o.outcome_id, names),
             exclusion_keys: names.intern_all(&o.exclusion_keys),
-            requests: names.intern_all(&o.request_ids),
+            requests: o.request_ids.iter().map(|id| RequestId::parse(id)).collect(),
             suspension_tokens: set_from(&o.suspension_tokens, names),
             visibility: names.intern(&o.visibility_policy),
             repeat_key: names.intern(&o.repeat_key),
@@ -312,7 +372,7 @@ impl OccurrenceRow {
 
     pub fn to_text(&self, names: &Names) -> Occurrence {
         Occurrence {
-            occurrence_id: names.text(self.id),
+            occurrence_id: self.id.text(),
             instance_id: names.text(self.instance),
             node_id: names.text(self.node),
             status: self.status,
@@ -321,7 +381,7 @@ impl OccurrenceRow {
             deadline_tick: self.deadline_tick,
             outcome_id: names.opt_text(self.outcome),
             exclusion_keys: names.texts(&self.exclusion_keys),
-            request_ids: names.texts(&self.requests),
+            request_ids: self.requests.iter().map(RequestId::text).collect(),
             suspension_tokens: set_to(&self.suspension_tokens, names),
             visibility_policy: names.text(self.visibility),
             repeat_key: names.text(self.repeat_key),
@@ -337,10 +397,10 @@ impl OccurrenceRow {
 impl ObligationRow {
     fn from_text(o: &ObligationRecord, names: &mut Names) -> ObligationRow {
         ObligationRow {
-            id: names.intern(&o.obligation_id),
+            id: ObligationId::parse(&o.obligation_id),
             def: names.intern(&o.definition_id),
             instance: names.intern(&o.instance_id),
-            opening_occurrence: names.intern(&o.opening_occurrence_id),
+            opening_occurrence: OccurrenceId::parse(&o.opening_occurrence_id),
             opening_event_id: o.opening_event_id.as_deref().map(Text::from),
             relevant_bindings: bound_from(&o.relevant_bindings, names),
             status: o.status,
@@ -356,10 +416,10 @@ impl ObligationRow {
 
     fn to_text(&self, names: &Names) -> ObligationRecord {
         ObligationRecord {
-            obligation_id: names.text(self.id),
+            obligation_id: self.id.text(),
             definition_id: names.text(self.def),
             instance_id: names.text(self.instance),
-            opening_occurrence_id: names.text(self.opening_occurrence),
+            opening_occurrence_id: self.opening_occurrence.text(),
             opening_event_id: self.opening_event_id.as_ref().map(Text::to_string),
             relevant_bindings: bound_to(&self.relevant_bindings, names),
             status: self.status,
@@ -377,7 +437,7 @@ impl ObligationRow {
 impl AssertionRow {
     fn from_text(a: &AssertionRecord, names: &mut Names) -> AssertionRow {
         AssertionRow {
-            id: names.intern(&a.assertion_id),
+            id: AssertionId::parse(&a.assertion_id),
             proposition: names.intern(&a.proposition),
             perspective: names.intern(&a.perspective),
             kind: a.kind,
@@ -385,13 +445,13 @@ impl AssertionRow {
             creation_event_id: a.creation_event_id.as_deref().map(Text::from),
             active: a.active,
             created_tick: a.created_tick,
-            supersedes: opt_label(&a.supersedes, names),
+            supersedes: a.supersedes.as_deref().map(AssertionId::parse),
         }
     }
 
     fn to_text(&self, names: &Names) -> AssertionRecord {
         AssertionRecord {
-            assertion_id: names.text(self.id),
+            assertion_id: self.id.text(),
             proposition: names.text(self.proposition),
             perspective: names.text(self.perspective),
             kind: self.kind,
@@ -399,7 +459,7 @@ impl AssertionRow {
             creation_event_id: self.creation_event_id.as_ref().map(Text::to_string),
             active: self.active,
             created_tick: self.created_tick,
-            supersedes: names.opt_text(self.supersedes),
+            supersedes: self.supersedes.as_ref().map(AssertionId::text),
         }
     }
 }
@@ -407,10 +467,10 @@ impl AssertionRow {
 impl DisclosureRow {
     fn from_text(d: &DisclosureRecord, names: &mut Names) -> DisclosureRow {
         DisclosureRow {
-            id: names.intern(&d.disclosure_id),
+            id: DisclosureId::parse(&d.disclosure_id),
             audience: names.intern(&d.audience_id),
             content_ref: names.intern(&d.content_ref),
-            request: names.intern(&d.request_id),
+            request: RequestId::parse(&d.request_id),
             acknowledged: d.acknowledged,
             ack_tick: d.ack_tick,
             permitted_facts: names.intern_all(&d.permitted_facts),
@@ -421,10 +481,10 @@ impl DisclosureRow {
 
     fn to_text(&self, names: &Names) -> DisclosureRecord {
         DisclosureRecord {
-            disclosure_id: names.text(self.id),
+            disclosure_id: self.id.text(),
             audience_id: names.text(self.audience),
             content_ref: names.text(self.content_ref),
-            request_id: names.text(self.request),
+            request_id: self.request.text(),
             acknowledged: self.acknowledged,
             ack_tick: self.ack_tick,
             permitted_facts: names.texts(&self.permitted_facts),
@@ -556,9 +616,15 @@ impl InstanceRow {
             kept_kinds: KeySet::default(),
         };
         // A record keyed by another id than its own is the record of its own id.
-        row.occurrences.sort_by(|a, b| names.cmp(a.id, b.id));
-        row.obligations.sort_by(|a, b| names.cmp(a.id, b.id));
-        row.assertions.sort_by(|a, b| names.cmp(a.id, b.id));
+        if inst.occurrences.iter().any(|(key, r)| key != &r.occurrence_id) {
+            row.occurrences.sort_by_cached_key(|r| r.id.text());
+        }
+        if inst.obligations.iter().any(|(key, r)| key != &r.obligation_id) {
+            row.obligations.sort_by_cached_key(|r| r.id.text());
+        }
+        if inst.assertions.iter().any(|(id, a)| id != &a.assertion_id) {
+            row.assertions.sort_by_cached_key(|a| a.id.text());
+        }
         row.derive(names, compiled);
         row
     }
@@ -571,9 +637,9 @@ impl InstanceRow {
             context: self.context.iter().map(|(key, cell)| (names.name(key).into(), cell_value(cell, names))).collect(),
             bindings: self.bindings.iter().map(|(role, b)| (names.text(role), b.to_text(names))).collect(),
             arc_bindings: self.arc_bindings.iter().map(|(arc, roles)| (names.text(arc), roles.iter().map(|(role, b)| (names.text(role), b.to_text(names))).collect())).collect(),
-            occurrences: self.occurrences.iter().map(|o| (names.text(o.id), o.to_text(names))).collect(),
-            obligations: self.obligations.iter().map(|o| (names.text(o.id), o.to_text(names))).collect(),
-            assertions: self.assertions.iter().map(|a| (names.text(a.id), a.to_text(names))).collect(),
+            occurrences: self.occurrences.iter().map(|o| { let record = o.to_text(names); (record.occurrence_id.clone(), record) }).collect(),
+            obligations: self.obligations.iter().map(|o| { let record = o.to_text(names); (record.obligation_id.clone(), record) }).collect(),
+            assertions: self.assertions.iter().map(|a| { let record = a.to_text(names); (record.assertion_id.clone(), record) }).collect(),
             disclosures: self.disclosures.iter().map(|d| d.to_text(names)).collect(),
             active_gates: set_to(&self.gates, names),
             urgency_adjustments: map_to(&self.urgency, names),
@@ -606,8 +672,8 @@ impl InstanceRow {
         }
     }
 
-    pub fn occurrence(&self, id: Label) -> Option<&OccurrenceRow> {
-        self.occurrences.iter().find(|o| o.id == id)
+    pub fn occurrence_index(&self, id: &str) -> Option<usize> {
+        self.occurrences.binary_search_by(|o| o.id.cmp_text(id)).ok()
     }
 
     pub fn is_running(&self) -> bool {
@@ -1076,6 +1142,14 @@ impl Outbox {
     pub fn is_empty(&self) -> bool { self.count == 0 }
     pub fn contains_key(&self, id: &str) -> bool { self.get(id).is_some() }
 
+    pub(crate) fn by_id(&self, id: &RequestId) -> Option<&ExternalRequest> {
+        match id {
+            RequestId::Row(n) if *n <= (usize::MAX / 2) as u64 => Some(&self.row(*n as usize)?.request),
+            RequestId::Row(_) => self.get(&id.text()),
+            RequestId::Imported(s) => self.get(s),
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<&ExternalRequest> {
         Some(&self.row(self.address(id)?)?.request)
     }
@@ -1192,4 +1266,27 @@ impl<'a> IntoIterator for &'a Outbox {
     type Item = (&'a String, &'a ExternalRequest);
     type IntoIter = std::vec::IntoIter<Self::Item>;
     fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+#[cfg(test)]
+mod runtime_ids {
+    use super::*;
+
+    #[test]
+    fn local_ids_keep_checkpoint_spelling_and_search_order() {
+        let ids = ["", "occurrence", "occurrence:+4", "occurrence:0", "occurrence:04",
+            "occurrence:10", "occurrence:18446744073709551615", "occurrence:2", "other:4"];
+        for id in ids {
+            let row = OccurrenceId::parse(id);
+            assert_eq!(row.text(), id);
+            for other in ids {
+                assert_eq!(row.cmp_text(other), id.cmp(other));
+            }
+        }
+        assert_eq!(Outbox::allocated("request:4"), Some(4));
+        for id in ["request:+4", "request:04", "external:4"] {
+            assert_eq!(Outbox::allocated(id), None);
+            assert_eq!(RequestId::parse(id).text(), id);
+        }
+    }
 }
