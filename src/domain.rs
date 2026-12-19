@@ -2,9 +2,13 @@
 //! obligations, explanations, bounded reachability analysis, counterfactual branching,
 //! coordinated checkpoints, and invariant verification (spec 11-28, 30.1).
 
+mod dedup;
 mod ownership;
+mod traces;
 pub use ownership::Reservations;
+use dedup::TriggerDedup;
 use ownership::InputReceipts;
+use traces::SelectionTraces;
 use crate::decision::{reason, source, DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
 use crate::logic::CondExpr;
 use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBool};
@@ -28,7 +32,7 @@ use crate::state::{
 };
 use crate::vocabulary::{InputType, JournalEventType, DISCLOSE, PLACE_HOLD, PUBLIC_POLICY, RELEASE_HOLD};
 use nexus::message::{req, req_int, req_str};
-use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Shared, SharedMap, Status, Tick, Value};
+use nexus::{json, ErrorCode, NexusError, Observer, Receipt, Result, Shared, Status, Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The format of the checkpoint envelope [`OmenDomain::export_checkpoint`] writes and [`OmenDomain::restore_checkpoint`]
@@ -927,9 +931,9 @@ pub struct OmenDomain {
     gateway_input_seq: u64,
     /// Host inputs and ingested external events queued in gateway sequence for the next frontier merge.
     pending_gateway_inputs: Vec<QueuedGatewayInput>,
-    selection_traces: SharedMap<String, SelectionExplanation>,
+    selection_traces: SelectionTraces,
     activation_trace: Vec<ActivationDecision>,
-    trigger_dedup_events: SharedMap<String, ()>,
+    trigger_dedup_events: TriggerDedup,
     trigger_counts: BTreeMap<String, u32>,
     trigger_last_tick: BTreeMap<String, Tick>,
     /// `graph|trigger` -> the last decision made for a trigger on a world condition alone. The state change such
@@ -1965,9 +1969,9 @@ impl OmenDomain {
             input_receipts: InputReceipts::load(names.labels().clone(), []),
             gateway_input_seq: 0,
             pending_gateway_inputs: Vec::new(),
-            selection_traces: SharedMap::new(),
+            selection_traces: SelectionTraces::default(),
             activation_trace: Vec::new(),
-            trigger_dedup_events: SharedMap::new(),
+            trigger_dedup_events: TriggerDedup::default(),
             trigger_counts: BTreeMap::new(),
             trigger_last_tick: BTreeMap::new(),
             trigger_condition_last: BTreeMap::new(),
@@ -6773,13 +6777,8 @@ impl OmenDomain {
     fn compact_traces(&mut self) {
         let l = &self.cfg.limits;
         if l.max_selection_traces > 0 && self.selection_traces.len() > l.max_selection_traces {
-            let mut ids: Vec<(u64, String)> = self.selection_traces.keys().map(|k| (id_number(k), k.clone())).collect();
-            ids.sort();
-            let drop_n = self.selection_traces.len() - l.max_selection_traces;
-            for (_, id) in ids.into_iter().take(drop_n) {
-                self.selection_traces.remove(&id);
-                self.expired.selection_traces_expired += 1;
-            }
+            // The traces are kept in age order, so the oldest drop out first with no sort of the keys.
+            self.expired.selection_traces_expired += self.selection_traces.expire(l.max_selection_traces) as u64;
         }
         if l.max_activation_trace > 0 && self.activation_trace.len() > l.max_activation_trace {
             let drop_n = self.activation_trace.len() - l.max_activation_trace;
@@ -6888,9 +6887,7 @@ impl OmenDomain {
 
     /// The occurrences whose selection explanation is still retained, oldest first.
     pub fn retained_selection_trace_ids(&self) -> Vec<String> {
-        let mut ids: Vec<(u64, String)> = self.selection_traces.keys().map(|k| (id_number(k), k.clone())).collect();
-        ids.sort();
-        ids.into_iter().map(|(_, id)| id).collect()
+        self.selection_traces.age_order_ids()
     }
 
     /// How many selection explanations are retained.
@@ -7287,7 +7284,7 @@ impl OmenDomain {
 
             // 1. Event-id deduplication: an event that started an instance for this trigger starts no other.
             if let Some(eid) = &ev_id {
-                if self.trigger_dedup_events.contains_key(&format!("{gid}|{tid}|{eid}")) {
+                if self.trigger_dedup_events.contains(&format!("{gid}|{tid}|{eid}")) {
                     refusal = Some("DUPLICATE_EVENT".into());
                 }
             }
@@ -7393,7 +7390,7 @@ impl OmenDomain {
                     // Instantiate graph with extracted context.
                     let inst_id = self.start_instance(&gid, context.clone())?;
                     if let Some(eid) = &ev_id {
-                        self.trigger_dedup_events.insert(format!("{gid}|{tid}|{eid}"), ());
+                        self.trigger_dedup_events.insert(format!("{gid}|{tid}|{eid}"));
                     }
                     // An instance receives the batch that starts it. The event of a firing kept from an earlier
                     // epoch was put to the instances of that epoch: the one it starts now is given it here.
@@ -7545,7 +7542,7 @@ impl OmenDomain {
             if let Value::Map(m) = &mut state {
                 m.insert(
                     "trigger_dedup_events".into(),
-                    Value::List(self.trigger_dedup_events.keys().map(|s| Value::from(s.as_str())).collect()),
+                    Value::List(self.trigger_dedup_events.keys().into_iter().map(|s| Value::from(s)).collect()),
                 );
             }
         }
@@ -7908,8 +7905,10 @@ impl OmenDomain {
             },
             // The traces (spec 23), when the checkpoint carries them; one written before they were carried has none.
             selection_traces: match body.get("traces").and_then(|t| t.get("selection")) {
-                None => SharedMap::new(),
-                Some(Value::Map(m)) => m.iter().map(|(o, t)| Ok((o.into(), SelectionExplanation::from_value(t)?))).collect::<Result<_>>()?,
+                None => SelectionTraces::default(),
+                Some(Value::Map(m)) => SelectionTraces::from_entries(
+                    m.iter().map(|(o, t)| Ok((o.as_str().to_string(), SelectionExplanation::from_value(t)?))).collect::<Result<Vec<_>>>()?,
+                ),
                 Some(_) => return Err(bad("field \"traces.selection\" must be a map".into())),
             },
             activation_trace: match body.get("traces").and_then(|t| t.get("activation")) {
@@ -7918,11 +7917,12 @@ impl OmenDomain {
                 Some(_) => return Err(bad("field \"traces.activation\" must be a list".into())),
             },
             trigger_dedup_events: match state.get("trigger_dedup_events") {
-                None => SharedMap::new(),
-                Some(Value::List(l)) => l
-                    .iter()
-                    .map(|x| x.as_str().map(|s| (s.to_string(), ())).ok_or_else(|| bad("trigger_dedup_events must be strings".into())))
-                    .collect::<Result<_>>()?,
+                None => TriggerDedup::default(),
+                Some(Value::List(l)) => TriggerDedup::from_keys(
+                    l.iter()
+                        .map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad("trigger_dedup_events must be strings".into())))
+                        .collect::<Result<Vec<_>>>()?,
+                ),
                 Some(_) => return Err(bad("field \"trigger_dedup_events\" must be a list".into())),
             },
             trigger_counts: match state.get("trigger_counts") {
