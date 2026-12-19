@@ -211,6 +211,7 @@ pub(crate) fn cell_value(cell: &Cell, names: &Names) -> Value {
         Cell::Int(i) => Value::Int(*i),
         Cell::Label(l) => Value::Str(names.name(*l).into()),
         Cell::Data(v) => (**v).clone(),
+        Cell::Rows(batch) => batch.to_value(&names.labels().read()),
     }
 }
 
