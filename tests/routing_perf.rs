@@ -800,8 +800,8 @@ fn run_stories(stories: usize, events_per_tick: usize, ticks: usize, world_roles
     set_path(&mut cfg, true);
     let mut pack = workload_pack();
     if world_roles {
-        // Every node has a role the world is asked about (who it is, and whether it is available): the domain is
-        // not told when the world's answer changes, so such a node is read again in every epoch (spec 9.3).
+        // Every role needs a type and availability check. The reference view
+        // supplies subject hooks for these answers (spec 9.3).
         for g in pack.graphs.values_mut() {
             let mut subject = RoleDef::dynamic("example:subject", "thing");
             subject.mode = RoleMode::Context("subject".into());
@@ -849,10 +849,9 @@ fn a_tick_for_ten_thousand_waiting_stories_costs_what_happens_in_it() {
     const STORIES: usize = 10_000;
     let quiet = run_stories(STORIES, 0, 200, false);
     let busy = run_stories(STORIES, 100, 500, false);
-    // Not held to the budget: what a tick costs while every node asks the world and the world does not say what
-    // has changed. The measure of what watching the world's changes by key would save.
+    // Exercise the same routing with a pinned world dependency on every node.
     let asking = run_stories(STORIES, 100, 20, true);
-    for (name, r) in [("nothing happening", &quiet), ("100 events a tick", &busy), ("100 events a tick, every node asking the world", &asking)] {
+    for (name, r) in [("nothing happening", &quiet), ("100 events a tick", &busy), ("100 events a tick, every node watching its entity", &asking)] {
         println!(
             "{STORIES} waiting stories, {} waiting nodes, {name}: epoch median {} us, p95 {} us, worst {} us; selected {}; nodes evaluated {}; events put to instances {}",
             STORIES * NODES_PER_INSTANCE,
@@ -868,4 +867,40 @@ fn a_tick_for_ten_thousand_waiting_stories_costs_what_happens_in_it() {
     assert!(busy.selected > 0, "the stories move: {}", busy.selected);
     assert!(quiet.percentile(50) <= 1_000, "a quiet tick: median {} us", quiet.percentile(50));
     assert!(busy.percentile(50) <= 1_000, "a tick with a hundred events: median {} us", busy.percentile(50));
+}
+
+#[test]
+fn pinned_roles_follow_their_entity_across_quiet_ticks_and_lost_hook_history() {
+    let mut world = ReferenceNarrativeWorld::new("world:watch");
+    let mut pack = ContentPack::new("example:roles", "1");
+    let mut graph = GraphDef::new("example:wait", 1);
+    let mut role = RoleDef::dynamic("example:who", "person");
+    role.mode = RoleMode::Context("subject".into());
+    role.require_available = true;
+    role.replacement_allowed = false;
+    graph.add_role(role);
+    let mut node = NodeDef::new("example:ready", "arc", NodeKind::Observe);
+    node.roles = vec!["example:who".into()];
+    node.eligibility = CondExpr::Lit(TriBool::True);
+    node.outcomes = vec![outcome("done", CondExpr::Lit(TriBool::True), 1, vec![])];
+    graph.add_node(node);
+    graph.completion_condition = CondExpr::Lit(TriBool::False);
+    pack.add_graph(graph);
+    let mut domain = OmenDomain::create_domain(DomainConfig::new("dom:watch", "world:watch", 1), pack, &world.capabilities).unwrap();
+    for id in ["person:a", "person:b", "person:c"] {
+        world.add_entity(id, "person", false);
+        domain.instantiate_graph("example:wait", BTreeMap::from([("subject".into(), id.into())]), &format!("start:{id}")).unwrap();
+    }
+    assert_eq!(domain.process_epoch(&world, 64).unwrap().occurrences_selected, 0);
+    world.advance_tick(1);
+    domain.process_epoch(&world, 64).unwrap();
+    assert_eq!(domain.last_epoch_work().nodes_evaluated, 0);
+    world.set_available("person:a", true);
+    assert_eq!(domain.process_epoch(&world, 64).unwrap().occurrences_selected, 1);
+    assert!(domain.last_epoch_work().nodes_evaluated < 3);
+    world.set_available("person:b", true);
+    for _ in 0..300 { world.set_available("person:c", false); }
+    assert_eq!(domain.process_epoch(&world, 64).unwrap().occurrences_selected, 1);
+    world.entities.get_mut("person:c").unwrap().available = true;
+    assert_eq!(domain.process_epoch(&world, 64).unwrap().occurrences_selected, 1);
 }

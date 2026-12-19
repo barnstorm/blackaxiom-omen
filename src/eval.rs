@@ -20,7 +20,7 @@ use crate::routing::{Reason, EXCLUSION_RESERVED};
 use crate::schema::{BindingScope, ConstraintPhase, ConstraintSeverity, EdgeScope};
 use crate::state::{ObligationStatus, OccurrenceStatus};
 use crate::table::{InstanceRow, OccurrenceRow, Rows};
-use nexus::{Label, SharedMap, Tick};
+use nexus::{Label, Tick};
 
 /// What the scheduler finds for one node of one instance at a frontier.
 pub(crate) enum Verdict {
@@ -35,7 +35,7 @@ pub(crate) enum Verdict {
 pub(crate) struct Sched<'a> {
     pub cfg: &'a DomainConfig,
     pub tick: Tick,
-    pub reservations: &'a SharedMap<String, String>,
+    pub reservations: &'a crate::domain::Reservations,
     pub rows: Rows<'a>,
     pub world: &'a dyn WorldView,
 }
@@ -465,9 +465,13 @@ impl Sched<'_> {
                 }
             }
         }
-        // Shared exclusion keys (AT-09).
+        // A declared key is known at load. Check ownership before spelling
+        // out any binding-dependent edge keys for the candidate (AT-09).
+        if node.exclusion_keys.iter().any(|&key| self.reservations.held(key)) {
+            return Verdict::Left(Reason::Code(EXCLUSION_RESERVED));
+        }
         let keys = if node.exclusion_keys.is_empty() && node.exclusion_edges.is_empty() { Vec::new() } else { self.exclusion_keys(names, graph, inst, node, &bindings) };
-        if keys.iter().any(|k| self.reservations.contains_key(k)) {
+        if keys[node.exclusion_keys.len()..].iter().any(|k| self.reservations.contains_key(k)) {
             return Verdict::Left(Reason::Code(EXCLUSION_RESERVED));
         }
         match self.score_terms(inst, node, soft_pen) {

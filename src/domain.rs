@@ -2,6 +2,9 @@
 //! obligations, explanations, bounded reachability analysis, counterfactual branching,
 //! coordinated checkpoints, and invariant verification (spec 11-28, 30.1).
 
+mod ownership;
+pub use ownership::Reservations;
+use ownership::InputReceipts;
 use crate::decision::{reason, source, DecisionAnswer, DecisionPoint, DecisionRequest, RejectedCandidate, RoleChoice};
 use crate::logic::CondExpr;
 use crate::logic::{evaluate_cond, is_statically_contradictory, EvalResult, TriBool};
@@ -909,19 +912,18 @@ pub struct OmenDomain {
     world_revision: Option<String>,
     /// World provider instance id when distinct from `cfg.world_id` (spec 6 external reference).
     world_provider_id: Option<String>,
-    /// What grows with the story is kept in [`SharedMap`]s: an epoch that may have to be taken back (spec 20) keeps a
-    /// copy of the domain, which costs what the epoch writes and not what the story holds (spec 28).
+    /// Epoch rollback shares unchanged instance rows and request and receipt pages (spec 20, 28).
     pub instances: InstanceTable,
     /// What NEXUS's typed form reads a world event by: the schemas of the event types, declared or met.
     schemas: std::sync::Arc<nexus::Schemas>,
     pub outbox: Outbox,
     /// Shared exclusion reservations: exclusion_key -> occurrence_id (AT-09).
-    pub reservations: SharedMap<String, String>,
+    pub reservations: Reservations,
     /// World holds this domain asked for, by hold id: `(instance, role, entity)`. Released when the instance ends
     /// or the role is rebound.
     pub holds: BTreeMap<String, (String, String, String)>,
     pub journal: Vec<NarrativeEvent>,
-    input_receipts: SharedMap<String, StoredInputReceipt>,
+    input_receipts: InputReceipts,
     /// Monotonically increasing durable gateway input sequence (spec 19.2).
     gateway_input_seq: u64,
     /// Host inputs and ingested external events queued in gateway sequence for the next frontier merge.
@@ -1958,10 +1960,10 @@ impl OmenDomain {
             instances: InstanceTable::new(names.clone(), compiled),
             schemas: std::sync::Arc::new(nexus::Schemas::new()),
             outbox: Outbox::from_rows(names.labels().clone(), []),
-            reservations: SharedMap::new(),
+            reservations: Reservations::load(names.labels().clone(), []),
             holds: BTreeMap::new(),
             journal: Vec::new(),
-            input_receipts: SharedMap::new(),
+            input_receipts: InputReceipts::load(names.labels().clone(), []),
             gateway_input_seq: 0,
             pending_gateway_inputs: Vec::new(),
             selection_traces: SharedMap::new(),
@@ -2023,6 +2025,8 @@ impl OmenDomain {
     /// it. Done at load, before play.
     pub fn share_labels(&mut self, labels: nexus::Labels) {
         let records: Vec<(String, GraphInstance)> = self.instances.iter().map(|(id, inst)| (id.clone(), inst.clone())).collect();
+        self.reservations = Reservations::load(labels.clone(), self.reservations.iter().map(|(k,v)| (k.clone(),v.clone())));
+        self.input_receipts = InputReceipts::load(labels.clone(), self.input_receipts.iter().map(|(k,r)| (k,r.clone())));
         self.outbox = Outbox::from_rows(labels.clone(), self.outbox.iter().map(|(id,r)| (id.clone(),r.clone())));
         let mut names = Names::new(labels);
         let compiled = std::sync::Arc::new(Compiled::new(&self.content, &mut names));
@@ -2461,7 +2465,7 @@ impl OmenDomain {
             ("gateway_sequence", (seq as i64).into()),
             ("merge_rule", INPUT_MERGE_RULE.into()),
         ]);
-        self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
+        self.input_receipts.insert(command_id, StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
         if cfg!(debug_assertions) {
             self.check_invariants()?;
         }
@@ -2526,7 +2530,7 @@ impl OmenDomain {
         let mut receipt = Receipt::new(command_id, Status::Completed);
         receipt.message = made;
         receipt.authority_revision = Some(format!("r{}", self.revision));
-        self.input_receipts.insert(command_id.into(), StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
+        self.input_receipts.insert(command_id, StoredInputReceipt { payload_hash: hash, receipt: receipt.clone() });
         Ok(receipt)
     }
 
@@ -3413,9 +3417,7 @@ impl OmenDomain {
                 occ.exclusion_keys.clone()
             };
             for k in excl_keys {
-                if self.reservations.get(&k).map(String::as_str) == Some(occ_id) {
-                    self.reservations.remove(&k);
-                }
+                self.reservations.release(&k, occ_id);
             }
             self.apply_effects(inst_id, occ_id, &node_id, &effects, &bindings)?;
             let resolved = self.emit_event(JournalEventType::NodeResolved, inst_id, Some(&node_id), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
@@ -3939,9 +3941,7 @@ impl OmenDomain {
     /// since what the receiver did is not assumed undone, spec 12.2).
     fn end_occurrence_holdings(&mut self, occ_id: &str, keys: &[String], requests: &[String], status: RequestStatus) {
         for k in keys {
-            if self.reservations.get(k).map(String::as_str) == Some(occ_id) {
-                self.reservations.remove(k);
-            }
+            self.reservations.release(k, occ_id);
         }
         for r in requests {
             if let Some(req) = self.outbox.get_mut(r).filter(|req| !req.status.is_terminal()) {
@@ -4178,7 +4178,7 @@ impl OmenDomain {
                         ("merge_rule", INPUT_MERGE_RULE.into()),
                     ]);
                     self.input_receipts.insert(
-                        q.command_id.clone(),
+                        &q.command_id,
                         StoredInputReceipt { payload_hash: q.payload_hash, receipt },
                     );
                 } else {
@@ -4193,7 +4193,7 @@ impl OmenDomain {
                                 ("merge_rule", INPUT_MERGE_RULE.into()),
                             ]);
                             self.input_receipts.insert(
-                                q.command_id.clone(),
+                                &q.command_id,
                                 StoredInputReceipt { payload_hash: q.payload_hash, receipt },
                             );
                         }
@@ -4207,7 +4207,7 @@ impl OmenDomain {
                                 ("error_code", e.code.as_str().into()),
                             ]);
                             self.input_receipts.insert(
-                                q.command_id.clone(),
+                                &q.command_id,
                                 StoredInputReceipt { payload_hash: q.payload_hash, receipt },
                             );
                         }
@@ -4821,7 +4821,7 @@ impl OmenDomain {
                     repeat_key: node.repeat.scope.key(&node.id, Some(&bindings)).expect("bindings are known at selection"),
                 };
                 for k in &excl_keys {
-                    self.reservations.insert(k.clone(), occ_id.clone());
+                    self.reservations.reserve(k, &occ_id);
                 }
                 // A role bound for the first time asks the world to hold whoever fills it, if the role says so. A role
                 // whose binding no longer held and that the scheduler bound again (its replacement policy allows it)
@@ -4847,9 +4847,7 @@ impl OmenDomain {
                         && self.in_flight_dispatched_request_for_role(&iid, r, (*scope == BindingScope::Arc).then_some(node_arc.as_str())).is_some()
                 }) {
                     for k in &excl_keys {
-                        if self.reservations.get(k).map(String::as_str) == Some(occ_id.as_str()) {
-                            self.reservations.remove(k);
-                        }
+                        self.reservations.release(k, &occ_id);
                     }
                     self.leave(c_at, c_node, Reason::from(format!("BINDING_UNAVAILABLE: role {r} has an in-flight dispatched request")));
                     continue;
@@ -5604,7 +5602,7 @@ impl OmenDomain {
     fn evaluate_node(
         cfg: &DomainConfig,
         tick: Tick,
-        reservations: &SharedMap<String, String>,
+        reservations: &Reservations,
         instances: &InstanceTable,
         point: Option<&mut dyn DecisionPoint>,
         world: &dyn WorldView,
@@ -5778,9 +5776,7 @@ impl OmenDomain {
                         occ.exclusion_keys.clone()
                     };
                     for k in excl_keys {
-                        if self.reservations.get(&k).map(String::as_str) == Some(occ_id) {
-                            self.reservations.remove(&k);
-                        }
+                        self.reservations.release(&k, occ_id);
                     }
                     self.apply_effects(iid, occ_id, nid, &out.effects, bindings)?;
                     let resolved = self.emit_event(JournalEventType::NodeResolved, iid, Some(nid), Some(occ_id), Value::map([
@@ -5813,9 +5809,7 @@ impl OmenDomain {
                 occ.exclusion_keys.clone()
             };
             for k in excl_keys {
-                if self.reservations.get(&k).map(String::as_str) == Some(occ_id) {
-                    self.reservations.remove(&k);
-                }
+                self.reservations.release(&k, occ_id);
             }
             self.apply_effects(iid, occ_id, nid, &effects, bindings)?;
             let resolved = self.emit_event(JournalEventType::NodeResolved, iid, Some(nid), Some(occ_id), Value::map([("outcome", out_id.as_str().into())]), vec![], &node.visibility_policy);
@@ -7891,7 +7885,7 @@ impl OmenDomain {
             },
             schemas: self.schemas.clone(),
             outbox: Outbox::from_rows(self.labels().clone(), crate::state::record_map::<_, Vec<_>>(state, "outbox", ExternalRequest::from_value)?),
-            reservations: crate::state::record_map(state, "reservations", |x| x.as_str().map(str::to_string).ok_or_else(|| bad("a reservation must name its occurrence".into())))?,
+            reservations: Reservations::load(self.labels().clone(), crate::state::record_map::<_, Vec<_>>(state, "reservations", |x| x.as_str().map(str::to_string).ok_or_else(|| bad("a reservation must name its occurrence".into())))?),
             holds: match state.get("holds") {
                 None => BTreeMap::new(),
                 Some(Value::Map(m)) => m.iter().map(|(id, h)| Ok((id.into(), (req_str(h, "instance")?, req_str(h, "role")?, req_str(h, "entity")?)))).collect::<Result<BTreeMap<_, _>>>()?,
@@ -7903,7 +7897,7 @@ impl OmenDomain {
                 .iter()
                 .map(NarrativeEvent::from_value)
                 .collect::<Result<Vec<_>>>()?,
-            input_receipts: crate::state::record_map(state, "input_receipts", StoredInputReceipt::from_value)?,
+            input_receipts: InputReceipts::load(self.labels().clone(), crate::state::record_map::<_, Vec<_>>(state, "input_receipts", StoredInputReceipt::from_value)?),
             gateway_input_seq: match state.get("gateway_input_seq") {
                 None | Some(Value::Null) => 0,
                 Some(Value::Int(n)) if *n >= 0 => *n as u64,
@@ -8404,7 +8398,7 @@ impl OmenDomain {
         }
 
         // 3: Every active reservation has an authorized owner: an occurrence in flight that holds the key.
-        for (key, owner) in &self.reservations {
+        for (key, owner) in self.reservations.iter() {
             let held = self.instances.values().filter_map(|i| i.occurrences.get(owner)).any(|o| !o.status.is_terminal() && o.exclusion_keys.contains(key));
             if !held {
                 return broken(3, format!("reservation {key} names {owner}, which is not an occurrence in flight holding it"));
