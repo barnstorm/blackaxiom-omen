@@ -285,21 +285,21 @@ fn type_entity(event_type: Label, entity: Label) -> u64 {
 /// A set of instance rows.
 #[derive(Clone, Debug, Default)]
 struct RowSet {
-    marks: Vec<bool>,
+    positions: Vec<u32>,
     rows: Vec<u32>,
 }
 
 impl RowSet {
     fn contains(&self, row: u32) -> bool {
-        self.marks.get(row as usize).copied().unwrap_or(false)
+        self.positions.get(row as usize).copied().unwrap_or(0) != 0
     }
 
     fn insert(&mut self, row: u32) {
-        if self.marks.len() <= row as usize {
-            self.marks.resize(row as usize + 1, false);
+        if self.positions.len() <= row as usize {
+            self.positions.resize(row as usize + 1, 0);
         }
-        if !self.marks[row as usize] {
-            self.marks[row as usize] = true;
+        if !self.contains(row) {
+            self.positions[row as usize] = self.rows.len() as u32 + 1;
             self.rows.push(row);
         }
     }
@@ -308,8 +308,13 @@ impl RowSet {
         if !self.contains(row) {
             return false;
         }
-        self.marks[row as usize] = false;
-        self.rows.retain(|r| *r != row);
+        // Both consumers sort by canonical id before use.
+        let position = std::mem::take(&mut self.positions[row as usize]);
+        let index = (position - 1) as usize;
+        self.rows.swap_remove(index);
+        if let Some(&moved) = self.rows.get(index) {
+            self.positions[moved as usize] = position;
+        }
         true
     }
 }
@@ -335,6 +340,9 @@ pub(crate) struct EventIndex {
     dirty_nodes: KeyMap<u32, Vec<u16>>,
     /// Instances whose completion is to be looked at again.
     completion_dirty: RowSet,
+    entity_cursor: Option<nexus::HookCursor>,
+    /// Subject hook -> (instance row, node row) for roles with one possible entity.
+    pinned: KeyMap<u64, Vec<(u32, u16)>>,
     volatile_instances: Vec<u32>,
     volatile_completions: Vec<u32>,
     /// Instance -> why each of its nodes was not selected when the scheduler last evaluated it. A node that was
@@ -401,6 +409,11 @@ impl EventIndex {
                 }
             };
         }
+        for &(role, node) in &graph.subs.pinned {
+            if let RoleReach::Pinned(Some(id)) = role_reach(graph, inst, role) {
+                insert_sorted(self.pinned.entry(nexus::HookKey::subject(id).raw()).or_default(), (at, node));
+            }
+        }
         if graph.subs.has_volatile_node() {
             insert_sorted(&mut self.volatile_instances, at);
         }
@@ -413,6 +426,15 @@ impl EventIndex {
     /// Takes an instance that has ended out of everything but the record that it exists.
     pub fn drop_instance(&mut self, compiled: &Compiled, at: u32, inst: &InstanceRow) {
         if let Some(graph) = compiled.graph(inst.graph_row) {
+            for &(role, node) in &graph.subs.pinned {
+                if let RoleReach::Pinned(Some(id)) = role_reach(graph, inst, role) {
+                    let key = nexus::HookKey::subject(id).raw();
+                    if let Some(rows) = self.pinned.get_mut(&key) {
+                        remove_sorted(rows, (at, node));
+                        if rows.is_empty() { self.pinned.remove(&key); }
+                    }
+                }
+            }
             for (event_type, entity) in Self::keys(graph, inst) {
                 match entity {
                     None => {
@@ -617,11 +639,33 @@ impl EventIndex {
         self.touch(at);
     }
 
+    /// Each provider answers for the whole interval since the previous
+    /// evaluation. Lost history, a branch switch or lack of support wakes
+    /// every pinned dependency. Marks persist across suspension and budgets.
+    fn poll_entities(&mut self, world: &dyn WorldView, names: &Names) {
+        if self.pinned.is_empty() { return; }
+        let hooks = world.entity_hooks(self.entity_cursor, names.labels());
+        self.entity_cursor = hooks.as_ref().map(|h| h.through);
+        let mut wake = |rows: &Vec<(u32, u16)>| {
+            for &(at, node) in rows {
+                if !self.dirty_all.contains(at) {
+                    insert_sorted(self.dirty_nodes.entry(at).or_default(), node);
+                }
+            }
+        };
+        match hooks.and_then(|h| h.changed) {
+            None => self.pinned.values().for_each(wake),
+            Some(changed) => for key in changed {
+                if let Some(rows) = self.pinned.get(&key.raw()) { wake(rows); }
+            },
+        }
+    }
+
     /// What the next round evaluates, in the order of the instances' ids, and takes it off the stale record: with
     /// the index, the stale candidates and the volatile nodes of the running instances; without, every node of every
     /// running instance. An instance that is not running keeps its marks until it is: a suspension and a resumption
     /// change nothing a candidate depends on, and what arrives in between is waiting when the instance runs again.
-    pub fn take_plan(&mut self, instances: &InstanceTable, indexed: bool) -> RoundPlan {
+    pub fn take_plan(&mut self, instances: &InstanceTable, indexed: bool, world: &dyn WorldView) -> RoundPlan {
         let mut plan = Vec::new();
         if !indexed {
             for at in instances.rows_in_order() {
@@ -633,6 +677,7 @@ impl EventIndex {
             }
             return plan;
         }
+        self.poll_entities(world, &instances.names);
         let mut rows: Vec<u32> = self.dirty_all.rows.iter().chain(self.dirty_nodes.keys()).chain(self.volatile_instances.iter()).copied().collect();
         rows.sort_unstable();
         rows.dedup();

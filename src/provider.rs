@@ -15,6 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// relationship for "at least", and adds no operator of its own: a comparison, a count or a condition on the event
 /// that matched a trigger is the world's predicate for now. The operators of spec 9.1 are specified and not built.
 pub trait WorldView {
+    /// Optional NEXUS subject hooks for entity type and availability.
+    /// Views unable to account for every write must keep the default.
+    fn entity_hooks(&self, _after: Option<nexus::HookCursor>, _labels: &nexus::Labels) -> Option<nexus::EntityHooks> {
+        None
+    }
+
     fn world_id(&self) -> &str;
     /// The world provider's instance identifier for external entity references (spec 6: "Every external reference
     /// shall include provider ID, world ID, entity type, and entity ID"). Defaults to `world_id()`.
@@ -151,6 +157,51 @@ pub struct RefEntity {
     pub attrs: BTreeMap<nexus::Text, Value>,
 }
 
+/// Standalone provider with a bounded history of availability and type writes.
+/// An arbitrary edit through the public mutable view invalidates the history.
+#[derive(Clone, Debug)]
+pub struct ReferenceEntities {
+    rows: BTreeMap<String, RefEntity>,
+    through: nexus::HookCursor,
+    writes: std::collections::VecDeque<(nexus::HookCursor, String)>,
+}
+
+impl Default for ReferenceEntities {
+    fn default() -> Self {
+        Self { rows: Default::default(), through: nexus::HookCursor::fresh(), writes: Default::default() }
+    }
+}
+
+impl ReferenceEntities {
+    fn changed(&mut self, id: &str) {
+        if self.writes.len() == 256 { self.writes.pop_front(); }
+        self.writes.push_back((self.through, id.into()));
+        self.through = nexus::HookCursor::fresh();
+    }
+
+    fn hooks(&self, after: Option<nexus::HookCursor>, labels: &nexus::Labels) -> nexus::EntityHooks {
+        let changed = after.and_then(|cursor| {
+            if cursor == self.through { return Some(Vec::new()); }
+            let n = self.writes.iter().rev().position(|(start, _)| *start == cursor)?;
+            Some(self.writes.iter().rev().take(n + 1).filter_map(|(_, id)| labels.find(id).map(nexus::HookKey::subject)).collect())
+        });
+        nexus::EntityHooks { through: self.through, changed }
+    }
+}
+
+impl std::ops::Deref for ReferenceEntities {
+    type Target = BTreeMap<String, RefEntity>;
+    fn deref(&self) -> &Self::Target { &self.rows }
+}
+
+impl std::ops::DerefMut for ReferenceEntities {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.writes.clear();
+        self.through = nexus::HookCursor::fresh();
+        &mut self.rows
+    }
+}
+
 /// Standalone deterministic variable/entity world provider (spec 3, 29, AT-44).
 /// Runs OMEN without EDICT, ANIMUS, or any graphical host.
 #[derive(Clone, Debug)]
@@ -159,7 +210,7 @@ pub struct ReferenceNarrativeWorld {
     pub tick: Tick,
     pub revision: u64,
     pub capabilities: BTreeSet<String>,
-    pub entities: BTreeMap<String, RefEntity>,
+    pub entities: ReferenceEntities,
     pub relationships: BTreeMap<(String, String, String), i64>,
     pub beliefs: BTreeMap<(String, String), bool>,
     pub facts: BTreeMap<nexus::Text, Value>,
@@ -181,7 +232,7 @@ impl ReferenceNarrativeWorld {
                 nexus::cap::ACTION_SUBMIT.into(),
                 nexus::cap::PRESENTATION_DISCLOSE.into(),
             ]),
-            entities: BTreeMap::new(),
+            entities: ReferenceEntities::default(),
             relationships: BTreeMap::new(),
             beliefs: BTreeMap::new(),
             facts: BTreeMap::new(),
@@ -192,7 +243,8 @@ impl ReferenceNarrativeWorld {
     }
 
     pub fn add_entity(&mut self, id: &str, etype: &str, available: bool) {
-        self.entities.insert(
+        self.entities.changed(id);
+        self.entities.rows.insert(
             id.into(),
             RefEntity { id: id.into(), etype: etype.into(), available, attrs: BTreeMap::new() },
         );
@@ -200,14 +252,15 @@ impl ReferenceNarrativeWorld {
     }
 
     pub fn set_available(&mut self, id: &str, available: bool) {
-        if let Some(e) = self.entities.get_mut(id) {
+        if let Some(e) = self.entities.rows.get_mut(id) {
             e.available = available;
+            self.entities.changed(id);
             self.revision += 1;
         }
     }
 
     pub fn set_attr(&mut self, id: &str, key: &str, val: Value) {
-        if let Some(e) = self.entities.get_mut(id) {
+        if let Some(e) = self.entities.rows.get_mut(id) {
             e.attrs.insert(key.into(), val);
             self.revision += 1;
         }
@@ -269,6 +322,10 @@ impl ReferenceNarrativeWorld {
 }
 
 impl WorldView for ReferenceNarrativeWorld {
+    fn entity_hooks(&self, after: Option<nexus::HookCursor>, labels: &nexus::Labels) -> Option<nexus::EntityHooks> {
+        Some(self.entities.hooks(after, labels))
+    }
+
     fn world_id(&self) -> &str {
         &self.world_id
     }

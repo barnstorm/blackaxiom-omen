@@ -4545,7 +4545,7 @@ impl OmenDomain {
             // the world or the clock; without, every node of every running instance. A node that is not evaluated
             // keeps the reason it was last left unselected for.
             self.instances.sync();
-            let plan = self.event_index.take_plan(&self.instances, indexed);
+            let plan = self.event_index.take_plan(&self.instances, indexed, world);
             stale = false;
             // Which candidates have begun or stopped waiting (spec 15.1 age_adjustment), applied after the round's
             // evaluation: `(instance row, node, still a candidate)`.
@@ -5018,7 +5018,7 @@ impl OmenDomain {
             self.instances.sync();
             let mut waiting: Vec<(u32, Label, bool)> = Vec::new();
             let compiled = self.instances.compiled.clone();
-            for (at, stale_nodes) in self.event_index.take_plan(&self.instances, indexed) {
+            for (at, stale_nodes) in self.event_index.take_plan(&self.instances, indexed, world) {
                 let inst = self.instances.shared(at);
                 let Some(graph) = compiled.graph(inst.graph_row) else { continue };
                 let node_rows: Vec<u16> = stale_nodes.unwrap_or_else(|| (0..graph.nodes.len() as u16).collect());

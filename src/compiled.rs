@@ -71,6 +71,8 @@ pub(crate) struct Subs {
     /// The rows of the nodes whose candidate depends on the world, the clock or a choice, in row order (spec 9.3:
     /// "Perform a full invalidation when a provider cannot supply reliable dependency information").
     pub volatile_nodes: Vec<u16>,
+    /// Non-replaceable fixed/context roles needing only entity type and availability.
+    pub pinned: Vec<(Label, u16)>,
     pub completion_volatile: bool,
     /// Event type -> the payload fields an `event_matched` condition on it reads, in the order of their labels: with
     /// the fields that name whom an event is about, what tells two events of the type apart.
@@ -142,7 +144,13 @@ impl Subs {
             let mut volatile = n.repeat.cooldown_ticks > 0;
             volatile |= s.scan(&n.eligibility, LeafTarget::Node(at), names);
             for role_id in &n.roles {
-                volatile |= g.roles.get(role_id).map_or(false, |r| matches!(r.mode, RoleMode::Dynamic | RoleMode::Collective) || r.require_available || r.required_fact.is_some() || !r.entity_type.is_empty());
+                if let Some(r) = g.roles.get(role_id) {
+                    if !r.replacement_allowed && r.required_fact.is_none() && matches!(r.mode, RoleMode::Fixed(_) | RoleMode::Context(_)) {
+                        s.pinned.push((names.intern(role_id), at));
+                    } else {
+                        volatile = true;
+                    }
+                }
             }
             if let Some(invalidation) = &n.invalidation {
                 s.scan(&invalidation.when, LeafTarget::StateOnly, names);
@@ -204,6 +212,7 @@ impl Subs {
         s.completion_volatile |= s.scan(&g.completion_condition, LeafTarget::Completion, names) || shared_groups;
         volatile_nodes.sort_unstable();
         volatile_nodes.dedup();
+        s.pinned.retain(|(_, at)| volatile_nodes.binary_search(at).is_err());
         s.volatile_nodes = volatile_nodes;
         s.finish();
         s

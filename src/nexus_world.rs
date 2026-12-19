@@ -98,6 +98,10 @@ impl ProviderView<'_> {
 /// attributes under the world's own names (the `predicate` and `attribute` kinds of the shared vocabulary); OMEN
 /// asks and compares for equality. See [`WorldView`].
 impl WorldView for ProviderView<'_> {
+    fn entity_hooks(&self, after: Option<nexus::HookCursor>, labels: &nexus::Labels) -> Option<nexus::EntityHooks> {
+        self.provider.entity_hooks(after, self.frontier.as_ref(), &self.observer, labels)
+    }
+
     fn world_id(&self) -> &str {
         &self.id
     }
