@@ -954,6 +954,8 @@ pub struct OmenDomain {
     /// Derived from the instances: which of them the epoch's housekeeping looks at.
     attention: Attention,
     last_epoch_work: EpochWork,
+    /// Presentation preference for the NEXUS runner, outside persisted narrative state.
+    report_deferred: bool,
     /// Narrative budget account -> (the first tick of its period, what it has spent in it).
     budget_use: BTreeMap<String, (Tick, i64)>,
     continuation: Option<Continuation>,
@@ -1001,6 +1003,7 @@ impl Clone for OmenDomain {
             event_index: self.event_index.clone(),
             attention: self.attention.clone(),
             last_epoch_work: self.last_epoch_work,
+            report_deferred: self.report_deferred,
             budget_use: self.budget_use.clone(),
             continuation: self.continuation.clone(),
             next_id: self.next_id,
@@ -1985,6 +1988,7 @@ impl OmenDomain {
             event_index,
             attention: Attention::default(),
             last_epoch_work: EpochWork::default(),
+            report_deferred: true,
             budget_use: BTreeMap::new(),
             continuation: None,
             next_id: 1,
@@ -1995,6 +1999,20 @@ impl OmenDomain {
             unshortened: None,
             decision_point: None,
         })
+    }
+
+    /// Include the observer-filtered `deferred` list in NEXUS narrative epoch reports (default true).
+    /// Disable it to skip projecting deferred nodes on every tick. The key is then absent.
+    /// [Self::process_epoch] still records and returns all reasons. Restoring a checkpoint
+    /// preserves the receiving domain's preference.
+    pub fn set_report_deferred(&mut self, enabled: bool) {
+        self.report_deferred = enabled;
+    }
+
+    /// Whether the NEXUS runner includes deferred diagnostics. Record this preference
+    /// alongside inputs if replay compares complete epoch reports.
+    pub fn reports_deferred(&self) -> bool {
+        self.report_deferred
     }
 
     /// Updates the domain's execution epoch fence (persisted in checkpoints when set).
@@ -7996,6 +8014,7 @@ impl OmenDomain {
             event_index: EventIndex::default(),
             attention: Attention::default(),
             last_epoch_work: EpochWork::default(),
+            report_deferred: self.report_deferred,
             budget_use: match state.get("budget_use") {
                 None => BTreeMap::new(),
                 Some(Value::Map(m)) => m.iter().map(|(a, x)| Ok((a.into(), (req_int(x, "period")?, req_int(x, "used")?)))).collect::<Result<_>>()?,

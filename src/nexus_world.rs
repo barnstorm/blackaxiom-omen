@@ -303,7 +303,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
     /// (spec 22.2); what a caller does on it is the caller's (NEXUS §10). An epoch that left a candidate it could
     /// have selected because its limit was reached is `work_limit_reached`, and `code` names it
     /// `WORK_LIMIT_REACHED` (spec 19.2: "When a limit is reached, return `WORK_LIMIT_REACHED` and preserve pending
-    /// work"); the candidates are in `deferred` and a later epoch selects them. An epoch stopped by a gap selects
+    /// work"); by default the candidates are in `deferred`. A later epoch selects them. An epoch stopped by a gap selects
     /// nothing, so the two never meet.
     ///
     /// A world that cannot be read now (`PROVIDER_UNAVAILABLE`) is reported in the same way, as the epoch's `code`: the
@@ -327,6 +327,10 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
             }
             r => r?,
         };
+        let deferred = self.reports_deferred().then(|| {
+            let visible = r.deferred.values(|i, n| observer.unrestricted || observer.may_read(self.node_visibility(i, n)));
+            ("deferred", Value::List(visible))
+        });
         Ok(Value::map([
             ("tick", r.tick.into()),
             ("revision", (r.revision as i64).into()),
@@ -348,11 +352,7 @@ impl nexus::NarrativeRunner for crate::domain::OmenDomain {
                     Value::Null
                 },
             ),
-            (
-                "deferred",
-                Value::List(r.deferred.values(|i, n| observer.unrestricted || observer.may_read(self.node_visibility(i, n)))),
-            ),
-        ]))
+        ].into_iter().chain(deferred)))
     }
 
     /// The outbox's open requests (B6), as data any host can read (OMEN spec 16, 6; NEXUS §12.3, §14). Each entry

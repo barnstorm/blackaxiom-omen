@@ -412,9 +412,16 @@ frontier resumes the work (`epoch.resumed`); one at a newer frontier restarts it
 both frontiers (`epoch.restarted`; spec 20). When the limit
 stops an epoch, the candidates its last selection may have changed are evaluated once more without being selected,
 so the reasons are those of this frontier; no role choice is put to the host for them. The narrative runner's
-result (`nexus::NarrativeRunner::run_epoch`) carries the list as `deferred` and `code: "WORK_LIMIT_REACHED"` when
+result (`nexus::NarrativeRunner::run_epoch`) carries the list as `deferred` by default and `code: "WORK_LIMIT_REACHED"` when
 the limit was reached, as it carries `code: "HISTORY_GAP"` for a gap in the world's events. Tests:
 `tests/deferral.rs`, `tests/contract.rs`.
+
+If the game only needs work status, call `domain.set_report_deferred(false)` before stepping. This skips
+building the observer-filtered list on each runner call, including quiet ticks with many dormant nodes.
+The report omits the key entirely. Work limits, continuation, history and `process_epoch` retain their usual
+meaning and detail. Call `domain.set_report_deferred(true)` to resume detailed reports for the current observer.
+A checkpoint leaves the receiving domain's reporting preference intact. Set it again when creating a new domain.
+For replay that compares complete reports, capture `domain.reports_deferred()` and replay any changes to it.
 
 ## What an obligation's deadline does
 

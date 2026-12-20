@@ -281,6 +281,64 @@ fn the_narrative_runner_names_a_reached_work_limit_in_its_code_and_the_pending_w
     assert_eq!(dom.instances[&inst].occurrences.len(), 3);
 }
 
+#[test]
+fn deferred_reporting_is_optional_and_preserves_visibility_and_continuation() {
+    let world = TinyWorld::new();
+    let reader = Observer::scoped("reader", &[]);
+    let mut graph = GraphDef::new("test:graph", 1);
+    graph.completion_condition = CondExpr::Lit(TriBool::False);
+    for id in ["test:a", "test:b", "test:private"] {
+        let mut node = NodeDef::new(id, "arc", NodeKind::Observe);
+        if id == "test:private" {
+            node.visibility_policy = "test:restricted".into();
+            node.eligibility = CondExpr::EventOccurred { event_type: "test:signal".into() };
+        }
+        node.outcomes.push(OutcomeDef { id: "ok".into(), when: CondExpr::Lit(TriBool::True), order: Some(1), effects: vec![] });
+        graph.add_node(node);
+    }
+    let mut pack = ContentPack::new("test:pack", "1");
+    pack.add_graph(graph);
+    let mut detailed = OmenDomain::create_domain(DomainConfig::new("d", "tiny:world", 1), pack, &caps()).unwrap();
+    let instance = detailed.instantiate_graph("test:graph", Default::default(), "start").unwrap();
+    let mut compact = detailed.clone();
+    compact.set_report_deferred(false);
+    assert!(detailed.reports_deferred());
+    assert!(!compact.reports_deferred());
+
+    for budget in [1, 10] {
+        let report = NarrativeRunner::run_epoch(&mut detailed, &world, &reader, budget).unwrap();
+        let reduced = NarrativeRunner::run_epoch(&mut compact, &world, &reader, budget).unwrap();
+        let mut expected = report.as_map().unwrap().clone();
+        let visible = expected.remove("deferred").unwrap();
+        let nodes: Vec<_> = visible.as_list().unwrap().iter().map(|row| row.get("node_id").unwrap()).collect();
+        assert_eq!(nodes, [&s("test:a"), &s("test:b")]);
+        assert_eq!(reduced.as_map(), Some(&expected), "omit only the list, without adding a count");
+        assert_eq!(reduced.get("occurrences_selected"), Some(&Value::Int(1)));
+        assert_eq!(compact.state_hash(), detailed.state_hash());
+        assert_eq!(compact.export_checkpoint(), detailed.export_checkpoint());
+        if budget == 1 {
+            assert_eq!(reduced.get("code"), Some(&s("WORK_LIMIT_REACHED")));
+            assert!(reduced.get("continuation").and_then(Value::as_str).is_some());
+            compact.restore_checkpoint(&detailed.export_checkpoint()).unwrap();
+            assert!(!compact.reports_deferred());
+        }
+    }
+    assert_eq!(compact.instances[&instance].occurrences.len(), 2);
+    // Direct epochs retain the complete record even while runner projection is off.
+    let view = ProviderView::new(&world, reader.clone());
+    let full = compact.process_epoch(&view, 10).unwrap();
+    assert_eq!(full, detailed.process_epoch(&view, 10).unwrap());
+    assert!(full.deferred.iter().any(|(_, id, _)| id == "test:private"));
+
+    compact.set_report_deferred(true);
+    for (observer, count) in [(reader, 2), (Observer::unrestricted("audit"), 3)] {
+        let report = NarrativeRunner::run_epoch(&mut compact, &world, &observer, 10).unwrap();
+        assert_eq!(report, NarrativeRunner::run_epoch(&mut detailed, &world, &observer, 10).unwrap());
+        assert_eq!(report.get("deferred").unwrap().as_list().unwrap().len(), count);
+    }
+    assert_eq!(compact.export_checkpoint(), detailed.export_checkpoint());
+}
+
 /// OM-01.T1 over the contract: "A permitted state change activates an applicable template and binds valid
 /// contextual roles without a template-specific controller." The world commits an event; the composition's tick
 /// runs the narrative epoch (B5); the template the content declares for that event is started with its role bound
