@@ -2029,6 +2029,12 @@ impl OmenDomain {
         self.instances.names.labels()
     }
 
+    /// The event types any loaded graph watches, as text names.
+    pub fn watched_event_types(&self) -> Vec<String> {
+        let space = self.instances.names.labels().read();
+        self.instances.compiled.watched_types.iter().map(|label| space.name(*label).to_string()).collect()
+    }
+
     /// Names things in `labels` from here on: the space a composition shares between its engines, so a label is the
     /// same number in each. The content is compiled again in the new space and what the domain holds is read into
     /// it. Done at load, before play.
